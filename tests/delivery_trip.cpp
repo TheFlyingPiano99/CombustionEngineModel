@@ -256,6 +256,22 @@ int main(int argc,char** argv) try {
     check(vertices.size()>100);
     auto old=read(path);
     check(old.papers().size()==1 && old.jobs.at(id).crate==crate && old.tracked==id);
+#if !ENGINE_RAILWAY
+    // A disabled build still restores a legacy vehicle. If the last carrier
+    // was rail-only, place its one crate at the saved ground checkpoint.
+    check(store.commit(old) && store.poll(true));
+    e.crates.clear();
+    e.handovers(.02f,d);
+    check(e.crates.size()==1 && e.crates.at(crate).support==e.occupiedCarrier());
+    s.jobs.at(id).cargo.carrier=railTag | (Id(1)<<32) | 5;
+    e.crates.clear();
+    e.handovers(.02f,d);
+    e.handovers(.02f,d);
+    check(!s.jobs.at(id).cargo.carrier && e.crates.size()==1 && !e.crates.at(crate).support);
+    s.jobs.at(id).cargo=old.jobs.at(id).cargo;
+    e.crates.clear();
+    e.handovers(.02f,d);
+#endif
     auto beforeShift=e.crates.at(crate).motion;
     e.setFlightOrigin(d.geographic({250,60,0}));
     auto shifted=e.deliveryDistrict();

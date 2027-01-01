@@ -20,7 +20,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(State,next,tracked,seed,balance,residents,job
 
 static State decode(const fs::path& file) {
     auto doc=nlohmann::json::parse(std::ifstream(file,std::ios::binary));
-    if(doc.at("version").get<int>()!=1) throw std::domain_error("Unsupported delivery save version");
+    const int version=doc.at("version").get<int>();
+    if(version!=1 && !(version==2 && doc.value("railCarriers",false))) throw std::domain_error("Unsupported delivery save version");
     auto s=doc.at("state").get<State>();
     const auto require=[](bool ok){if(!ok) throw std::runtime_error("Invalid delivery save");};
     require(s.balance>=0 && s.next && (!s.tracked || s.jobs.at(s.tracked).attempt));
@@ -38,7 +39,12 @@ static State decode(const fs::path& file) {
         require(o.pay>0 && s.residents.contains(o.sender) && s.residents.contains(o.recipient)
                 && o.sender!=o.recipient && !s.completed.contains(o.key()));
         if(o.attempt) claim(o.attempt);
-        if(o.crate) { claim(o.crate); require(o.attempt && o.cargo.site.valid()); }
+        if(o.crate) {
+            claim(o.crate);
+            require(o.attempt && o.cargo.site.valid());
+            auto carrier=o.cargo.carrier;
+            if(wagon(carrier)) require(version==2 && ((carrier>>32)&0xffff) && uint32_t(carrier));
+        }
     }
     return s;
 }
@@ -62,7 +68,9 @@ void write(const fs::path& path,const State& state) {
     std::ofstream out;
     out.exceptions(std::ios::failbit|std::ios::badbit);
     out.open(temp,std::ios::binary|std::ios::trunc);
-    out<<nlohmann::json{{"version",1},{"state",state}};
+    bool railway=false;
+    for(auto& [id,o]:state.jobs) railway|=o.crate && wagon(o.cargo.carrier);
+    out<<nlohmann::json{{"version",railway?2:1},{"railCarriers",railway},{"state",state}};
     out.flush();
     out.close();
     if(fs::exists(path)) {
@@ -85,7 +93,7 @@ Store::Store(fs::path file):path(std::move(file)) {
         // Only slot zero is a stock vehicle. A spawned slot may be reused by
         // an unrelated truck on restart. Keep its saved geographic fallback.
         for(auto& [id,o]:state.jobs)
-            if(o.cargo.carrier & ((Id(1)<<47)-1)) o.cargo.carrier=UINT64_MAX;
+            if(!wagon(o.cargo.carrier) && (o.cargo.carrier & ((Id(1)<<47)-1))) o.cargo.carrier=UINT64_MAX;
     }
     catch(const std::exception& e) { disabled=true; error=e.what(); }
 }

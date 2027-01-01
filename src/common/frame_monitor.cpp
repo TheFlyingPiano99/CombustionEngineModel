@@ -89,7 +89,7 @@ namespace performance {
 
     // Current physical memory resident in this process, not virtual address
     // space, total system memory or dedicated GPU memory.
-    static std::optional<double> residentMiB() {
+    std::optional<double> residentMiB() {
         constexpr double mib = 1024.0 * 1024;
 #if defined(_WIN32)
         if (const auto sample=processMemory()) return sample->resident/mib;

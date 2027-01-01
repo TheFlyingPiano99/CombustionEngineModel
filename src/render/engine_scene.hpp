@@ -13,12 +13,14 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 #include "render/scene_vertex.hpp"
+#include "railway/upload.hpp"
 #include "character/character_animation.hpp"
 #include "editor/engine_editor.hpp"
 #include "engine/engine_scene_state.hpp"
@@ -48,6 +50,7 @@
 #include "world/weather_service.hpp"
 #include "world/celestial.hpp"
 
+namespace trains { struct Network; struct Simulation; template<class> class Worker; }
 namespace traffic { struct Roads; struct Scenery; class Worker; }
 
 /*
@@ -119,7 +122,9 @@ public:
     float checkpoint=0;
     bool bedFull=false;
     void handovers(float seconds,const delivery::District&);
-    std::vector<delivery::Deck> cargoDecks() const;
+    std::vector<delivery::Deck> cargoDecks(bool presentation=false) const;
+    uint64_t loadSerial=0;
+    std::map<delivery::Id,delivery::Id> loadCarriers;
     void stepCargo(float dt);
     void releaseCrate(delivery::Id id);
     void drawCargo(std::vector<EngineSceneVertex>& mesh);
@@ -309,7 +314,7 @@ public:
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, stoneGuard, stoneArch, stoneWall, bridgeSlab, bridgeRail, roadStripe,
                       deckCard, guardCard, stoneGuardCard, pierCard, steelCard, trackBed, trackCrossing,
                       crossingGate, crossingCard, signPost, signCard, hangarCard, truckCard, boatCard,
-                      sevenCard, balillaCard, saloonCard,
+                      sevenCard, balillaCard, saloonCard, tankCard, coachCard, coveredCard, openCard, stakeCard,
                       grassClose, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
     static constexpr bool bridgeSweep(int kind) {
         return kind==bridgeDeck || kind==deckCard || kind==bridgeGuard || kind==stoneGuard ||
@@ -333,6 +338,13 @@ public:
     world::CrossingGate crossingState(CrossingId id) const;
     bool setCrossingClosed(CrossingId id,bool close);
     void toggleNearestCrossing();
+    std::shared_ptr<trains::Upload> trainUpload;
+    std::shared_ptr<const trains::Slice> trainSlice;
+    void detachTrainUpload();
+    void throwNearestPoint() {pickedLever.reset();++pointCommand;}
+    bool pickPointLever(Vector3 eye,Vector3 direction);
+    void recoverTrain() {++recoveryCommand;}
+    std::string takeRailMessage() {return std::exchange(railMessage,{});}
     struct Instance { Vector4 positionAngle, sizeTint; };
     // Two 3D meshes per design. Each rigid part uses the existing 32-byte
     // instance layout: translation + lamp flags, then a unit quaternion.
@@ -391,15 +403,17 @@ public:
         // plus one yaw-independent overhead image.
         static constexpr int trafficStart=objectStart+(sevenCard-hangarCard)*views;
         static constexpr int trafficBearings=24,trafficViews=3*trafficBearings+1;
-        static constexpr int frames=trafficStart+(saloonCard-sevenCard+1)*trafficViews;
-        static int trafficView(Vector3 toEye,float yaw) {
+        static constexpr int trainStart=trafficStart+(saloonCard-sevenCard+1)*trafficViews;
+        static constexpr int trainBearings=16,trainViews=3*trainBearings+1;
+        static constexpr int frames=trainStart+(stakeCard-tankCard+1)*trainViews;
+        static int trafficView(Vector3 toEye,float yaw,int sectors=trafficBearings) {
             constexpr float turn=6.283185307f;
             const float tilt=std::atan2(std::max(0.f,toEye.z),std::hypot(toEye.x,toEye.y));
             const int ring=int(std::round(tilt*12/turn));
-            if(ring>=3) return trafficViews-1;
+            if(ring>=3) return 3*sectors;
             const float bearing=std::atan2(toEye.x,-toEye.y)-yaw;
-            const int sector=int(std::round(bearing*trafficBearings/turn))%trafficBearings;
-            return ring*trafficBearings+(sector+trafficBearings)%trafficBearings;
+            const int sector=int(std::round(bearing*sectors/turn))%sectors;
+            return ring*sectors+(sector+sectors)%sectors;
         }
         static constexpr int layers=fullLayers+(frames-fullLayers+7)/8;
         static_assert(layers<=256);
@@ -431,7 +445,7 @@ public:
         Vector3 centre{};
         float radius=0,halfHeight=0;
     };
-    using CardSources=std::array<std::shared_ptr<const CardSource>,saloonCard-hangarCard+1>;
+    using CardSources=std::array<std::shared_ptr<const CardSource>,stakeCard-hangarCard+1>;
     const CardSources& cardSources() const { return captures; }
     static PlantAtlas foliageAtlas(const std::array<std::vector<EngineSceneVertex>,lodCount>& models,
                                    float lightUp,const CardSources& objects={});
@@ -573,6 +587,9 @@ public:
     // end with the moving parts (getPropellerVertexStart() to getMeshVertexCount()).
     struct BuildTimes {
         double setup{},terrain{},roads{},machinery{},boats{},trucks{},traffic{},hangar{},effects{},lighting{};
+        double railway{},simulation{},geometry{};
+        const char* detail="none";
+        uint64_t railTick{},railUpdates{};
     };
     // Vulkan retains the building and indexes the stand plume. Snapshot
     // callers still receive a triangle list. Views expire at the next build.
@@ -787,7 +804,16 @@ private:
     void buildTrucks(std::vector<EngineSceneVertex>& mesh);
     void updateRoadTraffic(float seconds);
     void buildTraffic();
+    void buildTrains(double dt,BuildTimes* times);
+    std::unique_ptr<trains::Worker<trains::Simulation>> trainWorker;
+    std::weak_ptr<const trains::Network> lastRail;
+    uint64_t railRevision=0,pointCommand=0,recoveryCommand=0;
+    std::optional<Vector3> pickedLever;
+    std::string railMessage;
+    std::set<CrossingId> trainHolds,manualHolds;
     void selectTrafficCards(Vector3 eye,float reach);
+    struct TrainCard {Vector3 p;float yaw;int type;};
+    std::vector<TrainCard> trainCards;
     std::vector<TrafficDraw> trafficDraws;
     std::unique_ptr<traffic::Worker> trafficWorker;
     std::shared_ptr<const traffic::Scenery> trafficScenery;

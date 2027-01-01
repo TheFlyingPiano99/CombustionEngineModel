@@ -1,4 +1,4 @@
-#include "render/fbx_model.hpp"
+#include "railway/models.hpp"
 #include "render/vehicle_parts.hpp"
 #include "workshop/scene_units.hpp"
 #include <algorithm>
@@ -48,6 +48,70 @@ int main(int argc,char** argv) try {
     check(argc==2,"Expected an ASCII FBX fixture");
     checkEditedMesh(argv[1]);
     using namespace vehicle_parts;
+    auto& depot=fbx::asset("rail-station");
+    trains::validateParts(depot);
+    const auto& walls=depot.require("Station");
+    // All four gables must close the entire triangle between wall and ridge.
+    for(float side:{-1.f,1.f}) for(bool wing:{false,true}) {
+        bool closed=false;
+        for(size_t i=0;i<walls.size();i+=3) {
+            float low=100,high=-100,peak=-100;
+            bool plane=true;
+            for(size_t k=i;k<i+3;++k) {
+                auto p=walls[k].position;
+                plane&=std::abs((wing?p.x:p.y)-side*(wing?10.2f:3.3f))<.001f;
+                low=std::min(low,wing?p.y:p.x);
+                high=std::max(high,wing?p.y:p.x);
+                peak=std::max(peak,p.z);
+            }
+            if(plane && high-low>(wing?5.49f:7.19f) && peak>(wing?5.42f:9.35f)) closed=true;
+        }
+        check(closed,"Station gable missing");
+    }
+    check(std::ranges::any_of(walls,[](auto& v){return v.position.z<-.75f;}),"Floating station base");
+    for(auto& d:trains::fleet) {
+        const auto& m=fbx::asset(d.model);
+        trains::validateParts(m);
+        auto image=trains::portrait(d,m,test_stand::unitsPerMeter);
+        auto edited=m;
+        edited.parts.at("Body").front().position.x+=.125f;
+        auto replacement=trains::portrait(d,edited,test_stand::unitsPerMeter);
+        check(image.size()>m.require("Body").size() &&
+              std::abs(replacement.front().position.x-image.front().position.x-.125f*test_stand::unitsPerMeter)<.00001,
+              "Edited FBX missing from atlas source");
+        float extent=0,width=0,height=0;
+        for(auto& v:m.require("Body")) {
+            extent=std::max(extent,std::abs(v.position.x));
+            width=std::max(width,std::abs(v.position.y));
+            height=std::max(height,v.position.z);
+        }
+        check(std::abs(2*extent-d.length)<.001,"FBX vehicle length");
+        check(2*width<=d.width+.001 && std::abs(height-d.height)<.001,"FBX clearance");
+        for(auto tag:{"Wheel","Pony"}) {
+            if(tag==std::string_view("Pony") && d.count!=4) continue;
+            double radius=0,flange=0;
+            for(auto& v:m.require(tag)) if(std::hypot(v.position.x,v.position.z)>d.radius+.01 ||
+                (tag==std::string_view("Pony") && std::hypot(v.position.x,v.position.z)>.51))
+                flange=std::max(flange,trains::wheelOffset+v.position.y);
+            check(flange>.705 && flange<.7175,"flange fouls the running face");
+            for(auto& v:m.require(tag)) if(std::abs(v.position.y+.058)<.0001)
+                radius=std::max(radius,std::hypot(double(v.position.x),double(v.position.z)));
+            check(std::abs(radius-d.wheelRadius(tag==std::string_view("Pony")?3:0))<.001,"tread radius");
+        }
+        if(d.model=="rail-t93") {
+            for(auto& v:m.require("Body")) if(v.position.z>4.199f)
+            {
+                double r=std::hypot(v.position.x-3.40,v.position.y);
+                check(std::abs(r-.232)<.001 || std::abs(r-.177)<.001,"stack lip");
+            }
+        }
+    }
+    auto broken=fbx::asset("rail-t93");
+    broken.parts.erase("Valve");
+    bool detected=false;
+    try { trains::validateParts(broken); }
+    catch(const std::runtime_error& e) { detected=std::string(e.what()).find("Valve")!=std::string::npos; }
+    check(detected,"missing locomotive gear");
     const auto& hangar=fbx::asset("hangar");
     checkMissingPart(hangar);
     for(int design=0;design<5;++design) hangar.require("StandDeck"+std::to_string(design));

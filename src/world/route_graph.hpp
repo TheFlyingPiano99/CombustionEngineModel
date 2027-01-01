@@ -41,15 +41,24 @@ inline Graph graph(const Resolution& world,std::span<const Restriction> forbidde
         transfers[key(a,sa)].push_back(key(b,sb));
         transfers[key(b,sb)].push_back(key(a,sa));
     };
+    // A fitted switch is a single physical contact. A second meeting of
+    // the same two lines (e.g. a diamond) cannot inherit this permission.
+    for(const auto& t:world.turnouts) {
+        const auto& branch=curves[t.branch];
+        join(t.branch,t.atStart?0:branch.length(),t.through,t.throughDistance);
+    }
     for(const auto& g:world.contacts) {
         const auto mode=curves[g.a].source.mode;
         if(mode!=curves[g.b].source.mode) continue;
         if(mode==Mode::rail) {
-            // A diamond crossing alone does not permit a change of track.
-            const auto turnout=[&](auto& t) {
-                return (t.branch==g.a && t.through==g.b) || (t.branch==g.b && t.through==g.a);
-            };
-            if(!std::ranges::any_of(world.turnouts,turnout)) continue;
+            const auto& a=curves[g.a];
+            const auto& b=curves[g.b];
+            if(g.a==g.b || (g.fromA!=0 && g.fromA!=a.length()) ||
+               (g.fromB!=0 && g.fromB!=b.length())) continue;
+            const auto p=a.at(g.fromA),q=b.at(g.fromB);
+            if(length(p.position-q.position)>.001 || std::abs(dot(p.tangent,q.tangent))<.95) continue;
+            join(g.a,g.fromA,g.b,g.fromB);
+            continue;
         }
         join(g.a,g.fromA,g.b,g.fromB);
         if(g.shared) join(g.a,g.toA,g.b,g.toB);

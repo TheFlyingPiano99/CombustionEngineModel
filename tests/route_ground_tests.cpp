@@ -189,6 +189,28 @@ void trackChecks() {
     Attributes rail{},road{};
     rail.mode=Mode::rail;
     road.width=5;
+    auto bend=fit(rail,std::array{XY{-40,0},XY{-22,0},XY{-9,3},XY{9,-3},XY{22,0},XY{40,0}},terrain).value();
+    for(size_t i=1;i<bend.stations.size();++i)
+        railSpans(bend,bend.stations[i-1].distance,bend.stations[i].distance,
+            [&](double a,double b,const RailRing& start,const RailRing& end) {
+                Details actual;
+                steel(actual,0,start,end);
+                for(double u:{0.,.125,.25,.5,.75,.875,1.}) {
+                    auto p=bend.at(std::lerp(a,b,u));
+                    // Intersect the actual inner edge of each top triangle with
+                    // a plane normal to travel. The two parameters can differ.
+                    auto face=[&](size_t part,int j,int k) {
+                        auto& top=actual.parts.at(part).top;
+                        auto v=top[k]-top[j];
+                        double f=dot(p.position-top[j],p.tangent)/dot(v,p.tangent);
+                        if(!(f>=-1e-6 && f<=1.000001)) throw std::runtime_error("folded rail");
+                        return top[j]+v*f;
+                    };
+                    auto left=face(0,3,2),right=face(2,0,1);
+                    if(!(std::abs(length(left-right)-1.435)<=.001 && length((left+right)*.5-p.position)<.001))
+                        throw std::runtime_error("intermediate rail gauge");
+                }
+            });
     auto track=fit(rail,std::array{XY{0,-18},XY{0,18}},terrain).value();
     auto arm=fit(road,std::array{XY{-14,-7},XY{14,7}},terrain).value();
     auto source=pavement::build(std::array{track,arm},terrain);
@@ -1109,7 +1131,11 @@ void districtCurves() {
     if(creator==reader || reader==consumer || consumer==creator ||
        &shared.get(outer.ways.front(),frame)!=local || plans.at(0).size()!=local->samples.size())
         throw std::runtime_error("district worker priority or shared horizontal fit");
-    if(plans.size()!=2 || district.roads.size()!=1) throw std::runtime_error("district preload coverage");
+    if(plans.size()!=2 || district.roads.size()!=2) throw std::runtime_error("district preload coverage");
+    const auto joined=district.splice({},{});
+    auto pub=traffic::fromCurves(graph(joined),joined.curves,false,true);
+    if(!pub.rail || pub.rail->curves.size()!=1 || pub.rail->edges.size()!=2 || pub.lanes.size()!=2)
+        throw std::runtime_error("mixed district lane partition");
     const auto first=world::decodeMap(tile,*bytes,false,nullptr,false,bytes,{},projectTileCurve);
     if(!first || first->routeBytes!=bytes || first->roads<=2 || first->rails<=2)
         throw std::runtime_error("first terrain paint used straight source strokes");
@@ -1135,7 +1161,7 @@ void districtCurves() {
                 if(strokes.at(k)==words.at(offset) && strokes.at(k+1)==packed &&
                    bool(strokes.at(k+2)&256)==rail) matched=true;
             if(!matched) throw std::runtime_error("first terrain paint differs from district curve");
-            if(!rail && district.roads.front().stations.at(i).position.xy()!=path[i].metres)
+            if(district.roads.at(w).stations.at(i).position.xy()!=path[i].metres)
                 throw std::runtime_error("traffic curve differs from terrain paint");
         }
     }

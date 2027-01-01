@@ -69,3 +69,14 @@ The offline builders live in `tools/models`. They are excluded from normal build
 ### Delivery crate
 
 `delivery-crate.fbx` uses metres with the origin at the centre of a 0.60 m cube. `Slats`, `Frame`, `Iron` and `Eyes` move together. The winch grips the middle of either iron bar at (±0.32, 0, 0.17) m. Preserve those locations and edit the timber colours in Paint. The 35 kg body and collision box are independent of cosmetic edits.
+
+## Railway models
+
+All distances in the rail catalogue use metres. See [railway proportions](railway.md) for wheel centres and vehicle sizes. Use the same linear Paint, ShaderAndBinding and SimulationPart conventions as the other vehicles. Preserve separate rigid parts and their origins. The simulation computes animation from live joints.
+
+* `rail-t93`, `rail-c3`, `rail-a1`, `rail-a2` and `rail-a4` share Body (rail-plane origin), Wheel (hub origin, outside +Y), Axle (centre), Link (unit +X) and Lamp (front lens at origin). The engine adds Pony, Crosshead and unit +X Rod, Piston and Valve.
+* `rail-station` contains Station, ClockHour, ClockMinute, Apron, Canopy, PlatformLamp (base at platform level), Platform (one metre along +X), Sign, Sleeper (top at zero), Clip, TieBar, Post, Lever (pivot at origin) and Target (vertical spindle). The running rails and all switch steel are procedural.
+
+The station origin sits at platform height. The track is on the −Y side. Centre the clock faces at Y = ±3.30 m and Z = 7.77 m. Author each hand upright along +Z with its pivot at zero. The renderer rotates the hands separately and mirrors the approach direction on the street face. Keep the apron one metre wide, with Y from 0 at the platform edge to 1 at the building. Five-metre canopy modules bend with the platform.
+
+Run the model exporter to a temporary directory. It reloads each written mesh and checks vertex positions, normals, paint and bindings. Copy the six rail files together when editing the stock catalogue. Run the fbx_models test and the installed application's --check-install after packaging.

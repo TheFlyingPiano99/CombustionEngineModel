@@ -58,7 +58,7 @@ void EngineScene::updateDeliveries(float seconds,Vector3 position) {
     });
 }
 
-std::vector<delivery::Deck> EngineScene::cargoDecks() const {
+std::vector<delivery::Deck> EngineScene::cargoDecks(bool presentation) const {
     using namespace linearalgebra;
     std::vector<delivery::Deck> result;
     for(size_t id=0;id<fleet.size();++id) {
@@ -78,6 +78,13 @@ std::vector<delivery::Deck> EngineScene::cargoDecks() const {
         auto turn=rotateZ(b.heading);
         result.push_back({carrierId(true,id),{a.position,a.velocity,turn*Vec3{b.rollRate,-b.pitchRate,b.yaw},
             turn*rotateY(-b.pitch)*rotateX(b.roll)},delivery::launchDeck(),{},{},true});
+    }
+    if(trainWorker) {
+        if(presentation) {
+            if(auto frame=trainWorker->frame(railRevision))
+                result.insert(result.end(),frame->decks.begin(),frame->decks.end());
+        } else if(auto state=trainWorker->control();state && state->revision==railRevision)
+            result.insert(result.end(),state->decks.begin(),state->decks.end());
     }
     return result;
 }
@@ -124,11 +131,26 @@ void EngineScene::handovers(float seconds,const delivery::District& district) {
         if(o.crate) {
             auto& saved=o.cargo;
             if(!crates.contains(o.crate)) {
+                if(delivery::wagon(saved.carrier)) {
+                    // A missing model or stale receipt is not a rejected binding.
+                    auto state=trainWorker?trainWorker->control():nullptr;
+                    if(ENGINE_RAILWAY && (!state || state->revision!=railRevision ||
+                       state->accepted!=loadSerial || !loadCarriers.contains(o.crate) ||
+                       loadCarriers.at(o.crate)!=saved.carrier)) continue;
+                    bool rejected=!ENGINE_RAILWAY || state->rejected.contains(o.crate);
+                    auto it=std::ranges::find(decks,saved.carrier,&delivery::Deck::id);
+                    if(rejected) {
+                        saved.carrier=UINT64_MAX;
+                    } else if(it==decks.end()) continue;
+                    else {
+                        saved.site=district.geographic(it->frame.world({saved.local,{},{},saved.orientation}).p);
+                    }
+                }
                 auto p=district.local(saved.site);
                 if(!nearby(p) || !mappedCoverage(p.x,p.y)) continue;
                 auto& b=crates[o.crate];
                 b.motion={p,{},{},saved.orientation};
-                for(auto& d:decks) if(d.id==saved.carrier && length(d.frame.p-p)<5) {
+                for(auto& d:decks) if(d.id==saved.carrier && (delivery::wagon(d.id) || length(d.frame.p-p)<5)) {
                     b.support=d.id;
                     b.relative={saved.local,{},{},saved.orientation};
                     b.motion=d.frame.world(b.relative);
@@ -187,16 +209,18 @@ void EngineScene::handovers(float seconds,const delivery::District& district) {
 void EngineScene::stepCargo(float seconds) {
     if(!deliveries || crates.empty() || !(seconds>0)) return;
     auto district=deliveryDistrict();
+    auto decks=cargoDecks();
     // A window can be withdrawn between the input and presentation steps.
     // Leave the last geographic checkpoint intact until coverage returns.
     std::erase_if(crates,[&](auto& entry) {
         auto p=entry.second.motion.p;
-        if(mappedCoverage(p.x,p.y)) return false;
+        auto support=entry.second.support;
+        bool hidden=delivery::wagon(support) && std::ranges::find(decks,support,&delivery::Deck::id)==decks.end();
+        if(!hidden && mappedCoverage(p.x,p.y)) return false;
         releaseCrate(entry.first);
         return true;
     });
     if(crates.empty()) return;
-    auto decks=cargoDecks();
     const float dt=std::min(seconds,.065f);
     auto next=decks;
     std::vector<delivery::Motion> initial;
@@ -257,6 +281,7 @@ void EngineScene::stepCargo(float seconds) {
             for(auto& d:decks) if(b.support==d.id) b.relative=d.frame.local(b.motion);
     }
     for(auto& d:decks) {
+        if(delivery::wagon(d.id)) continue; // Railway worker consumes payload mass on its next tick.
         auto index=size_t(d.id&((delivery::Id(1)<<47)-1));
         auto apply=[&](auto& vehicle,auto& body,auto& vertical,float mass,delivery::Vec3 inertia,delivery::Vec3 centre) {
             if(mass<=0 || std::min({inertia.x,inertia.y,inertia.z})<=0) return;
@@ -303,7 +328,7 @@ void EngineScene::drawCargo(Mesh& mesh) {
         }
     }
     if(crates.empty()) return;
-    auto frames=cargoDecks();
+    auto frames=cargoDecks(true);
     for(auto& [id,b]:crates) {
         static const auto& model=fbx::asset("delivery-crate");
         auto m=b.motion;

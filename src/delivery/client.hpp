@@ -13,6 +13,8 @@ using Money=std::int64_t;
 using linearalgebra::Vec3;
 using linearalgebra::Quat;
 constexpr int slots=12;
+constexpr Id railTag=Id(0x7ffe)<<48;
+constexpr bool wagon(Id id) {return (id>>48)==(railTag>>48);}
 
 struct Stop {
     world::Geodetic site;

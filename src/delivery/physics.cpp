@@ -164,7 +164,7 @@ void Body::advance(float dt,const Surface& ground,std::span<Deck> decks) {
     Deck land{0,{},{}};
     solve(land,{{motion.p.x,motion.p.y,ground.floor-1},{2,2,1}});
     for(auto& d:decks) {
-        if(length(d.frame.p-motion.p)>5) continue;
+        if(length(d.frame.p-motion.p)>(wagon(d.id)?7.f:5.f)) continue;
         for(auto box:d.boxes) solve(d,box);
     }
     for(auto& deck:decks) if(support==deck.id) relative=deck.frame.local(motion);

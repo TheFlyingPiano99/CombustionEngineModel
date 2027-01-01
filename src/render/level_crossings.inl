@@ -122,7 +122,10 @@ world::CrossingGate EngineScene::crossingState(CrossingId id) const {
 }
 
 bool EngineScene::setCrossingClosed(CrossingId id,bool close) {
+    if(!close && trainHolds.contains(id)) return false;
     if(std::ranges::find(crossingSites,id,&CrossingSite::id)==crossingSites.end()) return false;
+    if(close) manualHolds.insert(id);
+    else manualHolds.erase(id);
     gateStates[id].request(close);
     gatesChanged=true;
     return true;
@@ -145,7 +148,11 @@ void EngineScene::toggleNearestCrossing() {
 void EngineScene::advanceCrossings(float dt) {
     for(auto it=gateStates.begin();it!=gateStates.end();) {
         const auto site=std::ranges::find(crossingSites,it->first,&CrossingSite::id);
-        if(site==crossingSites.end()) { it=gateStates.erase(it); continue; }
+        if(site==crossingSites.end()) {
+            if(trainHolds.contains(it->first) || manualHolds.contains(it->first)) ++it;
+            else it=gateStates.erase(it);
+            continue;
+        }
         auto& gate=it->second;
         const float before=gate.travel;
         // Hold the arms up while a truck is in their swept volume.

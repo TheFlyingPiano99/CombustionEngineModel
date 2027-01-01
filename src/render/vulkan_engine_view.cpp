@@ -1,5 +1,6 @@
 #include "common/paths.hpp"
 #include "car/frame_pacing.hpp"
+#include "car/traffic.hpp"
 #include "common/game_identity.hpp"
 #include "car/presentation_worker.hpp"
 #include "common/frame_monitor.hpp"
@@ -10,6 +11,7 @@
 #include "render/vulkan_engine_view.hpp"
 #include "render/engine_scene.hpp"
 #include "render/route_upload.hpp"
+#include "render/railway_upload.hpp"
 #include "render/route_preload_worker.hpp"
 #include "world/terrain_memory.hpp"
 #include "world/route_window.hpp"
@@ -395,6 +397,9 @@ struct VulkanEngineView::Impl {
     std::uint64_t hallRevision{};
     vk::DeviceSize hallCapacity{};
     vk::UniqueBuffer vertexBuffer;
+    std::optional<uint32_t> railwayFamily;
+    std::unique_ptr<trains::RailwayBuffers> railwayBuffers;
+    std::shared_ptr<const trains::Slice> railwayFlight;
     std::byte* vertexMapped=nullptr;
     vk::DeviceSize vertexBegin=0,vertexEnd=0;
     vk::UniqueDeviceMemory terrainMemory;
@@ -451,7 +456,9 @@ struct VulkanEngineView::Impl {
     static constexpr int designs=EngineScene::trafficDesigns;
     std::array<CarGeometry,2*designs> carGeometry{};
     std::array<DrawRange,2*designs> carColour{};
-    std::array<DrawRange,designs> carCards{},carBeams{};
+    static constexpr int cardDesigns=EngineScene::stakeCard-EngineScene::sevenCard+1;
+    std::array<DrawRange,cardDesigns> carCards{};
+    std::array<DrawRange,designs> carBeams{};
     std::array<std::array<DrawRange,designs>,sun_shadow::levels.size()> carSun{};
     using ModelCounts=std::array<uint32_t,EngineScene::lodCount>;
     ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
@@ -1072,7 +1079,11 @@ struct VulkanEngineView::Impl {
             throw std::runtime_error("No Vulkan adapter with graphics, compute, presentation and swapchain support. Check the Vulkan driver for your GPU.");
         }
         const float priority = 1;
-        const vk::DeviceQueueCreateInfo queueInfo({}, queueFamily, 1, &priority);
+        std::vector<vk::DeviceQueueCreateInfo> queues{{{},queueFamily,1,&priority}};
+#if ENGINE_RAILWAY
+        railwayFamily=trains::transferFamily(adapter);
+        if(railwayFamily) queues.emplace_back(vk::DeviceQueueCreateFlags{},*railwayFamily,1,&priority);
+#endif
         std::vector<const char*> deviceExtensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         const auto diagnostic=VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
         const auto extensionsAvailable=adapter.enumerateDeviceExtensionProperties();
@@ -1089,7 +1100,7 @@ struct VulkanEngineView::Impl {
         std::fprintf(stderr,"[render] Vulkan adapter %s, driver %u\n",info.deviceName.data(),info.driverVersion);
         vk::PhysicalDeviceFeatures enabled{};
         enabled.robustBufferAccess=adapter.getFeatures().robustBufferAccess;
-        device = adapter.createDeviceUnique(vk::DeviceCreateInfo({}, 1, &queueInfo, 0, nullptr,
+        device = adapter.createDeviceUnique(vk::DeviceCreateInfo({}, uint32_t(queues.size()), queues.data(), 0, nullptr,
                                             uint32_t(deviceExtensions.size()),deviceExtensions.data(),&enabled));
         if(checkpoints) {
             markPass=reinterpret_cast<PFN_vkCmdSetCheckpointNV>(device->getProcAddr("vkCmdSetCheckpointNV"));
@@ -1188,12 +1199,14 @@ struct VulkanEngineView::Impl {
     }
 
     ~Impl() {
+        scene.detachTrainUpload();
         display.detach();
         // Destructors must not throw, including when a device-lost error is unwinding draw().
         uploadPool.reset(); // join before destroying any Vulkan objects
         if(plantBake.valid()) plantBake.wait();
         if (device) {
             vkDeviceWaitIdle(*device);
+            railwayBuffers.reset();
             if(vertexMapped) device->unmapMemory(*vertexMemory);
             if(plantMapped) device->unmapMemory(*plantStagingMemory);
         }
@@ -2104,6 +2117,19 @@ struct VulkanEngineView::Impl {
         if (!freeCamera && (scene.truck.driving || scene.boat.aboard)) updateVehicleHud(dockVisible);
         const bool winchClick=!freeCamera && cameraReady && ((scene.truck.driving && scene.truck.hasWinch()) || scene.boat.aboard) &&
                               lineInput(mouse,leftClick,leftHeld);
+        if(!uiInput.escapeReserved && uiInput.pressed[GLFW_KEY_Y]) {
+            if(uiInput.keys[GLFW_KEY_LEFT_SHIFT] || uiInput.keys[GLFW_KEY_RIGHT_SHIFT]) scene.recoverTrain();
+            else scene.throwNearestPoint();
+        }
+        if(auto message=scene.takeRailMessage();!message.empty()) {
+            lineHint=2;
+            lineMessage=std::move(message);
+        }
+        if(!winchClick && leftClick && cameraReady && !panelCapture && !cameraMotion.moving() &&
+           !uiInput.escapeReserved && chrome.action().empty()) {
+            const auto ray=pointerRay(windowMouse);
+            if(scene.pickPointLever(ray.position,ray.direction)) return {};
+        }
         if(!winchClick && !freeCamera && leftClick && cameraReady && !cameraMotion.moving() &&
            (scene.truck.driving || scene.boat.aboard) && !(dockVisible && hud.action() == "dock")) {
             const auto ray=pointerRay(windowMouse);
@@ -2735,6 +2761,10 @@ struct VulkanEngineView::Impl {
             }
             updateChrome(gui, data.incomplete);
             chrome.render();
+            if(lineHint>0 && !scene.boat.aboard && overlaysVisible && !dialogue.active()) {
+                rectangle({18,chromeHeight-101,textWidth(lineMessage.c_str(),14)+20,26},{29,36,38,222});
+                text(lineMessage.c_str(),{28,chromeHeight-95},14,ivory);
+            }
             if (!freeCamera && overlaysVisible && !dialogue.active() && anchor == Anchor::radio && radioOn && !radioMessage.empty()) {
                 text(radioMessage.c_str(), {28, chromeHeight - 68}, 14, ivory);
             }
@@ -3201,7 +3231,7 @@ struct VulkanEngineView::Impl {
         if (bytes <= vertexCapacity && vertexBuffer) {
             return;
         }
-        device->waitIdle();
+        queue.waitIdle();
         if(vertexMapped) device->unmapMemory(*vertexMemory);
         vertexMapped=nullptr;
         vertexBegin=vertexEnd=0;
@@ -3283,7 +3313,7 @@ struct VulkanEngineView::Impl {
         if (bytes <= momentCapacity && momentBuffer) {
             return;
         }
-        device->waitIdle();
+        queue.waitIdle();
         momentBuffer.reset();
         momentMemory.reset();
         momentCapacity = std::max(bytes + bytes / 4, momentCapacity);
@@ -3866,7 +3896,7 @@ struct VulkanEngineView::Impl {
     // Uploads the avatar's geometry and textures and gives every material its descriptor set, replacing the
     // previous avatar's once the GPU is done with them.
     void uploadCharacter(const character::Model& model) {
-        device->waitIdle();
+        queue.waitIdle();
         characterReady = false;
         characterSets.clear();
         characterPool.reset();
@@ -3932,7 +3962,7 @@ struct VulkanEngineView::Impl {
     }
 
     void resize(int width, int height) {
-        device->waitIdle();
+        queue.waitIdle();
         routeFrames.save(*device);
         frame.reset();
         framebufferWidth = width;
@@ -4479,7 +4509,7 @@ struct VulkanEngineView::Impl {
     }
 
     static bool trafficCard(size_t i) {
-        return i>=EngineScene::sevenCard && i<=EngineScene::saloonCard;
+        return i>=EngineScene::sevenCard && i<=EngineScene::stakeCard;
     }
 
     void uploadTraffic() {
@@ -4524,7 +4554,7 @@ struct VulkanEngineView::Impl {
                 return lights.lightDirection.z>0 && sun_shadow::levels[j].casts(
                     Vector3Subtract(p,rayEye),lights.lightDirection,radius);
             });
-        for(int i=0;i<designs;++i) {
+        for(int i=0;i<cardDesigns;++i) {
             const auto& cards=scene.instances()[EngineScene::sevenCard+i];
             carCards[i]={uint32_t(trafficStream.size()),uint32_t(cards.size())};
             trafficStream.insert(trafficStream.end(),cards.begin(),cards.end());
@@ -4702,7 +4732,7 @@ struct VulkanEngineView::Impl {
         command->bindVertexBuffers(1,*trafficBuffer,vk::DeviceSize(0));
         if(!casters) {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->sceneryPipeline);
-            for(int i=0;i<designs;++i) if(carCards[i].count) {
+            for(int i=0;i<cardDesigns;++i) if(carCards[i].count) {
                 const auto k=EngineScene::sevenCard+i;
                 command->drawIndexed(modelSizes[k],carCards[i].count,modelStarts[k],0,carCards[i].first);
             }
@@ -5109,6 +5139,7 @@ struct VulkanEngineView::Impl {
                              1.f/std::hypot(1.f,diagonal));
         const auto positioned=timing ? glfwGetTime() : 0.;
         EngineScene::BuildTimes stages;
+        double railwayDrawMs=0;
         EngineScene::WorkshopDraw workshopDraw;
         {
             const auto candidate=scene.routeCandidate();
@@ -5118,6 +5149,18 @@ struct VulkanEngineView::Impl {
             scene.stageRouteUpload(cached!=routeBuffers.end() && cached->second.upload.slice?
                                    cached->second.upload.ready():pendingRoutes.upload.ready(),mainMenu);
         }
+#if ENGINE_RAILWAY
+        if(!railwayBuffers && scene.trafficNetwork() && scene.trafficNetwork()->rail) {
+            try {
+                railwayBuffers=std::make_unique<trains::RailwayBuffers>(adapter,*device,queueFamily,railwayFamily);
+            } catch(const std::runtime_error&) {
+                if(!railwayFamily) throw;
+                railwayFamily.reset();
+                railwayBuffers=std::make_unique<trains::RailwayBuffers>(adapter,*device,queueFamily,std::nullopt);
+            }
+            scene.trainUpload=railwayBuffers->upload;
+        }
+#endif
         const auto& vertices = scene.build(state, airflow,uiInput.seconds,
             (!engineBaseline || liveEntry) && !freeCamera && !cameraMotion.moving(),timing ? &stages : nullptr,&workshopDraw);
         inspection=scene.routeInspection(routeView);
@@ -5269,6 +5312,9 @@ struct VulkanEngineView::Impl {
             fence=device->waitForFences(*finished,VK_TRUE,gpuWaitSliceNs);
         }
         check(fence,"Wait for Vulkan render");
+        railwayFlight=scene.trainSlice;
+        if(railwayFlight && (!railwayBuffers || railwayFlight->generation!=railwayBuffers->upload->generation))
+            railwayFlight.reset();
         routeFrames.save(*device);
         updateRouteBuffers();
         const auto waited=timing ? glfwGetTime() : 0.;
@@ -5862,6 +5908,12 @@ struct VulkanEngineView::Impl {
                 const auto end=std::max(scene.vehicleCasterStart(),scene.vehicleCasterEnd());
                 command->draw(uint32_t(end)-first,1,first,0);
             } else if(!planetMode) drawWithHall(0,blurring ? propellerStart+solidRotor : meshCount);
+            if(railwayFlight && !planetMode) {
+                const auto before=timing?glfwGetTime():0.;
+                railwayBuffers->draw(*command,*railwayFlight);
+                command->bindVertexBuffers(0,*vertexBuffer,vertexOffset);
+                if(timing) railwayDrawMs+=1000*(glfwGetTime()-before);
+            }
             if(dustStart>meshCount) command->draw(dustStart-meshCount,1,meshCount,0);
             if(!far && markPass) markPass(*command,&passNames[7]);
             if(!planetMode && !terrain.empty()) {
@@ -6066,8 +6118,10 @@ struct VulkanEngineView::Impl {
         timingPending=timing && bool(gpuTiming);
         command->end();
         device->resetFences(*finished);
-        const vk::PipelineStageFlags waitStage = vk::PipelineStageFlagBits::eColorAttachmentOutput;
-        const vk::SubmitInfo submit(1, &*acquired, &waitStage, 1, &*command, 1, &*frame->rendered[index]);
+        const vk::PipelineStageFlags waitStages[]={vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                                                  vk::PipelineStageFlagBits::eVertexInput};
+        const vk::Semaphore waits[]={*acquired,railwayFlight?railwayBuffers->acquire(*railwayFlight):vk::Semaphore{}};
+        const vk::SubmitInfo submit(waits[1]?2:1,waits,waitStages,1,&*command,1,&*frame->rendered[index]);
         const vk::PresentInfoKHR present(1, &*frame->rendered[index], 1, &*frame->swapchain, &index);
         // Never apply input to a different vehicle after a seat change.
         if(!scene.truck.driving || mainMenu || freeCamera) pendingDrive.reset();
@@ -6115,6 +6169,15 @@ struct VulkanEngineView::Impl {
             if(journey && !mainMenu) journey->onPresent();
             if(presentedFrames%60==1) {
                 sampleDeviceMemory();
+                if(timing && scene.trainUpload) {
+                    auto& ring=*scene.trainUpload;
+                    std::fprintf(stderr,"[railway] %s tick=%llu updates=%llu scene_ms=%.4f render_ms=%.4f "
+                        "simulation_ms=%.4f geometry_ms=%.4f bytes=%llu capacity=%zu dropped=%llu\n",
+                        stages.detail,static_cast<unsigned long long>(stages.railTick),
+                        static_cast<unsigned long long>(stages.railUpdates),stages.railway,railwayDrawMs,
+                        stages.simulation,stages.geometry,static_cast<unsigned long long>(ring.bytes.load()),
+                        ring.capacity*(railwayFamily?2:1),static_cast<unsigned long long>(ring.dropped.load()));
+                }
                 if(timing && readMemory) std::fprintf(stderr,"[gpu-memory] local %llu peak %llu budget %llu bytes\n",
                     static_cast<unsigned long long>(localUsed),static_cast<unsigned long long>(localPeak),
                     static_cast<unsigned long long>(localBudget));

@@ -3,6 +3,8 @@
 #include "electrical/workshop_power.hpp"
 #include "render/engine_scene.hpp"
 #include "car/traffic.hpp"
+#include "railway/runtime.hpp"
+#include "railway/models.hpp"
 #include "render/sky_lighting.hpp"
 #include "render/sun_shadows.hpp"
 #include "workshop/workshop_layout.hpp"
@@ -2301,6 +2303,8 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     mark(&BuildTimes::trucks);
     buildTraffic();
     mark(&BuildTimes::traffic);
+    buildTrains(frameSeconds,times);
+    mark(&BuildTimes::railway);
     const bool renderTruck=detailedTruck;
     hangarStart=vertices.size();
     if(detailedWorkshop) {
@@ -4418,7 +4422,7 @@ std::array<std::vector<EngineSceneVertex>,EngineScene::lodCount> EngineScene::sc
     tube(crown,{0,0,.57f},{0,0,.32f},.85f,0.f,endWood,false,6);
     tube(crown,{0,0,.57f},{0,0,1},.85f,0.f,endWood,false,6);
     crossingModels(models[crossingGate],models[crossingCard]);
-    for(int i=hangarCard;i<=saloonCard;++i)
+    for(int i=hangarCard;i<=stakeCard;++i)
         quad(models[i],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{float(i-hangarCard),0,0,-22});
     trafficModels(models[signPost],models[signCard]);
     grassModels(models);
@@ -6432,6 +6436,11 @@ void EngineScene::resetTerrainFrame(bool projectionChanged) {
     trafficScenery.reset();
     trafficPoses.clear();
     trafficWorker.reset();
+    // The railway worker retains its route and reprojects it on the next origin sample.
+    trainHolds.clear();
+    manualHolds.clear();
+    lastRail.reset();
+    ++railRevision;
     barriers.clear();
     posts.clear();
     postCentre.reset();
@@ -7231,6 +7240,7 @@ void EngineScene::Lighting::addVehicle(VehicleLights rig) {
 #include "render/fishing_boat.inl"
 #include "render/truck_fleet.inl"
 #include "render/traffic.inl"
+#include "render/trains.inl"
 #include "render/delivery.inl"
 #include "render/winch.inl"
 #include "render/boat_lines.inl"

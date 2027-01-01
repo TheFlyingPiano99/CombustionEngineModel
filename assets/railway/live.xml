@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<!-- Choose three connected, safely spaced sites in track order.
+     To bind a particular OSM object add e.g. station="node/1234". -->
+<service id="2" stations="live" repeatSeconds="1800" offsetSeconds="0" terminal="reverse" speed="13.8">
+  <stock model="rail-t93"/>
+  <stock model="rail-c3"/>
+  <stock model="rail-a2"/>
+  <stop name="Origin" fraction="0.16" departure="00:00:00" dwell="12"/>
+  <stop name="Intermediate" fraction="0.50" departure="00:05:00" dwell="14"/>
+  <stop name="Terminus" fraction="0.84" departure="00:10:00" dwell="18"/>
+</service>

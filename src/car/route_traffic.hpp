@@ -1,14 +1,18 @@
 #pragma once
-#include "world/route_graph.hpp"
+#include "railway/network.hpp"
 #include "car/traffic.hpp"
 
 namespace traffic {
 // Adapt a resolved district to the existing driver. The routing graph
 // alone supplies legal transitions. Geometry is sampled only for driving.
 inline Roads fromCurves(const world::routes::Graph& graph,std::span<const world::routes::Curve> curves,
-                        bool driveLeft,bool useKnots=false) {
+                        bool driveLeft,bool useKnots=false,
+                        std::span<const world::routes::Turnout> points={},
+                        std::span<const world::routes::Group> contacts={}) {
     using namespace world::routes;
     Roads roads;
+    if(std::ranges::any_of(curves,[](auto& c){return c.source.mode==Mode::rail;}))
+        roads.rail=std::make_shared<const trains::Network>(graph,curves,points,contacts);
     std::vector<int> laneIds(graph.edges.size(),-1);
     // Give connected lane mouths a common occupancy ID without allowing
     // extra turns through the node. Exits below remain edge-specific.

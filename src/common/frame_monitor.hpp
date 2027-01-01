@@ -13,6 +13,7 @@ namespace performance {
         std::uint64_t committed, peakCommitted, resident;
     };
     std::optional<ProcessMemory> processMemory() noexcept;
+    std::optional<double> residentMiB();
 #ifdef _WIN32
     bool installProcessLimit() noexcept;
 #endif

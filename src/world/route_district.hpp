@@ -29,21 +29,21 @@ inline std::vector<Area> outerCells(std::span<const Area> local,std::span<const 
 // need a particular way before the preload worker reaches it.
 class HorizontalPlans {
     struct Entry {std::once_flag once; HorizontalPlan plan; std::atomic<bool> ready=false;};
-    std::map<std::vector<XY>,Entry> entries;
+    std::map<std::pair<Mode,std::vector<XY>>,Entry> entries;
     std::mutex mutex;
 public:
     const HorizontalPlan& get(const Way& way,const LocalFrame& frame) {
         Entry* entry;
         {
             std::lock_guard lock(mutex);
-            entry=&entries.try_emplace(way.points).first->second;
+            entry=&entries.try_emplace(std::pair{way.attributes.mode,way.points}).first->second;
         }
         std::call_once(entry->once,[&]{entry->plan=horizontalPlan(way,frame);entry->ready=true;});
         return entry->plan;
     }
     bool ready(const Way& way) {
         std::lock_guard lock(mutex);
-        auto it=entries.find(way.points);
+        auto it=entries.find({way.attributes.mode,way.points});
         return it!=entries.end() && it->second.ready.load();
     }
     // Called after the district has requested every way.
@@ -52,7 +52,7 @@ public:
         size_t n=sizeof(*this);
         for(auto& [key,entry]:entries) {
             const auto& p=entry.plan;
-            n+=sizeof(key)+sizeof(entry)+4*sizeof(void*)+(key.capacity()+p.points.capacity())*sizeof(XY)+
+            n+=sizeof(key)+sizeof(entry)+4*sizeof(void*)+(key.second.capacity()+p.points.capacity())*sizeof(XY)+
                p.directions.capacity()*sizeof(Vec)+p.samples.capacity()*sizeof(PlanSample);
         }
         return n;
@@ -62,7 +62,7 @@ public:
 struct District {
     struct Port { size_t route,knot; };
     struct Join { Port a,b; };
-    std::vector<Curve> roads;
+    std::vector<Curve> roads; // shared source index for both modes
     std::vector<size_t> local;
     std::vector<Join> joins;
 
@@ -136,8 +136,7 @@ struct District {
             auto plan=prepared?prepared->get(way,frame).samples:planCurve(way,frame);
             if(paint) paint->push_back(std::move(plan));
             const auto& samples=paint?paint->back():plan;
-            if(source==&near) local.push_back(a.mode==Mode::road?roads.size():SIZE_MAX);
-            if(a.mode!=Mode::road) continue;
+            if(source==&near) local.push_back(roads.size());
             auto& curve=roads.emplace_back();
             curve.source=a;
             curve.closed=way.points.front()==way.points.back();
@@ -165,7 +164,11 @@ struct District {
             }
         }
         sample(terrain,cancel);
-        for(auto& road:roads) updateFrames(road,std::vector<Vec>(road.stations.size(),{0,0,1}));
+        for(auto& road:roads) {
+            for(auto& s:road.stations) s.position.z+=bedDepth(road.source.mode);
+            road.bankLimit=Settings{}.profile(road.source).bank;
+            updateFrames(road,std::vector<Vec>(road.stations.size(),{0,0,1}));
+        }
     }
 
     // Replace complete source intervals. Offsets translate local contact
@@ -212,6 +215,12 @@ struct District {
         for(auto [a,b]:joins) {
             auto x=distance(a),y=distance(b);
             if(x && y) out.contacts.push_back({a.route,b.route,0,{},false,*x,*x,*y,*y});
+        }
+        for(auto t:detail.turnouts) {
+            t.throughDistance+=offset.at(t.through);
+            t.branch=local.at(ways[t.branch]);
+            t.through=local.at(ways[t.through]);
+            out.turnouts.push_back(t);
         }
         for(const auto& g:detail.contacts) {
             const auto a=local.at(ways[g.a]),b=local.at(ways[g.b]);

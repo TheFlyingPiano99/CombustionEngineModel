@@ -312,6 +312,11 @@ size_t footprint(const Snapshot& s) {
     if(s.product || s.districtOnly) {
         const auto& roads=s.product?*s.product->traffic:*s.districtOnly;
         n+=sizeof(roads)+bytes(roads.lanes)+bytes(roads.exits)+bytes(roads.cumulative)+bytes(roads.links);
+        if(auto& rail=roads.rail) {
+            n+=sizeof(*rail)+bytes(rail->curves)+bytes(rail->edges)+bytes(rail->points)+bytes(rail->conflicts);
+            for(auto& c:rail->curves) n+=bytes(c.stations);
+            for(auto& e:rail->edges) n+=bytes(e.exits);
+        }
         for(const auto& lane:roads.lanes) n+=bytes(lane.samples)+bytes(lane.along);
         for(const auto& row:roads.links) n+=bytes(row);
         for(const auto& row:roads.exits) n+=bytes(row);
@@ -447,7 +452,8 @@ struct Completed {
 static Vector4 material(route_draw::Kind kind) {
     using route_draw::Kind;
     switch(kind) {
-    case Kind::timber: return {.28f,.19f,.12f,0};
+    case Kind::timber: return route_draw::tieProfile().tie.colour;
+    case Kind::clip: return route_draw::tieProfile().clips.front().colour;
     case Kind::steel: return {.57f,.56f,.54f,-.85f};
     case Kind::web: return {.35f,.24f,.18f,-.35f};
     case Kind::guard: return {.63f,.65f,.67f,-.55f};
@@ -951,7 +957,8 @@ void districtRouting(route_draw::Product& product,const Resolution& local,const 
     product.connections=std::make_shared<const Graph>(graph(local));
     auto roads=cache.district->splice(local,cache.runs);
     product.traffic=std::make_shared<const traffic::Roads>(
-        traffic::fromCurves(graph(roads),roads.curves,traffic::rules(frame.origin()).left,true));
+        traffic::fromCurves(graph(roads),roads.curves,traffic::rules(frame.origin()).left,true,
+                            roads.turnouts,roads.contacts));
     if(std::getenv("ENGINE_TEST_ROUTE_TRACE"))
         std::fprintf(stderr,"[district] %zu roads %zu joins %zu lanes %zu local runs\n",
             roads.curves.size(),roads.contacts.size(),product.traffic->lanes.size(),cache.runs.size());

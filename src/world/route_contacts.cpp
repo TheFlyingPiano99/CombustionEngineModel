@@ -1005,6 +1005,26 @@ Resolution transitions(const ContactPlan& plan,const Ground& ground,double reach
     auto turnouts=plan.turnouts;
     if(counts) ++counts->contactFits;
     fitPlanes(candidate,plan.frames,plan.heights,reach,&ground,roadGrade);
+    // Plane fitting can remeasure both curves. Recover the contact by
+    // source parameter and seat the tip on the final through-track frame.
+    for(auto& t:turnouts) {
+        const auto& host=candidate[t.through];
+        auto& branch=candidate[t.branch];
+        const auto before=input[t.through].at(t.throughDistance);
+        if(host.stations.back().sourceParameter>host.stations.front().sourceParameter)
+            t.throughDistance=host.distanceAtSource(before.sourceParameter).value_or(t.throughDistance);
+        auto p=host.at(t.throughDistance);
+        auto& tip=t.atStart?branch.stations.front():branch.stations.back();
+        tip.position=p.position;
+        tip.tangent=p.tangent*(dot(tip.tangent,p.tangent)<0?-1.:1.);
+        tip.up=p.up;
+        for(size_t i=1;i<branch.stations.size();++i) {
+            const auto& prev=branch.stations[i-1];
+            auto& at=branch.stations[i];
+            at.distance=prev.distance+length(at.position-prev.position);
+        }
+        repairFrames(branch,"seated turnout");
+    }
     for(const auto& c:candidate) if(auto error=checkGround(c,ground)) {
         out.failure=error;
         return out;

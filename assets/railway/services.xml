@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<service id="1" repeatSeconds="600" offsetSeconds="0" terminal="reverse" speed="13.8">
+  <stock model="rail-t93"/>
+  <stock model="rail-c3"/>
+  <stock model="rail-a2"/>
+  <stock model="rail-a1" reversed="true"/>
+  <stock model="rail-a4"/>
+  <stop name="Valmont" fraction="0.16" departure="00:00:00" dwell="12"/>
+  <stop name="Rosenau" fraction="0.50" departure="00:02:00" dwell="14"/>
+  <stop name="Lindenhof" fraction="0.84" departure="00:04:00" dwell="18"/>
+</service>

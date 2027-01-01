@@ -51,7 +51,11 @@ void updateFrames(Curve& curve,std::span<const Vec> normals) {
         const auto prev=i ? i-1 : curve.closed ? s.size()-2 : i;
         const auto next=i+1<s.size() ? i+1 : curve.closed ? 1 : i;
         const Vec a=s[i].position-s[prev].position,b=s[next].position-s[i].position;
-        s[i].tangent=unit(unit(a,{})+unit(b,{}),unit(b,unit(a)));
+        // Uneven samples around a rail knot need the derivative of the
+        // nonuniform interpolant. An unweighted average biases short spans.
+        if(curve.source.mode==Mode::rail && length(a)>1e-8 && length(b)>1e-8)
+            s[i].tangent=unit(unit(a)*length(b)+unit(b)*length(a),unit(b));
+        else s[i].tangent=unit(unit(a,{})+unit(b,{}),unit(b,unit(a)));
         s[i].up=banked(s[i].tangent,normals[i],prior,curve.bankLimit);
         prior=s[i].up;
     }
@@ -66,8 +70,35 @@ Station Curve::at(double distance) const {
     const double ds=b.distance-a.distance,t=(distance-a.distance)/ds;
     const Vec da=a.tangent*ds,db=b.tangent*ds;
     Station p=a;
-    p.position=hermite(a.position,b.position,da,db,t);
-    p.tangent=unit((b.position-a.position)*(6*t*(1-t))+da*((1-t)*(1-3*t))+db*(t*(3*t-2)),a.tangent);
+    if(source.mode==Mode::rail) {
+        // Quintic Hermite in distance. Both incident spans use the same
+        // normal acceleration at a knot, including across a closed seam.
+        const auto curvature=[&](size_t k) {
+            const size_t last=stations.size()-1;
+            if(!closed && (!k || k==last)) return Vec{};
+            const auto& left=stations[k?k-1:last-1];
+            const auto& right=stations[k==last?1:k+1];
+            const auto tangent=stations[k].tangent;
+            double width=right.distance-left.distance;
+            if(k==last || !k) width+=length();
+            auto d=right.tangent-left.tangent;
+            // Keep compact terrain lifts compact at the boundary with
+            // level track. Both incident spans must agree on zero grade rate.
+            if(tangent.z==0 && (left.tangent.z==0 || right.tangent.z==0)) d.z=0;
+            return (d-tangent*dot(d,tangent))*(ds*ds/std::max(width,1e-8));
+        };
+        const auto i=size_t(it-stations.begin());
+        const Vec u=curvature(i-1)*.5,v=curvature(i)*.5;
+        const Vec delta=b.position-a.position;
+        const Vec c3=delta*10-da*6-db*4-u*3+v;
+        const Vec c4=da*8+db*7-delta*15+u*3-v*2;
+        const Vec c5=delta*6-(da+db)*3-u+v;
+        p.position=a.position+(da+(u+(c3+(c4+c5*t)*t)*t)*t)*t;
+        p.tangent=unit(da+(u*2+(c3*3+(c4*4+c5*(5*t))*t)*t)*t,a.tangent);
+    } else {
+        p.position=hermite(a.position,b.position,da,db,t);
+        p.tangent=unit((b.position-a.position)*(6*t*(1-t))+da*((1-t)*(1-3*t))+db*(t*(3*t-2)),a.tangent);
+    }
     p.up=banked(p.tangent,a.up*(1-t)+b.up*t,a.up,bankLimit);
     p.distance=distance;
     p.sourceParameter=std::lerp(a.sourceParameter,b.sourceParameter,t);
@@ -100,7 +131,7 @@ Curve limitBank(const Curve& trace,double maxSlope) {
     return result;
 }
 
-static std::vector<Vec> handles(std::span<const XY> points,bool closed,double departure) {
+static std::vector<Vec> handles(std::span<const XY> points,bool closed,double departure,bool railway) {
     std::vector<Vec> directions;
     directions.reserve(points.size());
     const size_t last=points.size()-1;
@@ -113,7 +144,11 @@ static std::vector<Vec> handles(std::span<const XY> points,bool closed,double de
         // A cubic lies inside the hull of its control points. Limit each
         // control handle to the allowed lateral departure and local chord.
         const double shortest=(!i || i==last) && !closed ? length(a+b) : std::min(length(a),length(b));
-        directions.push_back(d*std::min(shortest,3*departure));
+        // A long rail chord needs enough tangent length to ease into a
+        // bend. Limit the lateral displacement of the control polygon.
+        const double turn=std::max(length(cross(unit(a,d),d)),length(cross(unit(b,d),d)));
+        const double limit=railway ? 3*departure/std::max(.001,turn) : 3*departure;
+        directions.push_back(d*std::min(shortest,limit));
     }
     return directions;
 }
@@ -124,7 +159,7 @@ HorizontalPlan horizontalPlan(const Way& way,const LocalFrame& frame) {
     points.reserve(way.points.size());
     for(auto p:way.points) points.push_back(localPoint(p,frame));
     if(points.size()<2) return {};
-    directions=handles(points,points.front()==points.back(),Settings{}.departure);
+    directions=handles(points,points.front()==points.back(),Settings{}.departure,way.attributes.mode==Mode::rail);
     for(size_t i=0;i<points.size();++i) {
         samples.push_back({points[i],way.points[i],double(i)});
         if(i+1==points.size() || directions.empty()) continue;
@@ -207,7 +242,7 @@ std::optional<Curve> tracePlan(const Attributes& src,const HorizontalPlan& plan,
 
 std::optional<Curve> traceCurve(const Attributes& src,std::span<const XY> points,const Ground& ground,Settings cfg) {
     if(points.size()<2) return {};
-    return samplePlan(src,points,handles(points,points.front()==points.back(),cfg.departure),ground,cfg);
+    return samplePlan(src,points,handles(points,points.front()==points.back(),cfg.departure,src.mode==Mode::rail),ground,cfg);
 }
 
 double Penetration::liftAt(double distance,double reach) const {

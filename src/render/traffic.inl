@@ -145,6 +145,15 @@ void EngineScene::Lighting::addTraffic(const traffic::Pose& car,Vector3 eye) {
 }
 
 void EngineScene::buildTraffic() {
+#if ENGINE_RAILWAY
+    static_assert(stakeCard-tankCard+1==std::size(trains::fleet));
+    for(int k=tankCard;k<=stakeCard;++k) if(!captures[k-hangarCard]) {
+        const auto& d=trains::fleet[k-tankCard];
+        const auto& model=fbx::asset(d.model);
+        auto portrait=trains::portrait(d,model,unitsPerMeter);
+        capture(SceneryLod(k),portrait);
+    }
+#endif
     if(trafficPoses.empty() && captures[sevenCard-hangarCard]) return;
     if(!trafficProxy) trafficProxy=std::make_unique<Car>();
     auto& t=*trafficProxy;
@@ -191,6 +200,19 @@ void EngineScene::buildTraffic() {
 }
 
 void EngineScene::selectTrafficCards(Vector3 eye,float reach) {
+    for(int k=tankCard;k<=stakeCard;++k) batches[k].clear();
+    if(!planetOverview) for(auto& car:trainCards) {
+        const auto& src=captures[tankCard+car.type-hangarCard];
+        if(!src || Vector3DistanceSqr(eye,car.p)>reach*reach) continue;
+        auto p=Vector3Add(car.p,Vector3Transform(src->centre,MatrixRotateZ(car.yaw)));
+        int view=PlantAtlas::trafficView(Vector3Subtract(eye,p),car.yaw,PlantAtlas::trainBearings);
+        int address=PlantAtlas::trainStart+car.type*PlantAtlas::trainViews+view;
+        const int ring=view/PlantAtlas::trainBearings;
+        const float angle=ring*tau/12;
+        float height=src->halfHeight*std::cos(angle)+src->radius*std::sin(angle);
+        batches[tankCard+car.type].push_back({{p.x,p.y,p.z,car.yaw},
+            {src->radius,height,0,float(ring==3?-address:address)}});
+    }
     for(int k=sevenCard;k<=saloonCard;++k) {
         auto& batch=batches[k];
         batch.clear();

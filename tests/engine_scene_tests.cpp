@@ -6004,7 +6004,28 @@ int main(int argc, char** argv) try {
                     require(last[0].a && last[tree?4:2].a,
                             "Coverage must survive down to the last view and shadow mip");
                 }
-                const auto overhead=EngineScene::foliageAtlas(models,1.f);
+                EngineScene::CardSources changedCards{};
+#if ENGINE_RAILWAY
+                constexpr size_t wagon=EngineScene::coveredCard-EngineScene::hangarCard;
+                require(bool(scene->cardSources()[wagon]),"Covered wagon FBX missing from atlas");
+                auto repaint=std::make_shared<EngineScene::CardSource>(*scene->cardSources()[wagon]);
+                for(auto& v:repaint->mesh) v.material={.97f,.04f,.92f,0};
+                changedCards[wagon]=repaint;
+#endif
+                const auto overhead=EngineScene::foliageAtlas(models,1.f,changedCards);
+#if ENGINE_RAILWAY
+                for(int view:{0,Atlas::trainBearings/4,Atlas::trainBearings+2,Atlas::trainViews-1}) {
+                    int frame=Atlas::trainStart+(EngineScene::coveredCard-EngineScene::tankCard)*Atlas::trainViews+view;
+                    auto offset=Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);
+                    int changed=0;
+                    for(int y=0;y<n/2;++y) for(int x=0;x<n/2;++x) {
+                        auto k=offset+y*n*Atlas::planes+x;
+                        auto a=atlas.pixels[k],b=overhead.pixels[k];
+                        if(a.a && b.a && (a.r!=b.r || a.g!=b.g || a.b!=b.b)) ++changed;
+                    }
+                    require(changed>12,"Repainted wagon must change each regenerated train view");
+                }
+#endif
                 int changedDepth=0;
                 for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
                     const int k=y*n*Atlas::planes+x;

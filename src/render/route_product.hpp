@@ -20,7 +20,8 @@ struct Product {
 inline void buildRouting(Product& product,const Resolution& network,const world::LocalFrame& frame) {
     product.connections=std::make_shared<const Graph>(graph(network));
     product.traffic=std::make_shared<const traffic::Roads>(
-        traffic::fromCurves(*product.connections,network.curves,traffic::rules(frame.origin()).left));
+        traffic::fromCurves(*product.connections,network.curves,traffic::rules(frame.origin()).left,false,
+                            network.turnouts,network.contacts));
 }
 
 template<class Vertex>

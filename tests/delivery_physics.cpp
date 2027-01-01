@@ -1,4 +1,5 @@
 #include "delivery/physics.hpp"
+#include "railway/deck.hpp"
 #include "car/winch.hpp"
 #include <source_location>
 #include <stdexcept>
@@ -53,6 +54,29 @@ int main() {
         d.frame.v={};
         b.advance(.002f,{},std::span(&d,1));
         verify(b.motion.p.x>initial.x && b.motion.v.x>1);
+    }
+    for(auto type:{trains::Type::stake,trains::Type::open}) {
+        Deck d{trains::wagonId(8,3),{},trains::wagonBoxes(type)};
+        Body cargo;
+        auto initial=Vec3{type==trains::Type::stake?4.75f:2.f,0,1.53f};
+        cargo.motion.p=initial;
+        cargo.motion.v=d.frame.v={10,0,0};
+        for(int i=0;i<2000;++i) {
+            d.frame.p=d.frame.v*.002f;
+            cargo.advance(.002f,{},std::span(&d,1));
+            cargo.motion.p-=d.frame.p;
+        }
+        verify(cargo.support==d.id && length(cargo.motion.p-initial)<.01f);
+        d.frame.w={0,0,1};
+        d.frame.q=rotateZ(.002f);
+        cargo.advance(.002f,{},std::span(&d,1));
+        verify(cargo.relative.p.y<-.002f);
+        auto release=d.frame.world({initial,{},{},{}});
+        verify(release.v.y>1.9f);
+        cargo.motion=release;
+        cargo.push({0,.30f,0},{21,0,70});
+        cargo.advance(.002f,{},{});
+        verify(!cargo.support && cargo.motion.v.y>1.9f && cargo.motion.w.z<0);
     }
     for(bool water:{false,true}) {
         Body load;
