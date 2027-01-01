@@ -76,6 +76,21 @@ int main() {
     require(bay.action() == "body0", "Body finish swatch");
     bay.update({}, true, 1280, 800, {800,580});
     require(bay.action() == "order", "Retry after blocked spawn");
+    bay.update({},false,1280,800,{670,210});
+    require(bay.action()=="customize","Customize an existing truck");
+    bay.update({},false,1280,800,{790,210});
+    require(bay.action()=="flatbed","Place trailer in the yard");
+    bay.customizing=true;
+    bay.update({},false,1280,800,{800,580});
+    require(bay.action().empty(),"No Apply without a parked truck");
+    bay.trucks={"Timber T4","Bare T4"};
+    bay.selected=1;
+    bay.update({},false,1280,800,{510,290});
+    require(bay.action()=="parked1","Select second truck");
+    bay.update({},false,1280,800,{510,250});
+    require(bay.action()=="parked0","Select first truck");
+    bay.update({},false,1280,800,{800,580});
+    require(bay.action()=="order","Apply selected mount");
     bay.render();
 
     ui::Document vehicle("vehicle.rml");

@@ -11,6 +11,7 @@ Winch::End EngineScene::boatEye(const Launch& b,Winch::Vec3 point) const {
 }
 
 Winch::End EngineScene::winchEndpoint(Hook a) const {
+    if(a.kind==Kind::trailer) return trailers.at(a.id).anchor(a.point);
     if(a.kind==Kind::crate) {
         auto it=crates.find(a.id);
         if(it==crates.end()) return {};
@@ -41,14 +42,26 @@ std::optional<Winch::Tow>& EngineScene::inbound(Hook v) {
     return v.kind==Kind::boat ? launchAt(v.id).tow : truckAt(v.id).incoming;
 }
 
-std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
+std::vector<EngineScene::WinchTarget> EngineScene::winchTargets(bool crane) const {
     std::vector<WinchTarget> result;
     const auto& w=activeWinch();
     if((!boat.aboard && (!truck.driving || !truck.hasWinch() || !truckInFrame())) || w.connected()) return result;
-    const auto from=winchSource().position;
+    if(!boat.aboard && !crane && (!truck.crane.secured || truck.trailer)) return result;
+    const auto from=crane?truck.crane.hook.position:winchSource().position;
     const auto add=[&](Hook a) {
         const auto p=winchEndpoint(a).position;
-        if(w.reaches(length(p-from))) result.push_back({a,meters(p.x,p.y,p.z)});
+        if(crane ? length(p-from)>std::nextafter(.20f,INFINITY) : !w.reaches(length(p-from))) return;
+        auto used=[&](Hook b){return b.kind==a.kind && b.id==a.id && length(b.point-a.point)<.001f;};
+        for(size_t i=0;i<fleet.size();++i)
+            if(used(truckAt(i).winch.target) || used(truckAt(i).crane.target)) return;
+        for(size_t i=0;i<launches.size();++i) if(used(launchAt(i).rig.winch.target)) return;
+        if(crane && a.kind!=Kind::tree && a.kind!=Kind::post) {
+            const float span=std::hypot(p.x-from.x,p.y-from.y);
+            const Vector2 axis=span>1.e-6f?Vector2{(p.x-from.x)/span,(p.y-from.y)/span}:Vector2{1,0};
+            if(planar_contact::deepest(barriers,{span*.5f,span*.5f+.012f,.012f},{from.x,from.y},axis,
+                    std::min(p.z,from.z)-.012f,std::max(p.z,from.z)+.012f).depth>0) return;
+        }
+        result.push_back({a,meters(p.x,p.y,p.z)});
     };
     constexpr float u=unitsPerMeter;
     for(const auto& patch:treePatches) {
@@ -60,8 +73,12 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
             add({Winch::Kind::tree,0,{p.x/u,p.y/u,p.z/u+std::min(.91f,.22f*s.z/u)}});
         }
     }
-    for(const auto& [id,body]:crates)
+    for(const auto& [id,body]:crates) {
+        if(crane) add({Kind::crate,size_t(id),{0,0,.37f}});
         for(float end:{-.32f,.32f}) add({Kind::crate,size_t(id),{end,0,.17f}});
+    }
+    if(crane) for(auto& [id,b]:trailers) if(!b.tractor)
+        for(float x:{-1.25f,1.25f}) for(float y:{-1.046f,1.046f}) add({Kind::trailer,size_t(id),{x,y,.814f}});
     for(auto p:posts) add({Kind::post,0,p});
     // One two-body tow per hull/chassis. Either end can still have an
     // independent shore line, anchor or mooring. No cyclic tow chains.
@@ -71,7 +88,7 @@ std::vector<EngineScene::WinchTarget> EngineScene::winchTargets() const {
         const auto pos=truckLocal(id);
         if(!pos || std::hypot(pos->x-from.x,pos->y-from.y)>Winch::limit+4) continue;
         const auto& t=truckAt(id);
-        if(t.incoming || Winch::vehicle(t.winch.target.kind)) continue;
+        if(t.incoming || t.trailer || !t.crane.secured || Winch::vehicle(t.winch.target.kind)) continue;
         if(t.hasWinch()) {
             const bool flipped=t.tilt().m[8]<.45f;
             for(size_t i=0;i<(flipped ? Winch::eyes.size() : 8u);++i)
@@ -148,6 +165,10 @@ bool EngineScene::connectWinch(Hook a) {
 
 void EngineScene::releaseLine(Hook source) {
     auto& w=drumFor(source);
+    if(source.kind==Kind::truck) {
+        auto& c=truckAt(source.id).crane;
+        if(Winch::vehicle(c.target.kind)) {inbound(c.target).reset();c.release();}
+    }
     if(Winch::vehicle(w.target.kind)) inbound(w.target).reset();
     if(source.kind==Kind::truck) truckAt(source.id).disconnectWinch();
     else w.disconnect();
@@ -193,7 +214,8 @@ bool EngineScene::pairAwake(Hook vehicle,Vector3 eye) {
 void EngineScene::advancePair(Hook vehicle,float seconds,Car::Controls keys,Launch::Controls helm) {
     const auto& tow=inbound(vehicle);
     const auto owner=tow ? tow->source : vehicle;
-    const auto target=drumFor(owner).target;
+    const auto target=owner.kind==Kind::truck && truckAt(owner.id).crane.attached() ?
+        truckAt(owner.id).crane.target:drumFor(owner).target;
     const bool paired=Winch::vehicle(target.kind);
     const auto step=[&](Hook v,float dt) {
         const bool driver=vehicle.kind==v.kind && vehicle.id==v.id;

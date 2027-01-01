@@ -36,9 +36,12 @@ inline constexpr std::array paints{
     Finish{"Ivory",.86f,.77f,.56f}, Finish{"Claret",.335f,.044f,.07f},
     Finish{"Mist",.38f,.54f,.56f}, Finish{"Ochre",.81f,.46f,.11f}
 };
+enum class Mount { timber, bare, crane };
+inline constexpr std::array mountNames{"Wooden bed","Bare chassis","Crane"};
 struct Livery {
     Model model=Model::truck;
     int body=0,wings=1;
+    Mount mount=Mount::timber;
     const Specification& spec() const { return catalogue.at(static_cast<size_t>(model)); }
     bool commercial() const { return model==Model::truck; }
 };

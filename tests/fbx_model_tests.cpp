@@ -1,4 +1,5 @@
 #include "railway/models.hpp"
+#include "car/equipment_layout.hpp"
 #include "render/vehicle_parts.hpp"
 #include "workshop/scene_units.hpp"
 #include <algorithm>
@@ -30,6 +31,62 @@ void checkEditedMesh(const char* path) {
               std::abs(v.position.z-1.5f)<1.e-5f,"Parent transform and centimetres");
         check(v.material.x==(right ? .2f : .9f) && v.material.z==(right ? .4f : .8f),"Indexed paint");
         check(std::abs(v.normal.z-1)<1.e-5f,"Generated normal on mirrored mesh");
+    }
+}
+
+void checkRunningBoards(const fbx::Triangles& body) {
+    // All six supports must survive removal of the load bed.
+    for(float side:{-1.f,1.f}) for(float station:{-.36f,.25f,.86f}) {
+        bool plate=false,channel=false,web=false;
+        for(size_t i=0;i<body.size();i+=3) {
+            const auto a=body[i].position,b=body[i+1].position,c=body[i+2].position;
+            if(std::max({std::abs(a.x-station),std::abs(b.x-station),std::abs(c.x-station)})>.07f) continue;
+            const auto [inner,outer]=std::minmax({side*a.y,side*b.y,side*c.y});
+            const auto [low,high]=std::minmax({a.z,b.z,c.z});
+            plate|=inner<=.435f && outer>=.449f && low<.649f && high>.8f && high<.849f;
+            channel|=inner<=.45f && outer>1.f && low>.61f && high>=.649f;
+            web|=inner<=.45f && outer>.7f && low<=.649f && high>.8f;
+        }
+        check(plate && channel && web,"Missing T4 running board rail plate, channel or gusset");
+    }
+}
+
+void checkTruckElbows(const fbx::Model& truck) {
+    using namespace vehicle_parts;
+    const auto& pipe=truck.require("Downpipe");
+    const auto& fixed=truck.require("Exhaust");
+    for(unsigned bank=0;bank<2;++bank) for(float travel:{-.025f,0.f,.025f}) {
+        const auto socket=exhaustSocket(exhaustJoint(true,tailpipeRim(true,-3.14f,bank)));
+        const Vector3 displacement{travel,0,-travel};
+        const auto port=Vector3Add(collectorSeats[bank],displacement);
+        unsigned outlet=0,inlet=0;
+        for(size_t i=0;i<pipe.size();i+=3) {
+            check(pipe[i].part<2,"Unbound T4 collector");
+            if(pipe[i].part!=bank) continue;
+            std::array<Vector3,3> points;
+            for(int j=0;j<3;++j) {
+                auto v=pipe[i+j];
+                check(v.part==bank,"Mixed collector bindings on one triangle");
+                flexDownpipe(v,displacement);
+                auto p=points[j]=v.position;
+                if(Vector3Distance(p,port)<tailpipeRadius+.0001f) ++inlet;
+                if(Vector3Distance(p,socket)<tailpipeRadius+.0001f) {
+                    ++outlet;
+                    check(std::abs(p.x-socket.x)<1.e-6f && std::abs(v.normal.x)<1.e-6f,
+                          "Downpipe must leave the elbow tangent to the tailpipe");
+                    check(std::ranges::any_of(fixed,[&](const auto& other) {
+                        return Vector3Equals(p,other.position) && Vector3Equals(v.normal,other.normal);
+                    }),"Open seam between moving downpipe and fixed exhaust");
+                }
+                check(p.z<.695f || p.z>.925f || std::abs(p.y)<.305f || std::abs(p.y)>.435f,
+                      "Downpipe intersects chassis rail");
+                check(p.z<.72f || p.z>.9f || std::abs(p.x-1.10f)>.08f,
+                      "Downpipe intersects front crossmember");
+            }
+            auto a=Vector3Subtract(points[1],points[0]),b=Vector3Subtract(points[2],points[0]);
+            check(Vector3DotProduct(Vector3CrossProduct(a,b),pipe[i].normal)>0,"Folded exhaust elbow");
+        }
+        check(inlet>=12 && outlet>=12,"Missing T4 elbow sections");
     }
 }
 
@@ -130,6 +187,14 @@ int main(int argc,char** argv) try {
               "Stand placement did not follow floor");
     }
 
+    const auto& crane=fbx::asset("truck-crane");
+    const auto& flatbed=fbx::asset("flatbed-trailer");
+    for(auto tag:rig::craneParts) crane.require(tag);
+    for(auto tag:rig::trailerParts) flatbed.require(tag);
+    check(crane.parts.size()==16,"Crane pivot inventory");
+    check(std::ranges::any_of(flatbed.require("Deck"),[](auto& v){
+        return std::abs(v.position.z-rig::floor)<.0001f;
+    }),"Trailer support height");
     for(auto name:names) {
         const auto& car=fbx::asset(name);
         check(!car.require("Glass").empty(),"Missing transparent pass");
@@ -139,7 +204,17 @@ int main(int argc,char** argv) try {
                   std::ranges::any_of(wheel,[](auto& v){return v.part&contact;}),
                   "Wheel missing spin or tread binding");
         }
-        if(std::string_view(name)!="truck") {
+        if(std::string_view(name)=="truck") {
+            checkTruckElbows(car);
+            checkRunningBoards(car.require("Body"));
+            car.require("Pintle");
+            car.require("PintleLatch");
+            const auto& bed=car.require("Bed");
+            check(std::ranges::any_of(bed,[](auto& v){
+                auto p=v.position;
+                return std::abs(p.x+3.1f)<.001f && std::abs(p.z-1.119f)<.001f;
+            }),"T4 floor and tail extent");
+        } else {
             car.require("RimLink");
             car.require("Stud");
             for(auto tag:{"RimPinsLeft","RimPinsRight","StudPinsLeft","StudPinsRight"})

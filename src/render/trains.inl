@@ -63,6 +63,7 @@ void EngineScene::buildTrains(double dt,BuildTimes* times) {
     for(auto& gate:crossingSites) {
         const float reach=gate.width*.5f+4;
         bool clear=!truck.driving || Vector2Distance({truck.x,truck.y},gate.centre)>reach;
+        for(auto& [id,b]:trailers) clear&=Vector2Distance({b.centre.x,b.centre.y},gate.centre)>reach;
         for(auto& car:trafficPoses) if(Vector2Distance(car.p,gate.centre)<reach) {clear=false;break;}
         in.gates.push_back({gate.id,gate.centre.x,gate.centre.y,reach,gate.layer,crossingState(gate.id).closed(),clear,in.revision});
     }

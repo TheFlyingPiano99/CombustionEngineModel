@@ -15,7 +15,7 @@
 
     void updateVehicleHud(bool dock) {
         const bool boat = scene.boat.aboard;
-        const bool winch = boat || scene.truck.hasWinch();
+        const bool winch = boat || (scene.truck.hasWinch() && scene.truck.crane.secured && !scene.truck.trailer);
         const bool attached = winch && scene.activeWinch().connected();
         hud.show("dock", dock);
         hud.show("winch", winch);

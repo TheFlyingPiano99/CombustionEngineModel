@@ -44,6 +44,7 @@ void EngineScene::rememberTruckSite() {
 void EngineScene::switchTruck(size_t id) {
     if(id==activeTruck) return;
     auto& old=fleet[activeTruck];
+    stationary.clear();
     if(truck.driving) {
         rememberTruckSite();
         leaveTruck();
@@ -81,6 +82,14 @@ void EngineScene::parkTruck() {
 }
 
 void EngineScene::recoverTruck() {
+    if(truck.trailer) {
+        trailers.at(truck.trailer).tractor.reset();
+        truck.trailer=0;
+    }
+    if(Winch::vehicle(truck.crane.target.kind)) inbound(truck.crane.target).reset();
+    bool damaged=truck.crane.broken;
+    truck.crane.reset();
+    truck.crane.broken=damaged;
     if(truck.incoming) releaseLine(truck.incoming->source);
     releaseLine({Kind::truck,activeTruck});
     truck.park();
@@ -164,6 +173,7 @@ void EngineScene::advanceUncontrolled(float seconds,Vector3* freeEye) {
 
 void EngineScene::advanceTraffic(float seconds,Vector3 eye,bool drive,Car::Controls keys) {
     if(!(seconds>0)) return;
+    stepTrailers(seconds);
     const auto step=[&](size_t id,float dt) {
         const auto& t=truckAt(id);
         if(t.driving) advancePair({Kind::truck,id},dt,keys);
@@ -316,7 +326,7 @@ bool EngineScene::spawnInHangar(garage::Livery finish,const std::filesystem::pat
         const auto parked=parkedBody(*p,t.heading,t.body.z,t.spec());
         if(planar_contact::deepest(std::span(&parked,1),{-spec.centre,.5f*spec.length,.5f*spec.width},
                 {Car::homeX,Car::homeY},{1,0},floor-.2f,floor+spec.height).depth<=0) continue;
-        if(std::hypot(t.speed,t.sway)>.5f || id!=fleet.size()) return false;
+        if(t.trailer || !t.crane.secured || std::hypot(t.speed,t.sway)>.5f || id!=fleet.size()) return false;
         id=k;
     }
     auto fresh=std::make_unique<Car>();
@@ -379,6 +389,8 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             if(t.water) t.water->translate(dx,dy);
             // Preserve clearance, including during a jump or while submerged.
             t.winch.translate({dx,dy,truckDatum_m-terrainDatum_m()});
+            t.crane.translate({dx,dy,truckDatum_m-terrainDatum_m()});
+            if(t.trailer) trailers.at(t.trailer).translate({dx,dy,truckDatum_m-terrainDatum_m()});
             t.translateGround(truckDatum_m-terrainDatum_m());
             truckFlightOrigin=flightFrame ? std::optional{flightFrame->origin()} : std::nullopt;
             truckExhaustLines={};
@@ -397,7 +409,7 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             slot.mesh.clear();
         }
         const size_t first=mesh.size(),glassFirst=truckGlass.size();
-        const bool drawMesh=truckInMeshRange(observer,pos) || !t.hasWinch() || t.livery.body || t.livery.wings!=1;
+        const bool drawMesh=!t.hasBed() || t.trailer || truckInMeshRange(observer,pos) || !t.hasWinch() || t.livery.body || t.livery.wings!=1;
         // A parked truck can still illuminate the road as a billboard.
         const float shadowRange=objectRanges.vehicleTransition()*u;
         if(drawMesh || distance<shadowRange*Lighting::drawScale)
@@ -413,7 +425,7 @@ void EngineScene::buildTrucks(Mesh& mesh) {
             }
             truckGlass.insert(truckGlass.end(),slot.panes.begin(),slot.panes.end());
         } else release();
-        if(t.hasWinch() && !t.livery.body && t.livery.wings==1 && !captures[truckCard-hangarCard]) {
+        if(t.hasBed() && !t.trailer && !t.livery.body && t.livery.wings==1 && !captures[truckCard-hangarCard]) {
             Mesh snapshot,panes;
             buildTruck(snapshot,t,panes,true);
             capture(truckCard,snapshot,pos,t.heading);
@@ -421,7 +433,25 @@ void EngineScene::buildTrucks(Mesh& mesh) {
         truckDraws.push_back({id,first,mesh.size(),glassFirst,truckGlass.size(),pos,t.heading,{}});
         if(first<mesh.size() && t.winch.connected()) buildWinch(mesh,t.winch,t.anchor(Winch::fairlead).position);
     }
+    trailerDraws.clear();
+    for(auto& [id,b]:trailers) {
+        if((remoteFlight() || sailingFrame) && (!b.tractor || *b.tractor!=activeTruck || !truckInFrame())) continue;
+        if(Vector3Distance(observer,Vector3Scale(rigPoint(b.centre),u))>cameraRadius()) continue;
+        auto first=mesh.size();
+        drawFlatbed(mesh,b);
+        trailerDraws.push_back({id,first,mesh.size()});
+    }
     truckEnd=mesh.size();
+}
+
+std::optional<EngineScene::TrailerHit> EngineScene::pickTrailer(Vector3 eye,Vector3 direction) const {
+    std::optional<TrailerHit> result;
+    for(const auto& draw:trailerDraws) {
+        if(!trailers.contains(draw.id)) continue;
+        auto hit=pickMesh(eye,direction,draw.first,draw.end);
+        if(hit && (!result || *hit<result->distance)) result=TrailerHit{draw.id,*hit};
+    }
+    return result;
 }
 
 bool EngineScene::selectVehicleCards(Vector3 eye,float reach,SceneryLod card) {
@@ -466,7 +496,7 @@ std::optional<EngineScene::FlightHit> EngineScene::pickTruckTarget(Vector3 eye,V
         // Only intersect detailed triangles for trucks near the pick ray.
         const auto offset=Vector3Subtract(draw.position,eye);
         const auto along=std::max(0.f,Vector3DotProduct(offset,ray));
-        if(Vector3DistanceSqr(offset,Vector3Scale(ray,along))>25*unitsPerMeter*unitsPerMeter) continue;
+        if(Vector3DistanceSqr(offset,Vector3Scale(ray,along))>(truckAt(draw.id).hasCrane()?100:25)*unitsPerMeter*unitsPerMeter) continue;
         const auto accept=[&](std::optional<float> hit) {
             if(hit && (!closest || *hit<closest->distance)) closest=FlightHit{FlightTarget::truck,*hit,draw.id};
         };

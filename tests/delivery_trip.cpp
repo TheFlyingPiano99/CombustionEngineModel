@@ -1,5 +1,6 @@
 #include "render/engine_scene.hpp"
 #include "render/contracts.hpp"
+#include "car/predictive_drive.hpp"
 #include "delivery/publication.hpp"
 #include "route_fixture.hpp"
 #include "render/delivery_map.hpp"
@@ -55,7 +56,7 @@ int main(int argc,char** argv) try {
     workshop_ui::Input input;
     workshop_ui::Frame context(canvas,input);
     auto dump=[&](const char* name) {
-        if(argc>2) {
+        if(argc>2 && std::string_view(argv[2])!="--flatbed") {
             std::ofstream out(fs::path(argv[2])/name,std::ios::binary);
             out.write(reinterpret_cast<const char*>(canvas.vertices.data()),
                       canvas.vertices.size()*sizeof(workshop_ui::Vertex));
@@ -202,6 +203,11 @@ int main(int argc,char** argv) try {
     speak(p);
     check(visits.speaker && visits.speaker->id==original.sender);
     visits.leave(message);
+    const auto ref=vehicle_mass::balance(truck_structure::structure(3.36f,-3.14f));
+    check(std::abs(ref.mass_kg-1842.241f)<.02f && std::abs(ref.cg.z-1.017825f)<.0001f);
+    check(std::abs(ref.mass_kg*(.5f+ref.cg.x/3.36f)-649.653f)<.02f);
+    check(std::abs(ref.mass_kg*(.5f-ref.cg.x/3.36f)-1192.589f)<.02f);
+    check(Winch::eyes.size()==11 && Winch::fairlead.x==-3.237f);
     auto& t=e.truck;
     t.install(directory/Car::stockDrawing);
     t.board();
@@ -216,6 +222,128 @@ int main(int argc,char** argv) try {
     window[world::MapTile::slot(destination->key)]=destination;
     e.setMapWindow(window);
     auto wait=[&] {for(int k=0;k<8;++k) e.handovers(.1f,d);};
+    check(t.hasBed() && t.hasPintle());
+    const auto loaded=t.body.mass_kg;
+    for(auto mount:{garage::Mount::bare,garage::Mount::crane}) {
+        t.fit(mount);
+        check(!t.hasBed() && t.hasWinch() && t.hasPintle());
+        if(mount==garage::Mount::bare) check(t.body.mass_kg<loaded-100);
+        auto decks=e.cargoDecks();
+        check(std::ranges::find(decks,e.occupiedCarrier(),&Deck::id)==decks.end());
+        wait();
+        check(!store.busy() && e.bedMissing && !s.jobs.at(id).crate);
+    }
+    {
+        const Id trailerId=trailerTag|87;
+        auto& bed=e.trailers[trailerId];
+        bed.id=trailerId;
+        auto at=t.anchor({}).position;
+        bed.place(at+linearalgebra::rotateZ(t.heading)*(rig::pintle-rig::eye),t.heading);
+        auto level=[&](float,float){return Car::Ground{.height=p.z,.paved=true};};
+        bed.probe(level);
+        t.fit(garage::Mount::bare);
+        check(e.toggleHitch() && !e.toggleCrane());
+        wait();
+        check(!store.busy() && e.bedMissing && !s.jobs.at(id).crate);
+        check(e.toggleHitch());
+        for(auto device:t.crane.devices) check(t.engine->circuit().motorDraw(device)==0);
+        t.fit(garage::Mount::crane);
+        t.speed=.6f;
+        check(!e.toggleHitch());
+        t.speed=0;
+        bed.heading+=.4f;
+        check(!e.toggleHitch());
+        bed.heading=t.heading;
+        bed.translate({.25f,0,0});
+        check(!e.toggleHitch());
+        bed.translate({-.25f,0,0});
+        bed.tractor=1;
+        check(!e.toggleHitch());
+        bed.tractor.reset();
+        bed.supported=false;
+        check(!e.toggleHitch());
+        bed.probe(level);
+        check(e.toggleHitch() && t.trailer==trailerId && e.winchTargets().empty());
+        auto hitched=e.cargoDecks();
+        check(std::ranges::find(hitched,trailerId,&Deck::id)!=hitched.end());
+        wait();
+        check(e.bedMissing && !store.busy() && !s.jobs.at(id).crate);
+        bed.legFloor-=.35f;
+        check(!e.toggleHitch() && t.trailer==trailerId);
+        bed.probe(level);
+        e.crates[9998].support=bed.id;
+        check(e.toggleHitch() && !t.trailer && !bed.tractor);
+        check(e.crates.at(9998).support==bed.id && e.toggleHitch());
+        e.crates.erase(9998);
+        // Run all motors from the actual stock engine bus.
+        const auto initial=t.battery;
+        check(e.toggleCrane());
+        Car::Controls keys;
+        keys.lamp=true;
+        t.advance(.02f,keys,level,{},nullptr,{},false,nullptr,&bed);
+        keys.lamp=false;
+        for(int i=0;i<20;++i) t.advance(.02f,keys,level,{},nullptr,{},false,nullptr,&bed);
+        const auto lit=t.bulbs.front().light,resting=t.volts;
+        keys.crane={1,1,1,1};
+        for(int i=0;i<30;++i) t.advance(.02f,keys,level,{},nullptr,{},false,nullptr,&bed);
+        check(length(t.anchor(rig::pintle).position-bed.anchor(rig::eye).position)<.03f);
+        check(bed.fold==1 && t.trailer==trailerId && !e.toggleHitch());
+        check(t.crane.slew>0 && t.crane.elevation>Crane::rest && t.crane.extension>0 &&
+              t.crane.payout>Crane::clearance && !t.crane.broken);
+        check(t.battery<initial && t.volts>0 && t.parking);
+        check(t.volts<resting && t.bulbs.front().light<lit);
+        const auto payout=t.crane.payout;
+        t.advance(.02f,{},level,{},nullptr,{},false,nullptr,&bed);
+        check(t.crane.payout==payout);
+        for(float amp:t.crane.amps) check(amp==0);
+        auto& sample=e.crates[9999];
+        sample.motion.p=t.crane.hook.position-Vec3{.32f,0,.17f};
+        sample.motion.p.z-=.201f;
+        check(!e.craneTarget());
+        sample.motion.p.z+=.002f;
+        check(e.craneTarget().has_value());
+        sample.motion.p.z+=.199f;
+        auto choice=e.craneTarget();
+        check(choice && choice->kind==Winch::Kind::crate && choice->id==9999);
+        e.crates[9998]=sample;
+        auto tie=e.craneTarget();
+        check(tie && tie->id==9998 && !e.toggleHook(choice));
+        e.crates.erase(9998);
+        check(e.toggleHook(choice) && t.crane.payout==payout && t.crane.attached());
+        auto hook=t.crane.hook.position;
+        auto pos=sample.motion.p;
+        e.setMapWindow({});
+        e.advanceTruck(.02f,keys);
+        e.stepCargo(.02f);
+        check(e.crates.contains(9999) && t.crane.attached() && t.trailer==bed.id &&
+              length(t.crane.hook.position-hook)<.0001f && length(sample.motion.p-pos)<.0001f);
+        e.setMapWindow(window);
+        check(e.toggleHook({}) && t.crane.payout==payout && length(sample.motion.v)<.001f);
+        check(e.toggleHook(choice));
+        e.releaseCrate(9999);
+        check(!t.crane.attached() && t.crane.payout==payout);
+        sample.motion.p=bed.frame().world({{-.60f,.4f,rig::floor+.3f}}).p;
+        sample.support=bed.id;
+        t.crane.hook.position=sample.motion.p+Vec3{0,0,.37f};
+        auto onDeck=e.craneTarget();
+        check(onDeck && onDeck->point.z==.37f && e.toggleHook(onDeck) && t.trailer==trailerId);
+        check(e.toggleHook({}) && t.trailer==trailerId);
+        e.crates.erase(9999);
+        t.crane.reset();
+        for(int i=0;i<60;++i) t.advance(.02f,{},level,{},nullptr,{},false,nullptr,&bed);
+        check(e.toggleHitch());
+        e.trailers.clear();
+        t.settle(p.z);
+    }
+    t.fit(garage::Mount::timber);
+    check(std::abs(t.body.mass_kg-loaded)<.02f);
+    for(int k=0;k<4;++k) e.handovers(.1f,d);
+    check(!store.busy());
+    t.driving=false;
+    e.handovers(.1f,d);
+    t.driving=true;
+    e.handovers(.1f,d);
+    check(!store.busy() && !s.jobs.at(id).crate);
     t.parking=false;
     wait();check(!store.busy());
     t.parking=true;t.speed=2;
@@ -254,6 +382,168 @@ int main(int argc,char** argv) try {
     std::vector<EngineSceneVertex> vertices;
     e.drawCargo(vertices);
     check(vertices.size()>100);
+    if(argc>2 && std::string_view(argv[2])=="--flatbed") {
+        for(int fps:{30,60,144}) {
+            Car powered;
+            powered.install(directory/Car::stockDrawing);
+            powered.fit(garage::Mount::crane);
+            powered.board();
+            powered.x=powered.y=powered.heading=0;
+            powered.settle(0);
+            auto& arm=powered.crane;
+            arm.operating=true;
+            arm.deploy(powered.anchor(arm.tip()));
+            auto ground=[](float,float){return Car::Ground{.height=0,.paved=true};};
+            auto run=[&](Crane::Axes cmd) {
+                Car::Controls keys;
+                keys.crane=cmd;
+                for(int i=0;i<fps;++i) powered.advance(1.f/fps,keys,ground);
+            };
+            auto front=[&]{return powered.axles[0].wheels[0].tire.normal+powered.axles[0].wheels[1].tire.normal;};
+            run({});
+            float before=front();
+            run({1,1,1,1});
+            run({});
+            check(std::abs(front()-before)>5 && !arm.broken && powered.parking);
+            const auto peak=arm.elevation;
+            run({0,-1,0,0});
+            check(peak>arm.elevation && !arm.broken && std::abs(powered.body.roll)<.2f);
+            const auto held=arm.payout;
+            run({});
+            check(arm.payout==held && std::isfinite(front()));
+        }
+        // Replay the local manoeuvres at metre precision, with the parked
+        // loader as the datum. The district fixture supplies both stops.
+        auto& body=e.crates.at(crate);
+        Car loader;
+        loader.install(directory/Car::stockDrawing);
+        loader.fit(garage::Mount::crane);
+        loader.board();
+        auto& bus=loader.engine->circuit();
+        bus.setBatteryMaster(true);
+        const auto initial=bus.getStatus().batteryCharge;
+        auto& c=loader.crane;
+        c.operating=true;
+        c.elevation=.5f;
+        c.slew=.85f;
+        const auto offset=rig::pintle-rig::eye;
+        c.extension=(rig::spindle.x-offset.x-rig::sheave+rig::guideHeight*std::sin(c.elevation))/
+                    std::cos(c.elevation)-rig::nested;
+        float zero=c.tip().z-rig::block+c.extension;
+        c.payout=zero-localLoad.z-.37f;
+        c.deploy({c.tip(),{}});
+        const Vec3 eye{0,0,.37f};
+        auto source=c.hook.position-localLoad-eye;
+        t.heading=0;
+        t.x=source.x;t.y=source.y;
+        t.settle(0);
+        auto decks=e.cargoDecks();
+        auto timber=std::ranges::find(decks,body.support,&Deck::id);
+        check(timber!=decks.end());
+        body.motion=timber->frame.world({localLoad});
+        auto& b=e.trailers[trailerTag|42];
+        b.id=trailerTag|42;
+        b.place(offset,0);
+        auto level=[](float,float){return Car::Ground{.height=0,.paved=true};};
+        b.probe(level);
+        constexpr float dt=.002f;
+        auto contact=[&] {
+            std::array<Deck,2> frames{*timber,Deck{b.id,b.frame(),Flatbed::boards}};
+            body.advance(dt,{0},frames);
+            auto& bed=frames.back();
+            b.impulse(bed.impulse,bed.moment-cross(bed.frame.q*Flatbed::cg,bed.impulse));
+        };
+        auto lift=[&](Crane::Axes cmd) {
+            c.contacts(bus,cmd);
+            bus.step(dt,0,false,0);
+            auto arm=body.motion.q*eye;
+            c.fitting={body.motion.p+arm,body.motion.velocity(arm)};
+            c.impulse={};
+            c.swing(dt,{c.tip(),c.tipRate});
+            c.move(dt,bus,bus.busVoltage());
+            if(c.attached()) c.applyEye(body,eye,c.impulse,dt);
+            contact();
+            b.advance(dt,{},0,true);
+            check(!c.broken && !c.overload);
+        };
+        auto hold=[&](int count){for(int i=0;i<count;++i) lift({});};
+        auto move=[&](int axis,float& value,float target) {
+            for(int i=0;i<8000 && std::abs(value-target)>.002f;++i) {
+                Crane::Axes cmd{};
+                cmd[axis]=value>target?-1:1;
+                lift(cmd);
+            }
+            check(std::abs(value-target)<.003f);
+        };
+        hold(500);
+        check(body.support==timber->id && length(body.motion.p+body.motion.q*eye-c.hook.position)<.2f);
+        c.target={Winch::Kind::crate,crate,eye};
+        move(3,c.payout,zero-2.67f);
+        hold(500);
+        check(!body.grounded && !body.support);
+        move(0,c.slew,0);
+        hold(11000);
+        const auto empty=b.centre.z;
+        move(3,c.payout,zero-1.535f);
+        hold(750);
+        check(body.grounded && body.support==b.id);
+        c.release();
+        hold(1000);
+        check(b.centre.z<empty && bus.getStatus().batteryCharge<initial);
+        // Back the timber T4 up to the loaded trailer. Drive its pintle
+        // through a reverse, a stop and a forward pass over a left bump.
+        t.x=t.y=0;
+        t.settle(0);
+        check(e.toggleHitch() && t.trailer==b.id);
+        timber->frame=e.cargoDecks().front().frame;
+        float roll=0;
+        for(int i=0;i<4500;++i) {
+            float v=std::clamp((i-1000)*dt,-1.f,1.f)*std::min(1.f,std::min(i,4500-i)*dt);
+            t.speed=v;
+            b.wheels[0].floor=i>=2300 && i<=2800?.0225f*(1-std::cos((i-2300)*.01256637f)):0;
+            timber->frame.p=t.anchor({}).position;
+            timber->frame.v=t.anchor({}).velocity;
+            contact();
+            b.advance(dt,t.anchor(rig::pintle),0,i>=4499);
+            t.x+=v*dt;
+            roll=std::max(roll,std::abs(b.roll));
+            const float gap=length(b.anchor(rig::eye).position-t.anchor(rig::pintle).position);
+            const auto local=b.frame().local(body.motion).p;
+            if(gap>.04f || std::abs(local.x)>.7f || std::abs(local.y)>.6f)
+                std::cerr<<"Step "<<i<<" hitch "<<gap<<" parcel "<<local.x<<", "<<local.y<<", "<<local.z<<std::endl;
+            check(b.tractor && gap<.04f && std::abs(local.x)<.7f && std::abs(local.y)<.6f);
+        }
+        check(roll>.005f && body.support==b.id && body.grounded);
+        t.speed=0;
+        for(int i=0;i<500;++i) {
+            contact();
+            b.advance(dt,t.anchor(rig::pintle),0,true);
+        }
+        check(body.grounded && length(body.motion.v)<.1f);
+        auto dest=d.local(s.client(s.jobs.at(id)).home.site);
+        auto shift=dest+Vec3{0,0,1.18f}-body.motion.p;
+        t.x+=shift.x;t.y+=shift.y;t.settle(shift.z);
+        b.translate(shift);
+        body.motion.p+=shift;
+        auto& saved=s.jobs.at(id).cargo;
+        saved.site=d.geographic(body.motion.p);
+        saved.carrier=b.id;
+        saved.local=body.relative.p;
+        auto frozen=body.motion.p;
+        e.setMapWindow({});
+        e.stepCargo(.02f);
+        e.handovers(.02f,d);
+        check(e.crates.contains(crate) && length(body.motion.p-frozen)<.001f && body.support==b.id);
+        e.setMapWindow(window);
+        check(body.grounded && s.jobs.at(id).crate==crate && !store.busy());
+        for(int i=0;i<16;++i) {
+            e.handovers(.1f,d);
+            if(store.busy()) check(store.poll(true));
+        }
+        check(e.crates.empty() && s.balance==135+original.pay && read(path).balance==s.balance);
+        fs::remove_all(path.parent_path());
+        return 0;
+    }
     auto old=read(path);
     check(old.papers().size()==1 && old.jobs.at(id).crate==crate && old.tracked==id);
 #if !ENGINE_RAILWAY
@@ -272,6 +562,17 @@ int main(int argc,char** argv) try {
     e.crates.clear();
     e.handovers(.02f,d);
 #endif
+    // A replacement in the same yard must never inherit a missing trailer's parcel.
+    s.jobs.at(id).cargo.carrier=trailerTag|155;
+    e.trailers[trailerTag|156].id=trailerTag|156;
+    e.crates.clear();
+    e.handovers(.02f,d);
+    e.handovers(.02f,d);
+    check(e.crates.size()==1 && !e.crates.at(crate).support && !s.jobs.at(id).cargo.carrier);
+    e.trailers.clear();
+    s.jobs.at(id).cargo=old.jobs.at(id).cargo;
+    e.crates.clear();
+    e.handovers(.02f,d);
     auto beforeShift=e.crates.at(crate).motion;
     e.setFlightOrigin(d.geographic({250,60,0}));
     auto shifted=e.deliveryDistrict();

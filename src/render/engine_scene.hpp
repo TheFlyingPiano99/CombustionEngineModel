@@ -120,7 +120,8 @@ public:
     std::map<delivery::Id,delivery::Motion> previousDecks;
     std::map<delivery::Id,float> stationary;
     float checkpoint=0;
-    bool bedFull=false;
+    bool bedFull=false,bedMissing=false;
+    delivery::Id pickupTruck=0;
     void handovers(float seconds,const delivery::District&);
     std::vector<delivery::Deck> cargoDecks(bool presentation=false) const;
     uint64_t loadSerial=0;
@@ -469,7 +470,28 @@ public:
     Car::Ground truckSurface(float x,float y) const;
     void advanceTruck(float seconds,Car::Controls keys);
     struct WinchTarget { Winch::Anchor anchor; Vector3 position; }; // scene units
-    std::vector<WinchTarget> winchTargets() const;
+    std::vector<WinchTarget> winchTargets(bool crane=false) const;
+    std::optional<Winch::Anchor> craneTarget() const;
+    bool toggleCrane();
+    bool toggleHook(std::optional<Winch::Anchor> shown);
+    struct ParkedTruck {
+        size_t workshop,slot;
+        const void* engine;
+        garage::Mount mount;
+        std::string label;
+    };
+    bool insideGarage(size_t id) const;
+    bool canParkInside() const;
+    std::vector<ParkedTruck> parkedTrucks() const;
+    bool refit(const ParkedTruck& bay,garage::Mount mount);
+    bool placeFlatbed();
+    const char* refitError="";
+    const char* hitchError="";
+    bool toggleHitch();
+    struct TrailerHit { delivery::Id id; float distance; };
+    std::optional<TrailerHit> pickTrailer(Vector3 eye,Vector3 direction) const;
+    delivery::Id hitchCandidate() const;
+    std::map<delivery::Id,Flatbed> trailers;
     std::optional<Winch::Anchor> pickWinchAnchor(Vector3 eye,Vector3 direction) const;
     bool connectWinch(Winch::Anchor anchor);
     void disconnectWinch();
@@ -829,6 +851,8 @@ private:
     std::optional<Vector2> truckLocal(size_t id) const;
     void truckBarriers(Vector2 center,bool includeTrucks);
     void launchObstacles(Vector2 center,std::optional<size_t> skip={});
+    void stepTrailers(float dt);
+    void trailerContact(Flatbed& bed);
     void advanceTraffic(float seconds,Vector3 eye,bool drive,Car::Controls keys={});
     void rememberParkedTruck(size_t id);
     void leaveTruck();
@@ -969,7 +993,17 @@ private:
         std::vector<EngineSceneVertex> mesh,panes;
     };
     std::vector<TruckSlot> fleet=std::vector<TruckSlot>(1);
+    bool rigWaiting(const Car& t,delivery::Id id,const delivery::Body& cargo) const {
+        const auto& target=t.crane.target;
+        if(!(target.kind==Winch::Kind::crate && target.id==id) &&
+           !(t.trailer && cargo.support==t.trailer)) return false;
+        auto p=cargo.motion.p;
+        return !mappedCoverage(p.x,p.y) || !mappedCoverage(t.x,t.y);
+    }
     bool vehicleGroundReady(size_t id) const {
+        const auto& t=truckAt(id);
+        if(t.trailer || t.crane.attached())
+            for(auto& [key,body]:crates) if(rigWaiting(t,key,body)) return false;
         return !id || !terrainGrid.empty() || (fleet[id].hangarSpawn && !remoteFlight() && !sailingFrame);
     }
     struct LaunchSlot {
@@ -1000,6 +1034,8 @@ private:
         std::optional<Vector3> cardCentre;
     };
     std::vector<VehicleDraw> truckDraws,boatDraws;
+    struct TrailerDraw { delivery::Id id; size_t first,end; };
+    std::vector<TrailerDraw> trailerDraws;
     std::vector<EngineSceneVertex> truckGlass;
     std::size_t hubVertexCount = 0, propellerVertexStart = 0, meshVertexCount = 0, dustVertexStart = 0;
     std::vector<Dust> dust;
@@ -1083,6 +1119,7 @@ private:
         Car truck;
         Launches launches=Launches(1);
         size_t activeLaunch=0;
+        std::map<delivery::Id,Flatbed> trailers;
         std::vector<TruckSlot> fleet=std::vector<TruckSlot>(1);
         workshop::FishingGame game;
         std::optional<std::array<float,2>> feet;

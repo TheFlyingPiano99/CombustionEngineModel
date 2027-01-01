@@ -126,6 +126,35 @@ int main(int argc,char** argv) {
     check(!s.transact(INT64_MAX) && s.transact(-100) && s.balance==2000);
     auto path=fs::temp_directory_path()/("pt-delivery-test-"+std::to_string(std::random_device{}()))/"state";
     check(read(path).jobs.empty());
+    {
+        auto mixed=swap;
+        auto& rail=mixed.jobs.at(5);
+        auto& load=mixed.jobs.at(4);
+        rail.cargo.carrier=railTag | (Id(2)<<32) | 4;
+        check(mixed.load(4,load.attempt,{{},trailerTag|12345}));
+        auto test=path.parent_path()/"mixed";
+        write(test,mixed);
+        auto version=[&] {
+            std::ifstream in(test);
+            std::string json((std::istreambuf_iterator<char>(in)),{});
+            return json.at(json.find("\"version\":")+10);
+        };
+        check(version()=='3');
+        std::ofstream(test.string()+".tmp")<<"interrupted";
+        auto restored=read(test);
+        check(restored.jobs.at(5).cargo.carrier==rail.cargo.carrier &&
+              restored.jobs.at(4).cargo.carrier==load.cargo.carrier &&
+              restored.jobs.at(4).crate==load.crate && restored.jobs.at(5).crate==rail.crate);
+        load.cargo.carrier=0;
+        write(test,mixed);
+        check(version()=='2' && read(test).jobs.at(4).cargo.carrier==0);
+        rail.cargo.carrier=0;
+        write(test,mixed);
+        check(version()=='1');
+        std::ofstream(test)<<R"({"version":4})";
+        Store future(test);
+        check(future.disabled && !future.commit(mixed) && version()=='4');
+    }
     write(path,s);
     auto next=s;
     check(next.accept(4) && next.load(4,next.jobs.at(4).attempt,{}));
@@ -173,6 +202,13 @@ int main(int argc,char** argv) {
     write(fresh,spawned);
     auto previous=spawned.jobs.at(4).cargo.carrier;
     {Store recovered(fresh);check(recovered.state.jobs.at(4).cargo.carrier!=previous);}
+    spawned.jobs.at(4).cargo.carrier=trailerTag|12345;
+    write(fresh,spawned);
+    {
+        Store restored(fresh);
+        check(!restored.disabled && restored.state.jobs.at(4).cargo.carrier==(trailerTag|12345));
+        check(restored.state.jobs.at(4).crate==spawned.jobs.at(4).crate);
+    }
     spawned.jobs.at(4).cargo.carrier=railTag | (Id(2)<<32) | 4;
     write(fresh,spawned);
     {Store recovered(fresh);check(recovered.state.jobs.at(4).cargo.carrier==spawned.jobs.at(4).cargo.carrier);}

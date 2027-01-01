@@ -218,6 +218,7 @@ public:
         m.emf=emf;
         m.contact.set(closed);
     }
+    T busVoltage() const { auto bus=find(ElectricDeviceRole::bus); return bus ? voltages[*bus] : T(0); }
     T motorDraw(std::size_t device) const { return std::max(T(0),-deviceCurrents.at(device)); }
     void switchOff() {
         batteryMaster = generatorField = false;

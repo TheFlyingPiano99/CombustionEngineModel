@@ -6,7 +6,15 @@ namespace ui {
 class VehicleBay {
     Document view{"bay.rml"};
 public:
+    bool customizing=false;
+    const char* refitError="";
+    size_t selected=0;
+    garage::Mount mount=garage::Mount::timber;
+    std::vector<std::string> trucks;
     VehicleBay() {
+        view.repeat("mount",garage::mountNames.size());
+        for(size_t i=0;i<garage::mountNames.size();++i)
+            view.text("mount"+std::to_string(i),garage::mountNames[i]);
         view.repeat("model", garage::catalogue.size());
         for (size_t i = 0; i < garage::catalogue.size(); ++i) {
             view.text("name"+std::to_string(i), garage::catalogue[i].name);
@@ -29,6 +37,27 @@ public:
         }
         view.text("body", garage::paints[order.body].name);
         view.text("wing", garage::paints[order.wings].name);
+        view.show("spawn",!customizing);
+        view.show("equipment",customizing);
+        view.show("flatbed",!customizing);
+        view.style("customize","selected",customizing);
+        view.text("order",customizing?"APPLY  [ENTER]":"SPAWN VEHICLE  [ENTER]");
+        view.text("note",customizing?"ENGINE OFF   /   BRAKE ON   /   CLEAR LOAD AND CONNECTIONS":
+            "REPLACES ONLY THE VEHICLE PARKED IN THE BAY");
+        view.text("failure",customizing?refitError:"BAY OR YARD BLOCKED OR ENGINE UNAVAILABLE");
+        if(customizing) {
+            view.show("empty",trucks.empty());
+            view.show("mount-list",!trucks.empty());
+            view.repeat("parked",trucks.size());
+            for(size_t i=0;i<trucks.size();++i) {
+                auto id="parked"+std::to_string(i);
+                view.text(id,trucks[i]);
+                view.style(id,"selected",selected==i);
+            }
+            for(size_t i=0;i<garage::mountNames.size();++i)
+                view.style("mount"+std::to_string(i),"selected",i==size_t(mount));
+        }
+        view.show("order",!customizing || !trucks.empty());
         view.show("note", !failed);
         view.show("failure", failed);
         view.update(width, height, mouse);

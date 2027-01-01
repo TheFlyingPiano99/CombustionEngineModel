@@ -42,6 +42,23 @@ The traffic worker runs at 30 Hz and the renderer interpolates between poses. Ca
 
 With `--debug-fps`, the `[traffic]` line reports the resident population, close and lighter 3D cars submitted for colour rendering, their triangle count, billboards, and the total size of the traffic instance upload including shadows.
 
+### Changing the T4 bed
+
+Park fully inside the hall, anywhere clear of the doors, walls and test stand. Press **Space** to set the brake and **K** to cut the engine. Once the truck settles, press **Enter** to return to the workshop. Use **B → Customize truck bed**, choose the truck by its number, paint and parking coordinates, then select **Wooden bed**, **Bare chassis** or **Crane**. **Apply** or **Enter** changes the selected truck in place. **Esc** cancels. Clear the deck, wait for any delivery save, disconnect recovery lines, park the trailer and secure the crane before a refit. Refuelling still uses the original bay.
+
+Only the wooden bed can collect a delivery automatically. Stop in the pickup area with the brake set for half a second. Each of the nine spaces takes one crate. To move it onto a flatbed, bring a second T4 with a crane.
+
+### Hitching and loading
+
+1. Choose **Place flatbed trailer** in the Vehicle Bay. Find the trailer in the yard beyond the landward ramp. The drawbar points toward the hall. Turn the T4 to face the hall and reverse its pintle up to the ring.
+2. Align within 15 cm and about 15°, stop and set the parking brake. Use **H** when prompted. The leg folds up. The rear recovery winch stays unavailable while towing. **H** parks and releases the trailer again on supported ground. Only T4s carry a pintle.
+3. For loading, line up straight on level ground. Keep the hitch closed. Park the wooden truck alongside with its load behind the crane cab. On the crane truck press **Z**, then release the keys before operating the motors.
+4. Use **A/D** to slew, **W/S** to raise or lower the boom, **Q/E** to retract or extend and **I/O** to hoist or pay out. Pay out before extending a fully hoisted line. Orbit with right drag to check the hook. Bring the throat within 20 cm of the top bail for a level lift. Side bars allow off-centre lifts.
+5. Press **Space** when the fitting prompt appears. Raise the parcel clear of the stakes, slew over the flatbed and let the swing die away. Lower until the deck carries the weight, then press **Space** again to release. Use the same controls to unload onto clear ground. The delivery still requires a settled parcel at the destination.
+6. Centre the boom at zero slew, lower it to the stop, retract and hoist. Press **Z** when the HUD offers to secure it. Leaving the controls early keeps the brake on. For a snapped line, nest and secure the boom, return to the hangar and apply the crane mount again to re-reeve it.
+
+The four 12 V accessory motors share the T4 battery and generator. **P/K** and **L** still operate the engine and lights. See [mechanical dimensions and the asset workflow](docs/fbx-models.md#truck-equipment) for limits and recovery.
+
 ## Driving the 1937 Danube T4
 
 When driving falls behind, the simulator skips excess wall time and shows the total as **SKIPPED**. The wheels and engine stay synchronized. Pulling an unpowered truck backward in a forward gear can turn the crank backward. See [live driving performance](docs/engines/driving-performance.md) and [frame timing and background audio](docs/engines/driving-continuity.md). The live T4 uses two cells per duct and adaptive steps up to 500 µs. The chase camera skips off-screen workshop effects and panel updates. The workshop view restores them.
@@ -76,7 +93,10 @@ In **free camera** (**C**), descend to within 15 m of dry land and face the dire
 | Right drag, wheel | Orbit and zoom the chase camera |
 | Tab, C | Inventory, free flight (detaches controls, not physics) |
 | M, N | Toggle the folding map or pocket compass if carried |
-| Enter, Home | Park in the hangar bay and return to the workshop; recover when stopped or flooded to the original spawn point (inside the hangar for its own truck) |
+| Enter | Park fully inside the hangar and return to the workshop |
+| Home | Recover a stopped or flooded truck at its spawn point |
+| H | Couple or release a flatbed while parked |
+| Z | Operate or secure the installed crane |
 
 Both ranges have seven forward gears and reverse. With the clutch locked and no wheel slip, **LOW LOCK** gives 1.87 times the engine rpm at the same speed in the same gear. In **HIGH**, direct fourth runs at about 2,070 rpm at 60 km/h. Fifth, sixth and seventh are overdrives (0.84, 0.72 and 0.62), bringing that down to about 1,740, 1,490 and 1,280 rpm respectively.
 

@@ -2176,6 +2176,7 @@ const std::vector<EngineSceneVertex>& EngineScene::build(const EngineSceneState<
     boatStart = boatEnd = 0;
     truckEnd=0;
     truckDraws.clear();
+    trailerDraws.clear();
     boatDraws.clear();
     truckGlass.clear();
     lighting.vehicles.clear();
@@ -3111,7 +3112,11 @@ void EngineScene::carryTruck(float before) {
     const float dz=(groundHeight(p,nullptr)-before)/unitsPerMeter;
     // A receding surface cannot pull on the tires. Gravity handles
     // loss of support, regardless of how far the new ground is below.
-    if(dz>0 && std::isfinite(dz)) truck.translateGround(dz);
+    if(dz>0 && std::isfinite(dz)) {
+        truck.translateGround(dz);
+        truck.crane.translate({0,0,dz});
+        if(truck.trailer) trailers.at(truck.trailer).translate({0,0,dz});
+    }
 }
 
 namespace {
@@ -6270,7 +6275,9 @@ void EngineScene::teleportWorkshop(std::size_t index, const std::filesystem::pat
         std::swap(launches,next->launches);
         std::swap(activeLaunch,next->activeLaunch);
         std::swap(fleet,next->fleet);
+        std::swap(trailers,next->trailers);
         truckDraws.clear();
+        trailerDraws.clear();
         boatDraws.clear();
         fleet[0].mesh.clear();
         std::swap(sailingFrame,next->sailingFrame);
@@ -7208,6 +7215,7 @@ void EngineScene::buildLamp(std::vector<EngineSceneVertex>& mesh, const EngineSc
 }
 
 #include "render/fishing_gear.inl"
+#include <random>
 #include "car/car.inl"
 // Each truck fits two 512 px headlights above six 256 px rear emitters.
 // Each launch needs only half a layer: six 256 px cube faces in two rows.
@@ -7239,6 +7247,7 @@ void EngineScene::Lighting::addVehicle(VehicleLights rig) {
 #include "render/grass.inl"
 #include "render/fishing_boat.inl"
 #include "render/truck_fleet.inl"
+#include "render/equipment.inl"
 #include "render/traffic.inl"
 #include "render/trains.inl"
 #include "render/delivery.inl"

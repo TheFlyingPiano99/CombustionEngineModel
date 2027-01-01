@@ -13,6 +13,8 @@ using Money=std::int64_t;
 using linearalgebra::Vec3;
 using linearalgebra::Quat;
 constexpr int slots=12;
+constexpr Id trailerTag=Id(0x7ffd)<<48;
+constexpr bool trailer(Id id) {return (id>>48)==(trailerTag>>48);}
 constexpr Id railTag=Id(0x7ffe)<<48;
 constexpr bool wagon(Id id) {return (id>>48)==(railTag>>48);}
 

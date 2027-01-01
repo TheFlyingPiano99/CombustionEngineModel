@@ -64,7 +64,7 @@ std::vector<delivery::Deck> EngineScene::cargoDecks(bool presentation) const {
     for(size_t id=0;id<fleet.size();++id) {
         auto p=truckLocal(id);
         auto& t=truckAt(id);
-        if(!p || !t.hasWinch()) continue;
+        if(!p || !t.hasBed()) continue;
         auto a=t.anchor({});
         a.position.x=p->x; a.position.y=p->y;
         auto turn=rotateZ(t.heading);
@@ -79,6 +79,9 @@ std::vector<delivery::Deck> EngineScene::cargoDecks(bool presentation) const {
         result.push_back({carrierId(true,id),{a.position,a.velocity,turn*Vec3{b.rollRate,-b.pitchRate,b.yaw},
             turn*rotateY(-b.pitch)*rotateX(b.roll)},delivery::launchDeck(),{},{},true});
     }
+    for(auto& [id,bed]:trailers) if((!remoteFlight() && !sailingFrame) ||
+            (bed.tractor && *bed.tractor==activeTruck && truckInFrame()))
+        result.push_back({id,bed.frame(),Flatbed::boards});
     if(trainWorker) {
         if(presentation) {
             if(auto frame=trainWorker->frame(railRevision))
@@ -94,7 +97,11 @@ void EngineScene::releaseCrate(delivery::Id id) {
         auto& target=drumFor(owner).target;
         if(target.kind==Kind::crate && target.id==id) releaseLine(owner);
     };
-    for(size_t i=0;i<fleet.size();++i) release({Kind::truck,i});
+    for(size_t i=0;i<fleet.size();++i) {
+        auto& crane=truckAt(i).crane;
+        if(crane.target.kind==Kind::crate && crane.target.id==id) crane.release();
+        release({Kind::truck,i});
+    }
     for(size_t i=0;i<launches.size();++i) release({Kind::boat,i});
 }
 
@@ -108,12 +115,18 @@ void EngineScene::handovers(float seconds,const delivery::District& district) {
         auto at=Vector3Scale(boat.aboard?boatPosition():truckPosition(),1.f/unitsPerMeter);
         return length(p-delivery::Vec3{at.x,at.y,at.z})<4500;
     };
-    bedFull=false;
+    bedFull=bedMissing=false;
+    const auto collecting=truck.hasBed()?occupiedCarrier():0;
+    if(pickupTruck!=collecting) {
+        stationary.clear();
+        pickupTruck=collecting;
+    }
     std::erase_if(stationary,[&](auto& entry){
         return std::ranges::none_of(ids,[&](auto id){return s.jobs.at(id).attempt==entry.first;});
     });
     std::erase_if(crates,[&](auto& pair) {
         for(auto id:ids) if(s.jobs.at(id).crate==pair.first) {
+            if(rigWaiting(truck,pair.first,pair.second)) return false;
             auto p=district.local(s.jobs.at(id).cargo.site);
             if(nearby(p) && length(p-pair.second.motion.p)<10 && mappedCoverage(p.x,p.y)) return false;
         }
@@ -131,6 +144,14 @@ void EngineScene::handovers(float seconds,const delivery::District& district) {
         if(o.crate) {
             auto& saved=o.cargo;
             if(!crates.contains(o.crate)) {
+                if(delivery::trailer(saved.carrier)) {
+                    auto carrier=std::ranges::find(decks,saved.carrier,&delivery::Deck::id);
+                    if(carrier!=decks.end())
+                        saved.site=district.geographic(carrier->frame.world({saved.local}).p);
+                    else if(trailers.contains(saved.carrier) || std::ranges::any_of(berths,[&](auto& berth){
+                        return berth && berth->trailers.contains(saved.carrier);
+                    })) continue;
+                }
                 if(delivery::wagon(saved.carrier)) {
                     // A missing model or stale receipt is not a rejected binding.
                     auto state=trainWorker?trainWorker->control():nullptr;
@@ -165,7 +186,7 @@ void EngineScene::handovers(float seconds,const delivery::District& district) {
             }
             auto& b=crates.at(o.crate);
             auto ex=b.motion.q*delivery::Vec3{1,0,0};
-            bool ready=b.grounded && length(b.motion.v)<.1f && length(b.motion.w)<.15f &&
+            bool ready=!rigWaiting(truck,o.crate,b) && b.grounded && length(b.motion.v)<.1f && length(b.motion.w)<.15f &&
                 delivery::inside(site,stop.heading,b.motion.p,.6f,.6f,std::atan2(ex.y,ex.x));
             elapsed=ready?elapsed+delta:0;
             if(elapsed>=.5f && !store.busy()) {
@@ -179,9 +200,10 @@ void EngineScene::handovers(float seconds,const delivery::District& district) {
                 delivery::inside(site,stop.heading,{truck.x+truck.spec().centre*std::cos(truck.heading),
                     truck.y+truck.spec().centre*std::sin(truck.heading),truck.body.z},
                     truck.spec().length,truck.spec().width,truck.heading);
-            elapsed=parked?elapsed+delta:0;
+            if(parked && !truck.hasBed()) bedMissing=true;
+            elapsed=parked && truck.hasBed()?elapsed+delta:0;
             if(elapsed<.5f || store.busy()) continue;
-            for(auto& d:decks) if(d.id==occupiedCarrier()) {
+            for(auto& d:decks) if(d.id==collecting && d.id==occupiedCarrier() && truck.hasBed()) {
                 for(float x:{-1.75f,-1.03f,-2.47f}) for(float y:{0.f,-.66f,.66f}) {
                     delivery::Vec3 local{x,y,1.419f};
                     auto pose=d.frame.world({local});
@@ -213,9 +235,10 @@ void EngineScene::stepCargo(float seconds) {
     // A window can be withdrawn between the input and presentation steps.
     // Leave the last geographic checkpoint intact until coverage returns.
     std::erase_if(crates,[&](auto& entry) {
+        if(rigWaiting(truck,entry.first,entry.second)) return false;
         auto p=entry.second.motion.p;
         auto support=entry.second.support;
-        bool hidden=delivery::wagon(support) && std::ranges::find(decks,support,&delivery::Deck::id)==decks.end();
+        bool hidden=(delivery::wagon(support) || delivery::trailer(support)) && std::ranges::find(decks,support,&delivery::Deck::id)==decks.end();
         if(!hidden && mappedCoverage(p.x,p.y)) return false;
         releaseCrate(entry.first);
         return true;
@@ -238,6 +261,7 @@ void EngineScene::stepCargo(float seconds) {
     std::map<delivery::Id,delivery::Surface> surfaces;
     float speed=1;
     for(auto& [id,b]:crates) {
+        if(rigWaiting(truck,id,b)) continue;
         auto p=b.motion.p;
         auto g=truckSurface(p.x,p.y,p.z);
         auto& surface=surfaces[id];
@@ -255,6 +279,7 @@ void EngineScene::stepCargo(float seconds) {
         for(size_t i=0;i<decks.size();++i)
             decks[i].frame=delivery::interpolate(initial[i],next[i].frame,float(k)/steps);
         for(auto it=crates.begin();it!=crates.end();++it) {
+            if(!surfaces.contains(it->first)) continue;
             auto& b=it->second;
             // Keep the loaded body close to the origin throughout the solve.
             // Reconstruct relative displacement independently of map precision.
@@ -276,12 +301,18 @@ void EngineScene::stepCargo(float seconds) {
         }
         for(auto it=crates.begin();it!=crates.end();++it)
             for(auto other=std::next(it);other!=crates.end();++other)
-                it->second.collide(other->second);
-        if(crates.size()>1) for(auto& [id,b]:crates) if(b.support)
+                if(surfaces.contains(it->first) && surfaces.contains(other->first))
+                    it->second.collide(other->second);
+        if(crates.size()>1) for(auto& [id,b]:crates) if(b.support && surfaces.contains(id))
             for(auto& d:decks) if(b.support==d.id) b.relative=d.frame.local(b.motion);
     }
     for(auto& d:decks) {
         if(delivery::wagon(d.id)) continue; // Railway worker consumes payload mass on its next tick.
+        if(delivery::trailer(d.id)) {
+            auto& bed=trailers.at(d.id);
+            bed.impulse(d.impulse,d.moment-cross(d.frame.q*Flatbed::cg,d.impulse));
+            continue;
+        }
         auto index=size_t(d.id&((delivery::Id(1)<<47)-1));
         auto apply=[&](auto& vehicle,auto& body,auto& vertical,float mass,delivery::Vec3 inertia,delivery::Vec3 centre) {
             if(mass<=0 || std::min({inertia.x,inertia.y,inertia.z})<=0) return;

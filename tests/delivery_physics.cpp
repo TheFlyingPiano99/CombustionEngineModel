@@ -1,6 +1,7 @@
 #include "delivery/physics.hpp"
 #include "railway/deck.hpp"
 #include "car/winch.hpp"
+#include "car/trailer.hpp"
 #include <source_location>
 #include <stdexcept>
 using namespace delivery;
@@ -54,6 +55,31 @@ int main() {
         d.frame.v={};
         b.advance(.002f,{},std::span(&d,1));
         verify(b.motion.p.x>initial.x && b.motion.v.x>1);
+    }
+    {
+        Deck trailer{trailerTag|12,{},Flatbed::boards};
+        Body crate;
+        const Vec3 at{.82f,0,rig::floor+Body::half};
+        crate.motion.p=at;
+        auto step=[&] { crate.advance(.002f,{0},std::span(&trailer,1)); };
+        for(int i=0;i<2000;++i) step();
+        verify(crate.support==trailer.id && length(crate.relative.p-at)<.01f);
+        verify(trailer.impulse.z<-1300);
+        trailer.frame.w={0,0,1};
+        trailer.frame.q=rotateZ(.002f);
+        step();
+        verify(crate.relative.p.y<-.001f);
+        crate.motion=trailer.frame.world({at,{}, {}, {}});
+        verify(crate.motion.v.y>.81f);
+        crate.push({},Vec3{0,6*Body::mass,0});
+        for(int i=0;i<500;++i) step();
+        verify(!crate.support && crate.motion.p.y>1.3f && crate.motion.p.z<.4f);
+        // Park beneath the lifted crate and catch it on the same deck.
+        trailer.frame={{0,crate.motion.p.y,0}};
+        crate.motion.p.z=rig::floor+.5f;
+        crate.motion.v=crate.motion.w={};
+        for(int i=0;i<1000;++i) step();
+        verify(crate.support==trailer.id && crate.grounded);
     }
     for(auto type:{trains::Type::stake,trains::Type::open}) {
         Deck d{trains::wagonId(8,3),{},trains::wagonBoxes(type)};
