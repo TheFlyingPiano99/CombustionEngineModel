@@ -34,7 +34,7 @@
 
 - [ ] 5.1 Separate culling bounds, shading records and optional shadow metadata. Validate host sizes, strides and offsets against compiled SPIR-V and rebuild all dependent shader variants through engine_view_shaders.
 - [ ] 5.2 Implement checked admission, stable priority and capacity diagnostics. Test invalid data, forced buffer and dispatch limits, failed growth, permuted inputs and return to normal capacity.
-- [ ] 5.3 Extend forward_plus CPU and Vulkan tests to 0, 1, 31, 32, 33, 1,023, 1,024, 1,025, 4,503 and 16,384 sources. Compare all masks and summaries at odd extents, near-plane crossings and the final depth slice.
+- [x] 5.3 Extend forward_plus CPU and Vulkan tests to 0, 1, 31, 32, 33, 1,023, 1,024, 1,025, 4,503 and 16,384 sources. Compare all masks and summaries at odd extents, near-plane crossings and the final depth slice.
 - [ ] 5.4 Add bounded summary traversal with a selectable linear reference. Compare candidate IDs and output on partial blocks, disjoint bits in the same word, helper invocations at triangle edges and thousands of coincident sources.
 - [ ] 5.5 Exercise all receiver paths in offscreen tests. Check opaque, glass, smoke, character, propeller and water contributions against the reference and verify cloud attenuation after removing all local lights.
 - [ ] 5.6 Extend and document --debug-fps with admission, bytes, coarse and fine tests and pass timings. Verify the sparse fixture skips empty groups and unavailable timestamps remain explicitly marked.
