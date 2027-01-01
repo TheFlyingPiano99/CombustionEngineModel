@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.20)
+project(ForwardPlusComparison LANGUAGES CXX)
+find_package(Vulkan REQUIRED)
+find_program(GLSLC glslc REQUIRED)
+
+set(src "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+set(shaders "${src}/shaders")
+add_executable(compare_lights compare.cpp)
+target_compile_features(compare_lights PRIVATE cxx_std_20)
+target_include_directories(compare_lights PRIVATE "${src}")
+target_link_libraries(compare_lights PRIVATE Vulkan::Vulkan)
+function(compile_shader source name)
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/${name}.spv")
+    add_custom_command(OUTPUT "${out}"
+        COMMAND "${GLSLC}" -I "${shaders}" ${ARGN} "${source}" -o "${out}"
+        DEPENDS "${source}" "${shaders}/lighting.glsl" VERBATIM)
+    target_sources(compare_lights PRIVATE "${out}")
+endfunction()
+compile_shader("${shaders}/fullscreen.vert" fullscreen)
+compile_shader("${shaders}/forward_plus.comp" cull)
+compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/receiver.frag" current)
+compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/receiver.frag" summary -DFORWARD_PLUS_SUMMARY)

@@ -545,12 +545,27 @@ vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
     vec3 sum=vec3(0.);
     // Walk only the populated part of the last block. Use a uniform loop
     // bound across fragments, including helper invocations at triangle edges.
+#ifdef FORWARD_PLUS_SUMMARY
+    // Opt-in comparison path. A common summary bit only says each slab
+    // has some light in this word. The exact intersection is still needed.
+    for(uint block=0u;block<grid.z;++block) {
+        uint xBase=maskOffset(tile.x,block);
+        uint yBase=maskOffset(grid.x+tile.y,block);
+        uint zBase=maskOffset(grid.x+grid.y+z,block);
+        uint words=masks[xBase]&masks[yBase]&masks[zBase];
+        if(words==0u) continue;
+        uint end=min(32u,(grid.w-block*1024u+31u)/32u);
+        for(uint word=0u;word<end;++word) {
+            if((words&(1u<<word))==0u) continue;
+            uint first=block*1024u+word*32u;
+#else
     for(uint first=0u;first<grid.w;first+=32u) {
         uint block=first/1024u;
         uint word=(first/32u)%32u;
         uint xBase=maskOffset(tile.x,block);
         uint yBase=maskOffset(grid.x+tile.y,block);
         uint zBase=maskOffset(grid.x+grid.y+z,block);
+#endif
         uint at=word+1u;
         uint bits=masks[xBase+at]&masks[yBase+at]&masks[zBase+at];
         if(bits==0u) continue;
@@ -574,6 +589,9 @@ vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
             }
         }
     }
+#ifdef FORWARD_PLUS_SUMMARY
+    }
+#endif
     return sum;
 }
 
