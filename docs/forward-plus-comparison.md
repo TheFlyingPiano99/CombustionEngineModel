@@ -1,12 +1,27 @@
 # Forward+ lighting performance comparison
 
-The existing renderer already uses clustered Forward+. On software Vulkan, using the existing block summaries reduced median culling and draw time by **78.5% for 16,384 spatially ordered lights** and **24.0% for the same lights shuffled**. Every checked pixel matched exactly. Fully overlapping lights showed no median benefit and a higher p95.
+## Split storage results
 
-**Recommendation.** Keep the current shader enabled by default. Test the summary variant on integrated and discrete GPUs with real traffic order before selecting it for large scenes. Include the CPU cost of sorting if spatial ordering is introduced. Keep a direct comparison with the current path for scenes with little opportunity to skip lights.
+The application already uses clustered Forward+. These paired timings compare the default linear traversal with the optional block summaries on the split storage layout in `0d168cd`. Both versions read the same bounds, shading records and masks. Every checked pixel matched bit for bit.
 
-## Measured times
+Each row reports milliseconds for one mask build and one lighting draw with llvmpipe. Change is the percentage difference between medians. Negative values favor summary traversal.
 
-These measurements used the original interleaved source buffer at commit `c9693f5`. The current branch separates hot bounds and shading records and fixes synchronization for untimed readback. The figures below describe the earlier layout. Repeat the paired run before using them to choose a default for the new layout.
+| Light layout | Linear median | Summary median | Change | Linear p95 | Summary p95 | Pairs faster with summaries |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty | 3.00 | 3.31 | +10.2% | 3.06 | 3.38 | 0/24 |
+| 64 in grid order | 9.35 | 8.09 | -13.5% | 22.80 | 20.95 | 22/24 |
+| 4,503 in grid order | 319.97 | 98.09 | -69.3% | 360.29 | 123.30 | 24/24 |
+| 16,384 in grid order | 915.08 | 206.56 | -77.4% | 1,030.84 | 253.46 | 24/24 |
+| 16,384 shuffled | 1,091.34 | 778.61 | -28.7% | 1,176.68 | 848.74 | 24/24 |
+| 16,384 overlapping | 69.15 | 71.53 | +3.4% | 76.77 | 83.75 | 5/24 |
+
+The full-screen rows shade 1920 × 1080 pixels. The overlapping case uses a 32 × 32 crop. The empty case exits before either traversal runs. A short build overlapped the start of this run, so treat the small workloads with particular caution. Each row used three warm-up pairs and 24 measured pairs. The device is a software Vulkan implementation. Keep the linear default until integrated and discrete GPU qualification is complete.
+
+[Split storage timestamps](../tools/forward_plus/results/llvmpipe-split.csv) · [Output checks](../tools/forward_plus/results/llvmpipe-split.txt) · [Verification report](forward-plus-verification.md)
+
+## Original interleaved buffer results
+
+These measurements used the original interleaved source buffer at commit `c9693f5`. The current branch separates hot bounds and shading records and fixes synchronization for untimed readback. The figures below describe the earlier layout. Compare traversal modes within each run. These separate runs do not isolate the effect of changing the buffer layout.
 
 Times are milliseconds for one mask build and one offscreen lighting draw on a CPU Vulkan implementation. Lower is better. Change compares the two medians.
 
