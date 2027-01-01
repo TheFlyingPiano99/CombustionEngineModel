@@ -198,12 +198,24 @@ void Simulation::protect(const Input& in,Safety& safety,double dt) {
         t.authority=limit;
         safety.message="Waiting for clear railway section";
     }
+    if(projectionNetwork.lock()!=path.network || offRoute.size()>2*in.gates.size()) {
+        offRoute.clear();
+        projectionNetwork=path.network;
+    }
     for(auto& [id,gate]:gates) gate.visible=false;
     for(auto& report:in.gates) {
         auto it=gates.find(report.id);
         if(it==gates.end()) {
+            if(auto miss=offRoute.find(report.id);miss!=offRoute.end()) {
+                const auto& old=miss->second;
+                if(old.x==report.x && old.y==report.y && old.layer==report.layer) continue;
+                offRoute.erase(miss);
+            }
             double s=project(path,report);
-            if(s<0) continue;
+            if(s<0) {
+                offRoute.emplace(report.id,report);
+                continue;
+            }
             it=gates.emplace(report.id,Crossing{s}).first;
         }
         auto& gate=it->second;

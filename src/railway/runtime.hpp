@@ -81,6 +81,8 @@ struct Simulation {
         bool lights=false;
         std::shared_ptr<const Batch> mesh;
         std::vector<Station> buildings;
+        std::vector<std::pair<size_t,bool>> seated;
+        std::vector<std::pair<Vec,Vec>> levers;
     } scenery;
     Batch moving; // Worker scratch, never retained by submitted frames.
     std::shared_ptr<const Network> last;
@@ -96,6 +98,9 @@ struct Simulation {
         world::CrossingGate controller;
     };
     std::map<Id,Crossing> gates;
+    // Negative projections are valid only in the same immutable route frame.
+    std::weak_ptr<const Network> projectionNetwork;
+    std::map<Id,Gate> offRoute;
     std::map<Id,Point> switches;
     void points(const Input&,Safety&,double);
     uint64_t revision=0,command=0,recovery=0;

@@ -84,6 +84,21 @@ struct Painter {
             }
         }
     }
+    std::pair<Vec,Vec> turnout(const Network& net,size_t i,double fraction,Frame f) {
+        const auto& m=fbx::asset("rail-station");
+        blades(net,i,fraction);
+        double side=net.layouts[i].fitted?net.layouts[i].legs[0].side:1;
+        part(m,"TieBar",f.moved(0,side*world::routes::SwitchLayout::throwMetres*(.5-fraction),-.1));
+        f=f.moved(0,2.5,-.21);
+        part(m,"Post",f);
+        auto lever=f.moved(0,0,.2);
+        lever.turn(lever.z,lever.x,1.15*(2*fraction-1));
+        part(m,"Lever",lever);
+        auto target=f.moved(0,0,1.08);
+        target.turn(target.x,target.y,fraction*PI/2);
+        part(m,"Target",target);
+        return {lever.p,lever.local(0,0,.78)};
+    }
     void sign(const Frame& f,const std::string& name) {
         static const auto font=[]{
             std::ifstream file(paths::resources()/"assets/map/NotoSans-SemiBold.ttf",std::ios::binary);
@@ -349,55 +364,67 @@ std::shared_ptr<Simulation::Visual> Simulation::draw(const Input& in) {
         auto& vertices=in.upload?moving:output->vertices;
         vertices.clear();
         Painter draw{vertices};
-        std::shared_ptr<const Batch> fixed;
+        const auto& network=train?train->path.network:last;
+        const auto& net=*network;
+        auto frame=[&](size_t i) {
+            const auto& sw=net.points[i];
+            return Frame(net.curves[sw.through].at(sw.throughDistance));
+        };
+        // Keep seated points with the platforms. A moving linkage stays in
+        // the per-frame slice for the full throw, including a stalled throw.
+        std::vector<std::pair<size_t,bool>> seated;
+        for(auto& [i,point]:switches) {
+            if(i>=net.points.size()) continue;
+            auto f=frame(i);
+            if(length(f.p-in.eye)>in.reach) continue;
+            if(in.upload && point.fraction==double(point.reverse)) seated.emplace_back(i,point.reverse);
+            else output->levers.push_back(draw.turnout(net,i,point.fraction,f));
+        }
+        std::vector<std::pair<double,std::string>> visible;
         if(train) {
             auto& t=*train;
-            std::vector<std::pair<double,std::string>> visible;
             auto include=[&](double s,const std::string& name) {
                 if(length(t.path.at(s).position-in.eye)<=in.reach+std::max(60.,t.service.length*.5))
                     visible.emplace_back(s,name);
             };
             eachStation(t,include);
-            if(scenery.network.lock()!=t.path.network || scenery.lights!=in.lights || scenery.visible!=visible) {
-                auto batch=std::make_shared<Batch>();
-                Painter builder{*batch};
-                std::vector<Station> buildings;
-                for(auto& [s,name]:visible) {
-                    size_t start=batch->size();
-                    auto site=builder.station(t,in,s,name);
-                    // Admit complete stations only.
-                    if(batch->size()*sizeof(SceneVertex)>Upload::stationBytes) {
-                        batch->resize(start);
-                        break;
-                    }
-                    buildings.push_back(site);
+        }
+        if(scenery.network.lock()!=network || scenery.lights!=in.lights ||
+           scenery.visible!=visible || scenery.seated!=seated) {
+            auto batch=std::make_shared<Batch>();
+            Painter builder{*batch};
+            StationBatch next{network,std::move(visible),in.lights,batch};
+            next.seated=std::move(seated);
+            for(auto& [s,name]:next.visible) {
+                size_t start=batch->size();
+                auto site=builder.station(*train,in,s,name);
+                if(batch->size()*sizeof(SceneVertex)>Upload::stationBytes) {
+                    batch->resize(start);
+                    break;
                 }
-                scenery={t.path.network,std::move(visible),in.lights,std::move(batch),std::move(buildings)};
+                next.buildings.push_back(site);
             }
-            fixed=scenery.mesh;
-            if(!in.upload && fixed) output->vertices=*fixed;
+            for(auto [i,reverse]:next.seated) {
+                size_t start=batch->size();
+                auto lever=builder.turnout(net,i,reverse,frame(i));
+                if(batch->size()*sizeof(SceneVertex)>Upload::stationBytes) {
+                    batch->resize(start);
+                    break;
+                }
+                next.levers.push_back(lever);
+            }
+            scenery=std::move(next);
         }
-        auto& m=fbx::asset("rail-station");
-        if(train) for(auto& site:scenery.buildings) draw.clock(m,site,in.utc+train->service.utcOffset);
-        auto& net=*(train?train->path.network:last);
-        for(auto& [i,point]:switches) {
-            if(i>=net.points.size()) continue;
-            auto& sw=net.points[i];
-            Frame f(net.curves[sw.through].at(sw.throughDistance));
-            if(length(f.p-in.eye)>in.reach) continue;
-            draw.blades(net,i,point.fraction);
-            double side=net.layouts[i].fitted?net.layouts[i].legs[0].side:1;
-            draw.part(m,"TieBar",f.moved(0,side*world::routes::SwitchLayout::throwMetres*(.5-point.fraction),-.1));
-            f=f.moved(0,2.5,-.21);
-            draw.part(m,"Post",f);
-            auto lever=f.moved(0,0,.2);
-            lever.turn(lever.z,lever.x,1.15*(2*point.fraction-1));
-            draw.part(m,"Lever",lever);
-            output->levers.emplace_back(lever.p,lever.local(0,0,.78));
-            auto target=f.moved(0,0,1.08);
-            target.turn(target.x,target.y,point.fraction*PI/2);
-            draw.part(m,"Target",target);
+        const auto& fixed=scenery.mesh;
+        if(!in.upload) vertices.insert(vertices.begin(),fixed->begin(),fixed->end());
+        output->levers.insert(output->levers.end(),scenery.levers.begin(),scenery.levers.end());
+        // Overflow uses the original moving path without clipping a switch.
+        for(size_t j=scenery.levers.size();j<scenery.seated.size();++j) {
+            auto [i,reverse]=scenery.seated[j];
+            output->levers.push_back(draw.turnout(net,i,reverse,frame(i)));
         }
+        if(train) for(auto& site:scenery.buildings)
+            draw.clock(fbx::asset("rail-station"),site,in.utc+train->service.utcOffset);
         if(train && output->detail!=Train::Detail::point) {
             auto& t=*train;
             draw.stock(t,in,*output);

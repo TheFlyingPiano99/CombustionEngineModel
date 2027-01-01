@@ -74,17 +74,23 @@ The stack uses up to 96 twelve-sided rings, or 2,280 triangles. The reduced surf
 Run the following from the configured build directory with railway traffic enabled. The station tests replay synthetic Overpass responses locally. They require no credentials or network access.
 
 ```sh
-cmake --build . --target railway_tests railway_scene_tests railway_gpu_tests fbx_model_tests engine_scene_tests
-ctest --output-on-failure -R '^(railway|railway_scene|railway_gpu|fbx_models|engine_scene)$'
+cmake --build . --target railway_tests railway_scene_tests railway_gpu_tests fbx_model_tests scene_tests
+ctest --output-on-failure -R '^(railway|railway_scene|railway_gpu|fbx_models|scene)$'
 ```
 
 * `railway` checks the same return schedule at 120, 20 and 5 Hz. It also checks a 32-vehicle brake application, load transfer, derailment, recovery and a delayed return across midnight.
-* `railway_scene` checks both point settings, station groups, cache expiry, a broken connection, stale gate reports and repeated camera returns after an unseen reversal. Set `ENGINE_RAILWAY_CAPTURE` to an existing directory to save the worker's raw `EngineSceneVertex` triangle lists. They contain the train, station, point hardware and plumes. The renderer adds terrain, rail surfaces, traffic cards, shadows and light beams separately.
-* `fbx_models` checks dimensions, required parts and atlas source meshes. `engine_scene` checks directional views after a wagon repaint.
+* `railway_scene` checks both point settings, station groups, cache expiry, a broken connection, stale gate reports and repeated camera returns after an unseen reversal. Set `ENGINE_RAILWAY_CAPTURE` to an existing directory to save the worker's raw `SceneVertex` triangle lists. They contain the train, station, point hardware and plumes. The renderer adds terrain, rail surfaces, traffic cards, shadows and light beams separately.
+* `fbx_models` checks dimensions, required parts and atlas source meshes. `scene` checks directional views after a wagon repaint.
 
-The worker uses three 9 MiB mapped ranges for moving geometry and two 7 MiB ranges for stationary geometry. Multiple draws can share a station range until the network, visibility, names, marker positions or lighting change. The clock hands remain in the moving batch. A slot held by an in-flight frame cannot be rewritten. When all slots are leased the worker skips the new visual update and still publishes safety decisions. On a single graphics queue the worker writes coherent vertex memory directly. A dedicated transfer family adds a device-local copy of the ring. Concurrent buffer sharing lets the two families read and write different ranges. The worker submits dirty ranges on its own queue and polls a fence before publication. A binary semaphore makes the writes visible to vertex input on first use. Both the scene revision and the device generation must match. The worker reuses its CPU triangle storage between frames.
+The worker uses three 9 MiB mapped ranges for moving geometry and two 7 MiB ranges for stationary geometry. Multiple draws share a range for platforms and seated turnouts until the network, visibility, names, marker positions, lighting or switch settings change. Clock hands and moving linkages stay in the moving batch. A turnout that cannot fit in the stationary range stays in the moving batch as a complete unit. A slot held by an in-flight frame cannot be rewritten. When all slots are leased the worker skips the new visual update and still publishes safety decisions. On a single graphics queue the worker writes coherent vertex memory directly. A dedicated transfer family adds a device-local copy of the ring. Concurrent buffer sharing lets the two families read and write different ranges. The worker submits dirty ranges on its own queue and polls a fence before publication. A binary semaphore makes the writes visible to vertex input on first use. Both the scene revision and the device generation must match. The worker reuses its CPU triangle storage between frames.
 
 The district replay in `railway_scene` runs the packaged schedule and a separate replay with synthetic station records published after startup. A motorist crosses first. A delivery driver follows the route planner's itinerary, stops at the barrier and finishes after release. A separate stress case runs a second train through the same dispatcher, injects a lateral overload on a loaded A4 and holds all three upload leases. It checks diamond protection, refusal of unsafe recovery and resumption after clearance. The second train is a test fixture. The game still dispatches one scheduled consist.
+
+## Measuring railway frame time
+
+Run the Release game with `ENGINE_TEST_HANGAR_EXIT=full` and `--engine-baseline --debug-fps` to record a 48-second camera replay. Repeat with `ENGINE_TEST_NO_TRAINS=1` to skip the scheduled train worker and its uploads while retaining track generation and road traffic. This switch applies only to baseline runs. Unset it for subsequent railway measurements.
+
+Use the CSV wall clock to compare the same camera intervals. Check the traffic counts and railway detail before comparing frames. The `[railway]` log gives worker timings and cumulative transfer bytes. Worker times overlap scene construction and should be reported separately from frame time.
 
 ## Measuring upload costs
 

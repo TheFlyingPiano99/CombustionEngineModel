@@ -234,11 +234,23 @@ void throws() {
     sim.advance(input,1,1./120);
     auto normal=sim.draw(input);
     require(!sim.train && normal->levers.size()==1,"isolated turnout");
+    std::vector<std::byte> mapped(Upload::capacity);
+    input.upload=std::make_shared<Upload>(mapped);
+    auto parked=sim.draw(input);
+    require(parked && parked->slice && parked->slice->scenery && !parked->slice->count &&
+            parked->slice->scenery->count==normal->vertices.size(),"seated turnout missing from resident mesh");
+    auto written=input.upload->bytes.load();
+    auto reused=sim.draw(input);
+    require(reused && reused->slice->scenery==parked->slice->scenery &&
+            input.upload->bytes==written && reused->levers.size()==1,"stationary turnout reuploaded");
+    reused.reset();
     input.pickedLever=normal->levers.front().first;
     ++input.throwNumber;
     sim.advance(input,1,1./120);
     sim.advance(input,48,1./120);
     auto midway=sim.draw(input);
+    require(midway && midway->slice && midway->slice->count && !midway->slice->scenery,
+            "moving switch remained in stationary range");
     auto& state=sim.switches.at(0);
     require(std::abs(state.fraction-.5)<.001 &&
             length(midway->levers[0].second-normal->levers[0].second)>.3,"linkage");
@@ -249,6 +261,11 @@ void throws() {
     state.failed=false;
     sim.advance(input,60,1./120);
     require(state.fraction==1,"failed to seat");
+    auto reverse=sim.draw(input);
+    require(reverse && reverse->slice && reverse->slice->scenery && !reverse->slice->count &&
+            reverse->slice->scenery!=parked->slice->scenery &&
+            length(reverse->levers.front().second-parked->levers.front().second)>.6,
+            "reverse switch reused the normal mesh");
     state.request(true,7);
     ++input.throwNumber;
     require(sim.advance(input,1,1./120)->message=="Points locked by train" && state.confirmed(7,true),
@@ -515,9 +532,14 @@ void play() {
     input.revision=1;
     input.close=500;
     input.lights=true;
-    input.gates.push_back({74,200,0,7,0,false,false,1});
+    input.gates.push_back({74,200,0,7,9,false,false,1});
     auto start=sim.advance(input,12,1./120);
     require(bool(sim.train),"spawn");
+    require(sim.offRoute.contains(74) && !sim.gates.contains(74),"unrelated layer projected onto railway");
+    input.gates.front().layer=0;
+    Simulation::Safety check;
+    sim.protect(input,check,0);
+    require(!sim.offRoute.contains(74) && sim.gates.contains(74),"cached miss hid a changed crossing");
     require(start->atlas.train && start->atlas.train->service==sim.train->service.id &&
             start->atlas.stations && start->atlas.stations->size()==3 &&
             start->atlas.stations->front().name==sim.train->service.stops.front().name,"atlas service and stations");
