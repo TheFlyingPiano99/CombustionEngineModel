@@ -27,6 +27,8 @@
 #include "render/inventory.hpp"
 #include "render/contracts.hpp"
 #include "render/delivery_map.hpp"
+#include "render/railway_map.hpp"
+#include "render/train_inspection.hpp"
 #include "render/inventory_book.hpp"
 #include "render/shutter_sampling.hpp"
 #include "layout/propeller_geometry.hpp"
@@ -729,6 +731,7 @@ struct VulkanEngineView::Impl {
     float standZoom = 13.0f;     // the default distance for the current engine's stand
     bool planetMode = false;
     bool freeCamera = false;
+    std::optional<workshop::TrainInspection> trainInspection;
     struct FlightPose {
         Vector3 eye;
         float yaw,pitch;
@@ -748,6 +751,7 @@ struct VulkanEngineView::Impl {
     double travelErrorUntil=0;
 
     void cancelFlight() {
+        trainInspection.reset();
         retireArrival();
         enteringHangar=false;
         journey.reset();
@@ -870,6 +874,7 @@ struct VulkanEngineView::Impl {
     }
     std::size_t preloadLoaded = 0, preloadTotal = 0;
     navigation::Map chart;
+    inventory::RailwayMap railMap;
     navigation::CloudForecast globalForecast,regionalForecast;
     bool browsing() const { return contracts.open || carousel.open || chart.open || bible.book.visible(); }
     Vector3 vehiclePosition() const {
@@ -1486,6 +1491,22 @@ struct VulkanEngineView::Impl {
         beginTransfer(gui,enter ? Focus::arrival : Focus::departure);
     }
 
+    void inspectTrain(std::uint64_t service,GUI& gui) {
+        const auto atlas=scene.railwayAtlas();
+        if(!atlas || !atlas->train || atlas->train->service!=service) return;
+        paperChart.raised=false;
+        railMap.cancel();
+        if(!freeCamera) toggleFreeCamera();
+        else cancelFlight();
+        orbitReturn.reset();
+        freeEye=rayEye;
+        freeForward=rayForward;
+        trainInspection.emplace(service,freeEye,freeForward);
+        spawnAvailable=dragging=clickCandidate=false;
+        gui.cancelInteraction();
+        updateTitle();
+    }
+
     void glideToSelection(GUI& gui,float distance) {
         cancelFlight();
         if(scene.truck.driving) {
@@ -1996,6 +2017,18 @@ struct VulkanEngineView::Impl {
             scene.advanceUncontrolled(span,&freeEye);
             drivingClock.observe(span,glfwGetTime()-start,seconds);
         } else scene.advanceUncontrolled(seconds,freeCamera ? &freeEye : nullptr);
+        if(trainInspection) {
+            // Continue unattended simulation, but consume all vehicle, lever
+            // and recovery inputs before they reach the normal controllers.
+            scene.updateDeliveries(seconds,freeEye);
+            if(escape || uiInput.pressed[GLFW_KEY_C]) {
+                trainInspection.reset();
+                if(!escape) toggleFreeCamera();
+                else updateTitle();
+            }
+            applyCursor();
+            return {};
+        }
         if (gui.placeSearch.active) {
             EngineControlInput input;
             chromeCanvas.bounds = {0, 0, chromeWidth, chromeHeight};
@@ -2072,7 +2105,9 @@ struct VulkanEngineView::Impl {
                     const auto p=view.pick(paperChart,mouse);
                     const auto last=view.pick(paperChart,Vector2Scale(lastWindowMouse,scale));
                     const auto delta=p && last ? Vector2Subtract(*p,*last) : Vector2{};
-                    chart.controls(uiInput,p.value_or(Vector2{-1,-1}),delta,chartPosition());
+                    if(auto service=railMap.controls(uiInput,p,mouse)) {
+                        inspectTrain(*service,gui);
+                    } else chart.controls(uiInput,p.value_or(Vector2{-1,-1}),delta,chartPosition());
                 }
             }
             if(scene.truck.driving && !freeCamera) advanceLiveTruck(seconds,{});
@@ -2642,6 +2677,8 @@ struct VulkanEngineView::Impl {
                 },scene.getWeather());
                 if(scene.deliveries) inventory::deliveryMap(chart.view,scene.deliveries->state,scene.directions,
                     scene.occupiedCarrier());
+                railMap.draw(chart.view,scene.railwayAtlas().value_or(trains::Atlas{}),chart.weather.enabled,
+                    [&](Vector3 metres){return scene.locationAt(Vector3Scale(metres,test_stand::unitsPerMeter));});
             }
             if(!bible.book.visible() && carousel.contains(inventory::Item::map))
                 View::mesh(paperChart,paperVertices);
@@ -2666,6 +2703,12 @@ struct VulkanEngineView::Impl {
                 chart.preload(inventory::ChartView::width,inventory::ChartView::height,chartPosition());
             updateChrome(gui);
             chrome.render();
+        } else if(trainInspection) {
+            if(overlaysVisible) {
+                const char* tip="TRAIN INSPECTION     ESC  FREE CAMERA     C  RETURN";
+                rectangle({18,chromeHeight-43,textWidth(tip,14)+20,27},{29,36,38,222});
+                text(tip,{28,chromeHeight-36},14,ivory);
+            }
         } else if (!freeCamera && (scene.truck.driving || scene.boat.aboard)) {
             if (cameraReady) {
                 if (scene.truck.driving) drawTruckHud();
@@ -2805,6 +2848,10 @@ struct VulkanEngineView::Impl {
             const auto caption = std::string(game::title) + " - " + details;
             glfwSetWindowTitle(window.get(), caption.c_str());
         };
+        if(trainInspection) {
+            setTitle("Train inspection - Esc free camera, C return");
+            return;
+        }
         if (freeCamera) {
             setTitle("Free camera: Click truck, boat or hangar to switch, WASD/QE move, Shift boost, RMB look, Tab inventory, O orbit, C return");
             return;
@@ -4922,6 +4969,19 @@ struct VulkanEngineView::Impl {
         constexpr float units=test_stand::unitsPerMeter;
         rayAspect=float(frame->extent.width)/frame->extent.height;
         if(freeCamera) {
+            if(trainInspection) {
+                workshop::CameraPose pose{freeEye,Vector3Add(freeEye,Vector3Scale(freeForward,12*units))};
+                if(trainInspection->advance(scene.railwayAtlas(),uiInput.seconds,pose)) {
+                    freeEye=pose.eye;
+                    freeEye.z=std::max(freeEye.z,scene.cameraFloor(freeEye,1));
+                    freeForward=Vector3Normalize(Vector3Subtract(pose.focus,freeEye));
+                    freeYaw=std::atan2(freeForward.y,freeForward.x);
+                    freePitch=std::asin(std::clamp(freeForward.z,-1.f,1.f));
+                } else {
+                    trainInspection.reset();
+                    updateTitle();
+                }
+            }
             rayEye=freeEye;
             cameraUp={0,0,1};
             cameraReady=true;
@@ -5005,6 +5065,7 @@ struct VulkanEngineView::Impl {
         // A terrain worker can publish new ground or rebase a flight in build().
         if(freeCamera) {
             rayEye=scene.observerPosition();
+            if(trainInspection) trainInspection->translate(Vector3Subtract(rayEye,freeEye));
             rayEye.z=std::max(rayEye.z,scene.cameraFloor(rayEye,1));
             freeEye=rayEye;
         } else if(scene.truck.driving && !planetMode)
@@ -5150,7 +5211,7 @@ struct VulkanEngineView::Impl {
                                    cached->second.upload.ready():pendingRoutes.upload.ready(),mainMenu);
         }
 #if ENGINE_RAILWAY
-        if(!railwayBuffers && scene.trafficNetwork() && scene.trafficNetwork()->rail) {
+        if(!scene.benchmarkWithoutTrains && !railwayBuffers && scene.trafficNetwork() && scene.trafficNetwork()->rail) {
             try {
                 railwayBuffers=std::make_unique<trains::RailwayBuffers>(adapter,*device,queueFamily,railwayFamily);
             } catch(const std::runtime_error&) {
@@ -5389,7 +5450,10 @@ struct VulkanEngineView::Impl {
                 const Vector3 flow{east-velocity.x,north-velocity.y,0};
                 paperChart.advance(uiInput.seconds,inventory::inView(flow,rayRight,rayUp,rayForward));
                 // Keep the live print until the last fold leaves the screen.
-                if(!paperChart.visible()) chart.toggle(chartPosition());
+                if(!paperChart.visible()) {
+                    railMap.cancel();
+                    chart.toggle(chartPosition());
+                }
             }
         }
         createUi(data, gui);
@@ -5702,7 +5766,13 @@ struct VulkanEngineView::Impl {
         command->beginRenderPass({*shadowRenderPass, *shadowFramebuffer, {{0, 0}, {shadowMapSize, shadowHeight}}, 1,
                                   &shadowClear},
                                  vk::SubpassContents::eInline);
+        std::optional<route_draw::ClipVolume> routeClip;
+        const auto clipRoutes=[&](const CameraPush& view) {
+            routeClip.emplace(view.viewProjection,view.eye.w>0 ? Vector3{} :
+                              Vector3{view.eye.x,view.eye.y,view.eye.z});
+        };
         const auto shadowView=[&](float x,float y,float side,const CameraPush& view) {
+            clipRoutes(view);
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*shadowPipeline);
             command->setViewport(0,vk::Viewport{x,y,side,side,0,1});
             command->setScissor(0,vk::Rect2D{{int32_t(x),int32_t(y)},{uint32_t(side),uint32_t(side)}});
@@ -5739,6 +5809,8 @@ struct VulkanEngineView::Impl {
             drawWithHall(casterStart,dustStart);
             shadowCharacter(lampCamera);
         }
+        // The planet overview can issue a near pass without a local clip.
+        if(!routeClip) routeClip.emplace(camera.viewProjection);
         bool drewRoutes=false;
         const auto drawGround=[&](uint32_t first,uint32_t count,bool surface=false,bool nearField=false) {
             if(surface && markPass)
@@ -5757,17 +5829,32 @@ struct VulkanEngineView::Impl {
                     const double dy=item->centre.y*test_stand::unitsPerMeter-rayEye.y;
                     if(id && std::hypot(dx,dy)>scene.terrainRadius()+2*item->radius*test_stand::unitsPerMeter) continue;
                     if(surface && nearField) drewRoutes=true;
-                    command->bindVertexBuffers(0,*entry.buffer,vk::DeviceSize(0));
-                    command->bindIndexBuffer(*entry.buffer,entry.upload.indexOffset(),vk::IndexType::eUint32);
-                    if(draw.indexCount()) command->drawIndexed(uint32_t(draw.indexCount()),1,0,0,id+1);
-                    if(draw.detailCount()) command->draw(uint32_t(draw.detailCount()),1,uint32_t(draw.vertexCount()),id+1);
-                    if(draw.prismCount()) {
-                        command->bindPipeline(vk::PipelineBindPoint::eGraphics,
-                            surface?*frame->prismPipeline:*prismShadowPipeline);
-                        command->bindVertexBuffers(0,*entry.buffer,vk::DeviceSize(draw.prismOffset()));
-                        command->draw(36,uint32_t(draw.prismCount()),36*(id+1),0);
-                        command->bindPipeline(vk::PipelineBindPoint::eGraphics,surface?*frame->pipeline:*shadowPipeline);
-                    }
+                    const auto& slice=*draw.slice;
+                    bool bound=false;
+                    auto bind=[&] {
+                        if(!bound) command->bindVertexBuffers(0,*entry.buffer,vk::DeviceSize(0));
+                        bound=true;
+                    };
+                    slice.pavement.visit(*routeClip,[&](uint32_t start,uint32_t size){
+                        if(!bound) command->bindIndexBuffer(*entry.buffer,draw.indexOffset(),vk::IndexType::eUint32);
+                        bind();
+                        command->drawIndexed(size,1,start,0,id+1);
+                    });
+                    slice.decoration.visit(*routeClip,[&](uint32_t start,uint32_t size){
+                        bind();
+                        command->draw(size,1,uint32_t(draw.vertexCount())+start,id+1);
+                    });
+                    bool prisms=false;
+                    slice.members.visit(*routeClip,[&](uint32_t start,uint32_t size){
+                        if(!prisms) {
+                            command->bindPipeline(vk::PipelineBindPoint::eGraphics,
+                                surface?*frame->prismPipeline:*prismShadowPipeline);
+                            command->bindVertexBuffers(0,*entry.buffer,vk::DeviceSize(draw.prismOffset()));
+                            prisms=true;
+                        }
+                        command->draw(36,size,36*(id+1),start);
+                    });
+                    if(prisms) command->bindPipeline(vk::PipelineBindPoint::eGraphics,surface?*frame->pipeline:*shadowPipeline);
                 }
             }
             // The colour pass can project water independently; only the
@@ -5888,6 +5975,7 @@ struct VulkanEngineView::Impl {
                 view.eye.w=0;
                 view.viewProjection=MatrixToFloatV(scene_depth::eyeRelative(
                     viewProjection,far ? split : cameraNear,far ? cameraFar : split));
+                clipRoutes(view);
             }
             command->pushConstants(layout,cameraStages,0,sizeof(view),&view);
         };
@@ -6257,6 +6345,7 @@ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std:
       impl(std::make_unique<Impl>(*display,*worldScene, engineBaseline)) {
     impl->scriptedDriving=scriptedDriving;
     if (engineBaseline) {
+        impl->scene.benchmarkWithoutTrains=std::getenv("ENGINE_TEST_NO_TRAINS")!=nullptr;
         if(const auto* comparison=std::getenv("ENGINE_TEST_WORKSHOP_COMPARE")) {
             impl->compareViews=true;
             impl->cyclePanels=std::string_view(comparison)=="panels";

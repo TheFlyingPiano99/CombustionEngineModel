@@ -90,6 +90,10 @@ public:
         wake.notify_one();
     }
     auto control() const { return safety.load(); }
+    std::shared_ptr<const Safety> control(uint64_t revision) const {
+        auto p=control();
+        return p && p->revision==revision?p:nullptr;
+    }
     std::shared_ptr<const Visual> frame(uint64_t revision) const {
         auto p=visual.load();
         return p && p->revision==revision?p:nullptr;

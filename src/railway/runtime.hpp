@@ -1,5 +1,6 @@
 #pragma once
 #include "railway/dynamics.hpp"
+#include "railway/atlas.hpp"
 #include "world/level_crossing.hpp"
 #include <deque>
 #include "railway/deck.hpp"
@@ -38,6 +39,7 @@ struct Simulation {
     };
     struct Safety {
         uint64_t revision;
+        Atlas atlas;
         std::set<Id> holds,remoteClosed;
         std::string message;
         uint64_t tick=0,accepted=0;
@@ -63,6 +65,14 @@ struct Simulation {
     StationStream provider;
     std::shared_ptr<const StationStream::Result> records;
     std::vector<Site> sites;
+    std::shared_ptr<const std::vector<Atlas::Stop>> mapStations;
+    template<class Visit> void eachStation(const Train& t,Visit visit) const {
+        for(size_t i=0;i<t.markers.size();++i) visit(t.markers[i],t.service.stops[i].name);
+        for(auto& site:sites) {
+            if(std::ranges::any_of(t.markers,[&](double m){return std::abs(m-site.s)<t.service.length+16;})) continue;
+            visit(site.s,site.name);
+        }
+    }
     std::vector<std::shared_ptr<const StationStream::Result>> regions;
     std::string pending;
     struct StationBatch {

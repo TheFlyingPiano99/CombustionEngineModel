@@ -27,7 +27,7 @@ class RailwayBuffers final: public Transfer {
         vk::UniqueCommandBuffer commands;
         vk::UniqueFence fence;
         vk::UniqueSemaphore visible;
-        bool consumed=false;
+        std::atomic_bool consumed=false;
     };
     std::array<Slot,3> slots;
 public:
@@ -77,12 +77,14 @@ public:
         auto p=static_cast<std::byte*>(device.mapMemory(*hostMemory,0,Upload::capacity));
         upload=std::make_shared<Upload>(std::span(p,Upload::capacity),family?this:nullptr);
     }
-    ~RailwayBuffers() override {device.unmapMemory(*hostMemory);}
+    ~RailwayBuffers() override {
+        upload->retire();
+        device.unmapMemory(*hostMemory);
+    }
     void copy(size_t index,std::span<const Range> dirty) override {
         auto& slot=slots[index];
         // An unpublished frame can leave a signaled binary semaphore behind.
-        if(!slot.consumed) slot.visible=device.createSemaphoreUnique({});
-        slot.consumed=false;
+        if(!slot.consumed.exchange(false)) slot.visible=device.createSemaphoreUnique({});
         device.resetFences(*slot.fence);
         auto cmd=*slot.commands;
         cmd.reset();
@@ -109,8 +111,7 @@ public:
     vk::Semaphore acquire(const Slice& slice) {
         if(!local || slice.generation!=upload->generation) return {};
         auto& slot=slots.at(slice.index);
-        if(slot.consumed) return {};
-        slot.consumed=true;
+        if(slot.consumed.exchange(true)) return {};
         return *slot.visible;
     }
 };

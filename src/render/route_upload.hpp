@@ -1,6 +1,7 @@
 #pragma once
 #include "render/route_capture.hpp"
 #include "world/route_window.hpp"
+#include <cfloat>
 
 namespace route_draw {
 // Measure to the closest point of the footprint, including tiles which
@@ -25,6 +26,65 @@ inline bool canUpload(std::uint64_t allocation,std::uint64_t processFree,
     return allocation<=processFree && deviceUsed<=deviceLimit && allocation<=deviceLimit-deviceUsed;
 }
 
+// Use the actual Vulkan clip volume for each light and camera band. The
+// sun uses absolute positions, beams and colour use eye-relative positions.
+struct ClipVolume {
+    struct Plane {Vector3 n;float d;};
+    std::array<Plane,6> planes;
+    Vector3 origin;
+
+    ClipVolume(const float16& matrix,Vector3 relativeTo={}):origin(relativeTo) {
+        const auto& m=matrix.v;
+        for(int i=0;i<6;++i) {
+            // -w <= x,y <= w and 0 <= z <= w, including reversed Z.
+            auto column=[&](int j){return (i==4?0.f:m[j+3])+(i%2?-1.f:1.f)*m[j+i/2];};
+            planes[i]={{column(0),column(4),column(8)},column(12)};
+        }
+    }
+    bool intersects(Vector3 low,Vector3 high) const {
+        low=Vector3Subtract(low,origin);
+        high=Vector3Subtract(high,origin);
+        for(auto [n,d]:planes) {
+            const Vector3 nearest{n.x<0?low.x:high.x,n.y<0?low.y:high.y,n.z<0?low.z:high.z};
+            if(Vector3DotProduct(n,nearest)+d<0) return false;
+        }
+        return true;
+    }
+};
+
+// Build bounds on the upload worker, keeping the original face order and
+// coverage layer. Consecutive visible blocks still issue one draw.
+struct DrawBlocks {
+    struct Block {Vector3 low,high;uint32_t end;};
+    std::vector<Block> blocks;
+
+    template<class Points> void build(size_t count,uint32_t step,Points points) {
+        blocks.reserve((count+step-1)/step);
+        for(size_t i=0;i<count;i+=step) {
+            const size_t end=std::min(count,i+step);
+            Vector3 lo{FLT_MAX,FLT_MAX,FLT_MAX},hi{-FLT_MAX,-FLT_MAX,-FLT_MAX};
+            for(size_t j=i;j<end;++j) points(j,[&](Vector3 p){
+                lo=Vector3Min(lo,p);
+                hi=Vector3Max(hi,p);
+            });
+            // Cover the shader's low position bits and projection rounding.
+            constexpr Vector3 pad{1,1,1};
+            blocks.push_back({Vector3Subtract(lo,pad),Vector3Add(hi,pad),uint32_t(end)});
+        }
+    }
+    void visit(const ClipVolume& clip,auto emit) const {
+        uint32_t first=0,end=0;
+        for(auto& block:blocks) {
+            if(!clip.intersects(block.low,block.high)) {
+                if(end>first) emit(first,end-first);
+                first=block.end;
+            }
+            end=block.end;
+        }
+        if(end>first) emit(first,end-first);
+    }
+};
+
 // One allocation contains the indexed wearing surface, non-contact
 // triangles and the exact index stream addressed by Drawing::contact.
 struct Upload {
@@ -39,6 +99,7 @@ struct Upload {
         std::vector<route_inspection::Prism> prisms;
         std::vector<EngineSceneVertex> vertices,details;
         std::vector<uint32_t> indices;
+        DrawBlocks pavement,decoration,members;
     };
     std::shared_ptr<Slice> slice;
     size_t vertexCount() const {return slice?slice->vertexCount:source->drawing.vertices.size();}
@@ -103,6 +164,15 @@ struct Upload {
         slice->vertexCount=slice->vertices.size();
         slice->detailCount=slice->details.size();
         slice->indexCount=slice->indices.size();
+        slice->pavement.build(indexCount(),1536,[&](size_t i,auto point){
+            point(slice->vertices[slice->indices[i]].position);
+        });
+        slice->decoration.build(detailCount(),1536,[&](size_t i,auto point){
+            point(slice->details[i].position);
+        });
+        slice->members.build(prismCount(),128,[&](size_t i,auto point){
+            for(auto p:slice->prisms[i].corners) point(p);
+        });
     }
 
     size_t indexOffset() const {

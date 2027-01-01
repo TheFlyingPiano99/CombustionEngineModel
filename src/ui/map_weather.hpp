@@ -65,6 +65,7 @@ public:
 
 class MapWeather {
 public:
+    static Rectangle panelBounds(float w) {return {w-334,62,314,148};}
     enum class Layer { clouds,wind,temperature,precipitation };
     Layer layer=Layer::clouds;
     bool enabled=false;

@@ -357,11 +357,7 @@ std::shared_ptr<Simulation::Visual> Simulation::draw(const Input& in) {
                 if(length(t.path.at(s).position-in.eye)<=in.reach+std::max(60.,t.service.length*.5))
                     visible.emplace_back(s,name);
             };
-            for(size_t i=0;i<t.markers.size();++i) include(t.markers[i],t.service.stops[i].name);
-            for(auto& site:sites) {
-                if(std::ranges::any_of(t.markers,[&](double m){return std::abs(m-site.s)<t.service.length+16;})) continue;
-                include(site.s,site.name);
-            }
+            eachStation(t,include);
             if(scenery.network.lock()!=t.path.network || scenery.lights!=in.lights || scenery.visible!=visible) {
                 auto batch=std::make_shared<Batch>();
                 Painter builder{*batch};

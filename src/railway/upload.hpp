@@ -22,16 +22,18 @@ struct Transfer {
 };
 // The published snapshot and renderer both hold a lease through the last
 // consuming fence. Several frames may share the same stationary range.
+class Upload;
 struct Slice {
     size_t offset;
     uint32_t count;
     std::shared_ptr<const Region> scenery;
     uint64_t generation;
     size_t index;
-    Transfer* transfer;
-    bool ready() const {return !transfer || transfer->complete(index);}
+    std::shared_ptr<const Upload> owner;
+    bool ready() const;
 };
-class Upload {
+class Upload: public std::enable_shared_from_this<Upload> {
+    friend struct Slice;
     inline static std::atomic<uint64_t> nextGeneration=0;
     std::span<std::byte> mapped;
     Transfer* transfer;
@@ -46,13 +48,19 @@ public:
     std::atomic<uint64_t> bytes=0,dropped=0,reused=0;
     const uint64_t generation=++nextGeneration;
     explicit Upload(std::span<std::byte> region,Transfer* lane=nullptr):mapped(region),transfer(lane) {}
+    // Called after the worker joins and the device drains. Snapshots can
+    // outlive the device, but must never poll its fences or write its mapping.
+    void retire() noexcept {
+        mapped={};
+        transfer=nullptr;
+    }
     std::shared_ptr<const Slice> put(std::span<const EngineSceneVertex> vertices,
                                      std::shared_ptr<const Batch> fixed={}) {
         auto fail=[&]()->std::shared_ptr<const Slice>{++dropped;return {};};
         size_t moving=0;
         while(moving<active.size() && !active[moving].expired()) ++moving;
         if(moving==active.size() || vertices.size_bytes()>stride || mapped.size()<capacity) return fail();
-        auto slot=std::make_shared<Slice>(moving*stride,uint32_t(vertices.size()),nullptr,generation,moving,transfer);
+        auto slot=std::make_shared<Slice>(moving*stride,uint32_t(vertices.size()),nullptr,generation,moving,shared_from_this());
         std::array<Transfer::Range,2> changes{};
         size_t dirty=0;
         if(fixed && !fixed->empty()) {
@@ -96,4 +104,7 @@ public:
         return slot;
     }
 };
+inline bool Slice::ready() const {
+    return !owner->mapped.empty() && (!owner->transfer || owner->transfer->complete(index));
+}
 }

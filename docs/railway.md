@@ -10,6 +10,14 @@ This mixed service represents Prussian practice around 1913–14. The FBX files 
 | rail-a1 | DWV A1, open | 8.80 | 3.12 | 2.253 | −2.00, 2.00 | 9.8 |
 | rail-a4 | DWV A4, stake with handbrake | 12.20 | 3.10 | 4.265 | −3.25, 3.25 | 11 |
 
+## Inspect a train
+
+Open the field atlas from the Tab inventory or press M in free flight or aboard a vehicle. A teal steam locomotive marks the active service. The red station halls mark scheduled stops and other matched stations. Hover over a station for its name. Drag to pan and use the wheel to zoom.
+
+Click the locomotive icon to lower the map and glide toward the train. The camera follows the same engine through curves, stops and reversals. The dispatcher continues to run the service. Inspection provides no driving, switch or recovery controls.
+
+Press Esc during the glide or while following to fly freely from the current view. Press C to return to the vehicle or workshop. If the service ends, the camera releases into free flight.
+
 ## Sources and interpretation
 
 * The [T 9.3 works elevation](https://commons.wikimedia.org/wiki/File:Pr_T9.3_Konstruktionszeichnung.jpg) specifies the 1,650 + 1,650 + 2,700 mm axle intervals, 1,350 mm drivers, 1,000 mm leading wheel, 2,500 mm boiler centre, 4,200 mm overall height and 450 × 630 mm cylinders. The [photograph of Halle 7081](https://de.wikipedia.org/wiki/Datei:WP_Preu%C3%9Fische_T_9-3_-_Halle_7081.jpg) informs the open cab, steps, coal bunker, pipework and tank plate. Use the [class data](https://de.wikipedia.org/wiki/Preu%C3%9Fische_T_9#T_9.3) for the loaded and adhesive masses, pressure, speed and indicated power. The axle group's offset, rod length, valve linkage and tank outline are scaled estimates. The livery is an interpretation.
@@ -80,9 +88,11 @@ The district replay in `railway_scene` runs the packaged schedule and a separate
 
 ## Measuring upload costs
 
-Run `./railway_gpu_tests 120` from the build directory. Use `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` and `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT` for a separate synchronization check. The replay creates a new Vulkan device for each path. On a device with only one queue the test serializes the staged submissions on that queue. A device with a transfer-only family selects it automatically.
+Run `./railway_gpu_tests 120` from the build directory to profile the first graphics adapter. With a multi-configuration Windows build, run `.\Release\railway_gpu_tests.exe 120` from that directory so the probe can find its shaders. The replay creates separate devices for mapped and staged uploads. It selects a transfer-only family where available. On a device with only one queue the test serializes staged submissions on the graphics queue.
 
-The test holds three leases, advances safety across a new revision, draws the last completed frame twice and then releases the slots. An occlusion query checks that the close train draws and a stale device slice draws nothing. An empty pass supplies the baseline. Each detail level gets 12 warm-up frames followed by the requested number of samples at a simulated 60 Hz. The camera moves along the line at offsets of 20, 300 and 5,000 metres after departure.
+For synchronization checks, run `./railway_gpu_tests 24 2 --validate` with the Khronos validation layer available. This mode enables synchronization validation, reports errors through a debug messenger and fails the run on a validation error. It uses Vulkan 1.2 timeline semaphores to hold graphics work pending while the worker submits another upload. Only the validation harness needs this feature.
+
+The validation run recreates each type of device on every graphics adapter. It checks that retired mappings reject writes and that stale slices cannot poll destroyed fences, provide a semaphore or draw geometry. The replay draws a completed slice twice, holds all three upload leases and changes the scene revision. It checks that safety advances and the old revision stays hidden when the next visual update cannot get a slot. After the leases are released, an occlusion query checks that the close train draws again. An empty pass supplies the baseline. Each detail level gets 12 warm-up frames followed by the requested number of samples at a simulated 60 Hz. The camera moves along the line at offsets of 20, 300 and 5,000 metres after departure.
 
 The probe measures CPU time for worker submission and snapshot acquisition on the main thread and for range binding, draw recording and semaphore acquisition on the render thread. It times simulation and geometry separately on the railway worker. Vulkan timestamps cover a 320 × 180 colourless pass with the real triangle batches. This excludes the game's lighting, terrain, traffic atlas and post-processing. The harness waits between samples to make runs deterministic. Those pacing waits and the graphics fence are outside the measured CPU intervals. In the simulator, enable the frame monitor to log `[railway]` samples with scene, render and worker timings, detail, update counts, cumulative bytes, ring capacity and dropped frames.
 
@@ -105,4 +115,6 @@ Both measured CPU sections stayed under the 1 ms p95 target. The near pass integ
 
 Upload allocations stayed at 41 MiB mapped or 82 MiB staged. Process resident memory at the end of each pass measured 127.13, 111.30 and 111.34 MiB mapped and 148.64, 148.64 and 148.57 MiB staged. No sustained increase appeared across these three passes. Process totals include the driver and CPU working storage.
 
-A separate `./railway_gpu_tests 24 2` run with Khronos validation 1.4.309 and synchronization checks enabled reported no errors. Both devices used the same software queue family. A hardware run reporting `dedicated` is still needed to verify simultaneous graphics and transfer queue activity across families.
+### Hardware synchronization checks
+
+The Windows Release build ran `railway_gpu_tests.exe 24 2 --validate` with Khronos validation 1.4.321 on an AMD Radeon 660M and an NVIDIA GeForce RTX 3050 Ti Laptop GPU. Both adapters exposed a dedicated transfer family. Each also ran the mapped fallback with only a graphics queue requested. Across 16 replays on eight logical devices, validation reported zero errors. Every forced stall dropped one visual update while safety reached tick 1448. No steady sample dropped an update.

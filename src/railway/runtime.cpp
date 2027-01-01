@@ -93,6 +93,7 @@ void Simulation::rebase(const Input& in) {
     if(origin && origin->latitude_deg==in.origin.latitude_deg &&
        origin->longitude_deg==in.origin.longitude_deg && origin->height_m==in.origin.height_m &&
        datum==in.datum) return;
+    mapStations.reset();
     if(train && origin) {
         const world::LocalFrame before(*origin),after(in.origin);
         // Keep source arc lengths and absolute terrain height. The immutable
@@ -345,6 +346,7 @@ std::shared_ptr<Simulation::Safety> Simulation::advance(const Input& in,unsigned
             }
         }
         if(changed && last) {
+            mapStations.reset();
             Places places;
             auto here=world::tileFor(in.origin,12);
             for(auto& region:regions) {
@@ -407,6 +409,22 @@ std::shared_ptr<Simulation::Safety> Simulation::advance(const Input& in,unsigned
                 history.push_back({t.centre,t.boiler.steam,t.boiler.fire,step,in.wind});
                 if(history.size()>35) history.pop_front();
             }
+        }
+        // The atlas must survive an exhausted upload ring and point-only
+        // simulation. Sample only the locomotive, even on a long consist.
+        const auto local=[](Vec p){return Vector3{float(p.x),float(p.y),float(p.z)};};
+        if(!mapStations) {
+            auto stops=std::make_shared<std::vector<Atlas::Stop>>();
+            eachStation(t,[&](double s,const std::string& name){
+                stops->push_back({local(t.path.at(s).position),name});
+            });
+            mapStations=std::move(stops);
+        }
+        result->atlas.stations=mapStations;
+        if(!t.terminated) {
+            const auto pose=t.pose(t.driver);
+            result->atlas.train=Atlas::Locomotive{t.service.id,local(pose.position),
+                float(std::atan2(pose.tangent.y,pose.tangent.x))};
         }
         result->decks=decks(in);
         exhaust(in,level,ticks*dt);

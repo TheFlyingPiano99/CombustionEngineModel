@@ -1,3 +1,9 @@
+std::optional<trains::Atlas> EngineScene::railwayAtlas() const {
+    if(!trainWorker) return trains::Atlas{};
+    auto state=trainWorker->control(railRevision);
+    if(!state) return std::nullopt; // Await the first update in the new frame.
+    return state->atlas;
+}
 void EngineScene::detachTrainUpload() {
     trainWorker.reset();
     trainSlice.reset();
@@ -28,6 +34,7 @@ void EngineScene::buildTrains(double dt,BuildTimes* times) {
     trainSlice.reset();
     trainCards.clear();
 #if ENGINE_RAILWAY
+    if(benchmarkWithoutTrains) return;
     auto& traffic=trafficNetwork();
     trains::Simulation::Input in;
     if(traffic) in.network=traffic->rail;
@@ -67,7 +74,7 @@ void EngineScene::buildTrains(double dt,BuildTimes* times) {
         in.gates.push_back({gate.id,gate.centre.x,gate.centre.y,reach,gate.layer,crossingState(gate.id).closed(),clear,in.revision});
     }
     trainWorker->submit(std::move(in),dt);
-    if(auto control=trainWorker->control();control && control->revision==railRevision) {
+    if(auto control=trainWorker->control(railRevision)) {
         auto old=std::exchange(trainHolds,control->holds);
         for(auto id:old) if(!trainHolds.contains(id) && !manualHolds.contains(id)) {
             if(auto gate=gateStates.find(id);gate!=gateStates.end()) gate->second.request(false);

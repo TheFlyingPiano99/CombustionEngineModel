@@ -120,6 +120,13 @@ void liveService() {
         input.utc+=.1;
         auto result=sim.advance(input,12,1./120);
         require(sim.error.empty(),sim.error.c_str());
+        if(sim.train) {
+            const auto& stops=result->atlas.stations;
+            require(stops && stops->size()==3 && stops->at(1).name==sim.train->service.stops[1].name,
+                    "live platforms duplicated on atlas");
+            const auto marker=sim.train->path.at(sim.train->markers.front()).position;
+            require(std::abs(stops->front().position.x-marker.x)<.001,"atlas moved an occupied berth");
+        } else require(!result->atlas.train && !result->atlas.stations,"unresolved service pinned");
         return result->message;
     };
     auto west=parsePlaces(R"({"elements":[
@@ -507,8 +514,11 @@ void play() {
     input.close=500;
     input.lights=true;
     input.gates.push_back({74,200,0,7,0,false,false,1});
-    sim.advance(input,12,1./120);
+    auto start=sim.advance(input,12,1./120);
     require(bool(sim.train),"spawn");
+    require(start->atlas.train && start->atlas.train->service==sim.train->service.id &&
+            start->atlas.stations && start->atlas.stations->size()==3 &&
+            start->atlas.stations->front().name==sim.train->service.stops.front().name,"atlas service and stations");
     auto& engine=*sim.train;
     auto testExhaust=[&] {sim.exhaust(input,Train::Detail::near,1./60);};
     engine.boiler.safety=true;
@@ -618,6 +628,8 @@ void play() {
     require(first && first->slice && second && third && !sim.draw(input),"overwriting active slot");
     input.loads={2,{{73,wagonId(1,4)}}};
     auto transferred=sim.advance(input,1,1./120);
+    require(transferred->atlas.train && transferred->atlas.stations==start->atlas.stations,
+            "map publication blocked by occupied upload slots");
     require(transferred->accepted==2 && transferred->decks.size()==2 && engine.bodies[3].payload==delivery::Body::mass &&
             !engine.bodies[4].payload,"transfer blocked by renderer");
     auto fixed=sim.scenery.mesh;
@@ -659,7 +671,11 @@ void play() {
     auto steps=t.bodySteps;
     for(int i=1;i<=200;++i) {
         input.utc=i;
-        sim.advance(input,120,1./120);
+        auto state=sim.advance(input,120,1./120);
+        const auto& pin=state->atlas.train;
+        require(pin && pin->service==t.service.id && state->atlas.stations->size()==3 &&
+                std::abs(pin->position.x-t.pose(t.driver).position.x)<.001,"hidden locomotive pin");
+        if(i==200) require(Vector3Distance(pin->position,start->atlas.train->position)>10,"stationary train pin");
     }
     auto hidden=sim.draw(input);
     require(hidden && hidden->vertices.empty() && !hidden->slice && t.bodySteps==steps &&

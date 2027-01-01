@@ -21,6 +21,7 @@
 #include <vector>
 #include "render/scene_vertex.hpp"
 #include "railway/upload.hpp"
+#include "railway/atlas.hpp"
 #include "character/character_animation.hpp"
 #include "editor/engine_editor.hpp"
 #include "engine/engine_scene_state.hpp"
@@ -338,8 +339,10 @@ public:
     world::CrossingGate crossingState(CrossingId id) const;
     bool setCrossingClosed(CrossingId id,bool close);
     void toggleNearestCrossing();
+    bool benchmarkWithoutTrains=false;
     std::shared_ptr<trains::Upload> trainUpload;
     std::shared_ptr<const trains::Slice> trainSlice;
+    std::optional<trains::Atlas> railwayAtlas() const;
     void detachTrainUpload();
     void throwNearestPoint() {pickedLever.reset();++pointCommand;}
     bool pickPointLever(Vector3 eye,Vector3 direction);
