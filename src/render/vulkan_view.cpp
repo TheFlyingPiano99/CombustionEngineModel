@@ -1,3 +1,5 @@
+#include "render/pipeline/packing.hpp"
+#include "render/pipeline/probe.hpp"
 #include "common/paths.hpp"
 #include "car/frame_pacing.hpp"
 #include "car/traffic.hpp"
@@ -20,6 +22,7 @@
 #include "render/route_controls.hpp"
 #include "car/predictive_drive.hpp"
 #include "render/forward_plus.hpp"
+#include "render/pipeline/vulkan.hpp"
 #include "render/sun_shadows.hpp"
 #include "render/scene_depth.hpp"
 #include "render/sky_lighting.hpp"
@@ -179,17 +182,9 @@ namespace {
         float16 viewProjection;
         Vector4 tile; // xy: pixel origin, z: side in pixels, w: radius in scene units
     };
-    struct BeamUniform {
-        float16 viewProjection;
-        Vector4 position, color; // w: range, headlamp flag
-        Vector4 tile;            // pixel origin, side length, array layer
-    };
-    struct VehicleUniform {
-        int32_t lantern;
-        float shadowStrength,padding[2];
-        std::array<BeamUniform,8> faces;
-    };
-    static_assert(sizeof(VehicleUniform)==16+8*112);
+    static constexpr auto cascades=sun_shadow::levels(test_stand::unitsPerMeter);
+    using BeamUniform=forward_plus::BeamUniform;
+    using VehicleUniform=forward_plus::VehicleUniform;
     static constexpr size_t routeSlots=256;
     struct LightingUniform {
         forward_plus::View clusters;
@@ -210,7 +205,7 @@ namespace {
         Vector4 terrainRange; // xy: coarse fade, z: snowline, w: active mud atlas word offset
         Vector4 fleet; // xy: mud track centre (m), z: farthest local light depth, w: lit vehicle rigs
         Vector4 sunEye; // w: additional light-space depth for offscreen casters
-        std::array<SunUniform,sun_shadow::levels.size()> sun;
+        std::array<SunUniform,cascades.size()> sun;
         Vector4 source; // xyz direction to the shadow caster's light, w total cloud cover
         Vector4 clouds; // low, middle, high cover and low cloud base in metres
         Vector4 wind;   // xy horizontal cloud drift in metres
@@ -370,7 +365,7 @@ struct VulkanView::Impl {
             const auto gpu=adapter.getProperties();
             out<<std::chrono::system_clock::now()<<" UTC session "<<display.session
                <<" tick "<<scene.truck.engineSteps<<" sim "<<scene.truck.time<<" "<<gpu.deviceName.data()<<" driver "<<gpu.driverVersion
-               <<" frame "<<presentedFrames<<" rpm "<<scene.truck.rpm<<" "<<operation
+               <<" frame "<<presentedFrames<<" rpm "<<scene.truck.rpm<<" "<<(engineBaseline ? "device lost" : operation)
                <<" camera "<<(freeCamera ? "free" : scene.truck.driving ? "driving" : "workshop")
                <<" terrain "<<uploadedTerrain<<" instances "<<uploadedInstances
                <<" eye "<<rayEye.x<<' '<<rayEye.y<<' '<<rayEye.z
@@ -463,12 +458,12 @@ struct VulkanView::Impl {
     static constexpr int cardDesigns=Scene::stakeCard-Scene::sevenCard+1;
     std::array<DrawRange,cardDesigns> carCards{};
     std::array<DrawRange,designs> carBeams{};
-    std::array<std::array<DrawRange,designs>,sun_shadow::levels.size()> carSun{};
+    std::array<std::array<DrawRange,designs>,cascades.size()> carSun{};
     using ModelCounts=std::array<uint32_t,Scene::lodCount>;
     ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
     ModelCounts nearOnly{},farOnly{};
     std::array<Vector2,Scene::lodCount> batchDistances{};
-    std::array<ModelCounts,sun_shadow::levels.size()> sunInstances{};
+    std::array<ModelCounts,cascades.size()> sunInstances{};
     SceneryUpload<Scene::Instance,Scene::lodCount> sceneryUpload;
     struct SceneryScratch {
         std::vector<Scene::Instance> packed,casters;
@@ -675,6 +670,11 @@ struct VulkanView::Impl {
         std::vector<vk::UniqueFramebuffer> targets;
         bool fresh=true;
     } fleetShadows;
+    Scene::Lighting frameLighting;
+    render::ShadowStats shadowStats;
+    render::Admission admission;
+    std::vector<uint64_t> residents;
+    static constexpr render::ShadowBudget fleetBudget{8,32,8388608,32ull<<20};
     struct LightBuffer {
         vk::UniqueDeviceMemory memory;
         vk::UniqueBuffer buffer;
@@ -682,8 +682,8 @@ struct VulkanView::Impl {
     } vehicleBuffer,lightSources,lightMasks;
     vk::UniquePipeline lightCullPipeline;
     std::vector<forward_plus::Light> localLights;
+    std::vector<forward_plus::Word4> packedLights;
     std::vector<VehicleUniform> vehicleUniforms;
-    uint32_t spareFrames=0;
     vk::UniquePipeline shadowPipeline, prismShadowPipeline, characterShadowPipeline, sceneryShadowPipeline, plantShadowPipeline, trafficShadowPipeline;
     vk::UniquePipeline canopyShadowPipeline;
     std::unique_ptr<Swapchain> frame;
@@ -3724,19 +3724,67 @@ struct VulkanView::Impl {
         return std::move(result.value);
     }
 
-    // The frame's light: the lamp where the scene swung it, its shadow camera looking down the shade, the flames.
-    // Called after the previous submission fence. Keep spare layers for brief
-    // switch/visibility changes, then give back the memory after a quiet spell.
-    void prepareFleetShadows(uint32_t needed) {
-        const auto capacity=uint32_t(fleetShadows.targets.size());
-        if(needed<=capacity) {
-            spareFrames=needed*2<=capacity ? spareFrames+1 : 0;
-            if(spareFrames<180) return;
+    // Called after the previous submission fence, before collecting casters.
+    void planLighting() {
+        const auto limits=adapter.getProperties().limits;
+        const auto range=limits.maxStorageBufferRange;
+        const auto [width,height]=frame->extent;
+        const auto& input=scene.getLighting();
+        auto admit=[&](size_t rigs,size_t sources,size_t masks) {
+            frameLighting=input;
+            admission=render::admit(frameLighting.vehicles,frameLighting.unshadowed,frameLighting.lamp,
+                frameLighting.flames,rayEye,test_stand::unitsPerMeter,width,height,
+                {rigs,sources,masks,limits.maxComputeWorkGroupCount[0],limits.maxComputeWorkGroupCount[1]});
+            if(!Vector3LengthSqr(frameLighting.lamp.color)) frameLighting.lampShadow=0;
+        };
+        admit(range,range,range);
+        constexpr auto clouds=forward_plus::cloudSamples*sizeof(uint32_t);
+        // Keep descriptors usable on the first frame even if growth fails.
+        lightBuffer(vehicleBuffer,7,0);
+        lightBuffer(lightSources,9,0);
+        lightBuffer(lightMasks,10,clouds);
+        try {
+            lightBuffer(vehicleBuffer,7,size_t(admission.rigs)*sizeof(VehicleUniform));
+            lightBuffer(lightSources,9,size_t(admission.admitted)*sizeof(forward_plus::Light));
+            lightBuffer(lightMasks,10,forward_plus::Grid(width,height,admission.admitted).bytes()+clouds);
+        } catch(const vk::OutOfDeviceMemoryError&) {
+            admit(vehicleBuffer.capacity,lightSources.capacity,lightMasks.capacity);
+        } catch(const vk::OutOfHostMemoryError&) {
+            admit(vehicleBuffer.capacity,lightSources.capacity,lightMasks.capacity);
         }
-        spareFrames=0;
-        constexpr auto side=Scene::VehicleLights::side;
-        const auto count=std::min(needed+needed/4,adapter.getProperties().limits.maxImageArrayLayers);
-        if(count<needed) throw std::runtime_error("Vehicle shadow layers exceed device limit");
+        auto budget=fleetBudget;
+        budget.layers=std::min(budget.layers,limits.maxImageArrayLayers);
+        if(frameLighting.lampShadow>0) {
+            --budget.faces;
+            budget.texels-=shadowMapSize*shadowMapSize;
+        }
+        const float tangent=std::tan(halfFov);
+        const render::Frustum camera{rayEye,rayForward,rayRight,rayUp,tangent*rayAspect,tangent,
+                                     .1f*test_stand::unitsPerMeter};
+        auto plan=[&] {
+            shadowStats=render::schedule(frameLighting.vehicles,frameLighting.unshadowed,budget,&camera,residents);
+        };
+        plan();
+        const auto capacity=uint32_t(fleetShadows.targets.size());
+        const auto needed=std::max(1u,shadowStats.layers);
+        if(needed>capacity) {
+            try {
+                prepareFleetShadows(needed);
+            } catch(const vk::OutOfDeviceMemoryError&) {
+                // Preserve the last complete atlas and repeat admission using
+                // its real capacity. The sampled descriptor needs one layer.
+                if(!capacity) prepareFleetShadows(1);
+                budget.layers=capacity;
+                admit(vehicleBuffer.capacity,lightSources.capacity,lightMasks.capacity);
+                plan();
+            }
+        }
+        residents.clear();
+        for(const auto& rig:frameLighting.vehicles) residents.push_back(rig.id);
+    }
+
+    void prepareFleetShadows(uint32_t count) {
+        constexpr auto side=render::Rig::side;
         FleetShadows next;
         auto& depth=next.depth;
         depth.image=device->createImageUnique(
@@ -3764,38 +3812,76 @@ struct VulkanView::Impl {
         if(!dst.buffer || bytes>dst.capacity) {
             const auto limit=adapter.getProperties().limits.maxStorageBufferRange;
             if(bytes>limit) throw std::runtime_error("Forward+ exceeds device storage buffer range");
-            dst.capacity=std::min<size_t>(limit,std::max<size_t>(16384,2*bytes));
+            LightBuffer next;
+            next.capacity=std::min<size_t>(limit,std::max<size_t>(16384,bytes>limit/2 ? limit : 2*bytes));
             constexpr auto usage=vk::BufferUsageFlagBits::eStorageBuffer;
             if(binding==10) {
-                dst.buffer=device->createBufferUnique({{},dst.capacity,usage});
-                dst.memory=allocate(device->getBufferMemoryRequirements(*dst.buffer),vk::MemoryPropertyFlagBits::eDeviceLocal);
-                device->bindBufferMemory(*dst.buffer,*dst.memory,0);
-            } else std::tie(dst.buffer,dst.memory)=hostBuffer(dst.capacity,usage);
-            const vk::DescriptorBufferInfo info(*dst.buffer,0,dst.capacity);
+                next.buffer=device->createBufferUnique({{},next.capacity,usage|vk::BufferUsageFlagBits::eTransferSrc});
+                next.memory=allocate(device->getBufferMemoryRequirements(*next.buffer),vk::MemoryPropertyFlagBits::eDeviceLocal);
+                device->bindBufferMemory(*next.buffer,*next.memory,0);
+            } else std::tie(next.buffer,next.memory)=hostBuffer(next.capacity,usage);
+            const vk::DescriptorBufferInfo info(*next.buffer,0,next.capacity);
             device->updateDescriptorSets(vk::WriteDescriptorSet(lightingSet,binding,0,1,
                 vk::DescriptorType::eStorageBuffer,nullptr,&info),{});
+            std::swap(dst,next);
         }
         if(!bytes || !data) return;
         std::memcpy(device->mapMemory(*dst.memory,0,bytes),data,bytes);
         device->unmapMemory(*dst.memory);
     }
 
-    static constexpr uint32_t cloudSamples=128*128; // lighting.glsl cloudSide
-    void cullLights(const LightingUniform& light) {
-        const auto& grid=light.clusters.grid;
+    // Diagnostic only. Sample three complete slabs at screen centre and
+    // 100 metres, after the final timestamp. No extra queue or fence wait.
+    LightBuffer probeBuffer;
+    forward_plus::Grid pendingProbe{};
+    std::optional<forward_plus::Probe> lastProbe;
+
+    void readProbe() {
+        const auto grid=std::exchange(pendingProbe,forward_plus::Grid{});
+        lastProbe.reset();
         if(!grid.blocks) return;
-        command->bindPipeline(vk::PipelineBindPoint::eCompute,*lightCullPipeline);
-        command->bindDescriptorSets(vk::PipelineBindPoint::eCompute,*pipelineLayout,0,lightingSet,{});
+        const auto words=size_t(grid.blocks)*forward_plus::Grid::words;
+        const auto* x=static_cast<const uint32_t*>(
+            device->mapMemory(*probeBuffer.memory,0,3*words*sizeof(uint32_t)));
+        lastProbe=forward_plus::probe(grid,x,x+words,x+2*words);
+        device->unmapMemory(*probeBuffer.memory);
+    }
+
+    void recordProbe(const forward_plus::Grid& grid) {
+        if(!grid.blocks) return;
+        const auto stride=size_t(grid.blocks)*forward_plus::Grid::words*sizeof(uint32_t);
+        if(probeBuffer.capacity<3*stride) {
+            LightBuffer next;
+            next.capacity=3*stride;
+            try {
+                std::tie(next.buffer,next.memory)=hostBuffer(next.capacity,vk::BufferUsageFlagBits::eTransferDst);
+            } catch(const vk::OutOfDeviceMemoryError&) {return;}
+              catch(const vk::OutOfHostMemoryError&) {return;}
+            std::swap(probeBuffer,next);
+        }
+        using Stage=vk::PipelineStageFlagBits;
+        using Access=vk::AccessFlagBits;
+        const vk::MemoryBarrier ready(Access::eShaderWrite,Access::eTransferRead);
+        command->pipelineBarrier(Stage::eComputeShader,Stage::eTransfer,{},ready,{},{});
+        const auto z=grid.columns+grid.rows+uint32_t(10*std::log2(101.));
+        const auto x=(frame->extent.width/2)/forward_plus::Grid::tile;
+        const auto y=grid.columns+(frame->extent.height/2)/forward_plus::Grid::tile;
+        const std::array copies{vk::BufferCopy(x*stride,0,stride),vk::BufferCopy(y*stride,stride,stride),
+                                vk::BufferCopy(z*stride,2*stride,stride)};
+        command->copyBuffer(*lightMasks.buffer,*probeBuffer.buffer,copies);
+        const vk::MemoryBarrier host(Access::eTransferWrite,Access::eHostRead);
+        command->pipelineBarrier(Stage::eTransfer,Stage::eHost,{},host,{},{});
+        pendingProbe=grid;
+    }
+
+    void cullLights(const LightingUniform& light) {
         const auto c=light.clouds;
         const bool shadows=light.source.z>.12f && (c.x>0 || c.y>0 || c.z>0);
-        command->dispatch(grid.slabs()+(shadows ? cloudSamples/32 : 0),grid.blocks,1);
-        const vk::MemoryBarrier ready(vk::AccessFlagBits::eShaderWrite,vk::AccessFlagBits::eShaderRead);
-        command->pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-                                 vk::PipelineStageFlagBits::eFragmentShader,{},ready,{},{});
+        forward_plus::recordCull(*command,*lightCullPipeline,*pipelineLayout,lightingSet,light.clusters.grid,shadows);
     }
 
     LightingUniform writeLighting(const view_settings::Scenery& ranges) {
-        const auto& light = scene.getLighting();
+        const auto& light = frameLighting;
         LightingUniform u{};
         if(!planetMode) u.immersion=scene.immersion(rayEye);
         auto location=scene.locationAt(rayEye);
@@ -3838,13 +3924,12 @@ struct VulkanView::Impl {
         u.lampAxis = {axis.x, axis.y, axis.z, light.lampShadow};
         vehicleUniforms.resize(light.vehicles.size()+light.unshadowed.size());
         u.fleet={scene.truck.x,scene.truck.y,0,float(vehicleUniforms.size())};
-        prepareFleetShadows(std::max(1u,light.vehicleLayerCount()));
         const auto writeBeam=[](BeamUniform& out,const Scene::ShadowBeam& beam) {
             const auto p=beam.position;
             // Both the caster and receiver use this exact [0,w] projection.
             // Translate before projecting to avoid subtracting kilometre-scale
             // coordinates in two independently rounded depth calculations.
-            out.viewProjection=scene_depth::shadow(MatrixToFloatV(beam.shadowMatrix(true)));
+            out.viewProjection=scene_depth::shadow(MatrixToFloatV(beam.projection(test_stand::unitsPerMeter,true)));
             out.position={p.x,p.y,p.z,beam.reach};
             out.color={beam.color.x,beam.color.y,beam.color.z,beam.headlight?1.f:0.f};
             out.tile=beam.shadowTile;
@@ -3877,8 +3962,9 @@ struct VulkanView::Impl {
                     {rayForward.x,rayForward.y,rayForward.z,float(Grid::slices)},
                     {1.f/width,1.f/height},test_stand::unitsPerMeter,int32_t(scene.workshopVisible())};
         lightBuffer(vehicleBuffer,7,vehicleUniforms.size()*sizeof(VehicleUniform),vehicleUniforms.data());
-        lightBuffer(lightSources,9,localLights.size()*sizeof(forward_plus::Light),localLights.data());
-        lightBuffer(lightMasks,10,u.clusters.grid.bytes()+cloudSamples*sizeof(uint32_t));
+        forward_plus::pack(packedLights,localLights);
+        lightBuffer(lightSources,9,packedLights.size()*sizeof(forward_plus::Word4),packedLights.data());
+        lightBuffer(lightMasks,10,u.clusters.grid.bytes()+forward_plus::cloudSamples*sizeof(uint32_t));
         const auto& source = light.lightDirection;
         if(planetMode) {
             // The globe camera rotates in Earth-fixed axes, while its
@@ -3893,9 +3979,9 @@ struct VulkanView::Impl {
             itemLight=inventory::viewLight(source,light.skyColor,rayRight,rayUp,rayForward);
         }
         if(!planetMode && source.z>0 && light.skyColor.z>0) {
-            u.sunEye={rayEye.x,rayEye.y,rayEye.z,sun_shadow::casterPadding};
+            u.sunEye={rayEye.x,rayEye.y,rayEye.z,cascades.front().casterPadding};
             for(size_t i=0;i<u.sun.size();++i) {
-                const auto& level=sun_shadow::levels[i];
+                const auto& level=cascades[i];
                 u.sun[i].viewProjection=MatrixToFloatV(level.projection(rayEye,source));
                 u.sun[i].tile={float(level.x),float(shadowMapSize),float(level.side),level.radius};
             }
@@ -4612,7 +4698,7 @@ struct VulkanView::Impl {
     void uploadTraffic() {
         trafficStream.clear();
         const auto& cars=scene.trafficInstances();
-        const auto& lights=scene.getLighting();
+        const auto& lights=frameLighting;
         constexpr float radius=3.2f*test_stand::unitsPerMeter;
         // Pack bodies followed by wheels, so each design needs just two
         // indexed draws, regardless of how many cars share the road.
@@ -4637,13 +4723,12 @@ struct VulkanView::Impl {
         // even at close range and reject cars outside each shadow volume.
         pack(carBeams,[&](const auto&,Vector3 p) {
             return std::ranges::any_of(lights.vehicles,[&](const auto& rig){
-                const float reach=rig.radius+radius;
-                return Vector3DistanceSqr(p,rig.center)<=reach*reach;
+                return rig.intersects(p,radius);
             });
         });
         for(size_t j=0;j<carSun.size();++j)
             pack(carSun[j],[&](const auto&,Vector3 p) {
-                return lights.lightDirection.z>0 && sun_shadow::levels[j].casts(
+                return lights.lightDirection.z>0 && cascades[j].casts(
                     Vector3Subtract(p,rayEye),lights.lightDirection,radius);
             });
         for(int i=0;i<cardDesigns;++i) {
@@ -4663,8 +4748,8 @@ struct VulkanView::Impl {
 
     void uploadScenery() {
         uploadTraffic();
-        const auto& rigs=scene.getLighting().vehicles;
-        const auto sun=scene.getLighting().lightDirection;
+        const auto& rigs=frameLighting.vehicles;
+        const auto sun=frameLighting.lightDirection;
         const float slack=4*test_stand::unitsPerMeter;
         constexpr float turnSlack=.05f;
         const bool sameLights=std::ranges::equal(uploadedLights,rigs,[&](const LightBounds& a,const Scene::VehicleLights& b) {
@@ -4806,7 +4891,7 @@ struct VulkanView::Impl {
             });
             beamInstances[i]=uint32_t(localEnd-first);
             if(sun.z>0) for(size_t j=sunInstances.size();j-- > 0;) {
-                const auto& level=sun_shadow::levels[j];
+                const auto& level=cascades[j];
                 // Allow for the cached camera movement and solar rotation.
                 const float margin=slack+.02f*level.halfDepth();
                 end=std::partition(localEnd,end,[&](const auto& item) {
@@ -5465,7 +5550,8 @@ struct VulkanView::Impl {
         routeFrames.save(*device);
         updateRouteBuffers();
         const auto waited=timing ? glfwGetTime() : 0.;
-        if(timing) readTimings();
+        if(timing) {readTimings();readProbe();}
+        else pendingProbe={};
         const auto acquireStart=timing ? glfwGetTime() : 0.;
         uint32_t index = 0;
         auto acquisition=device->acquireNextImageKHR(*frame->swapchain,gpuWaitSliceNs,*acquired,{},&index);
@@ -5504,6 +5590,7 @@ struct VulkanView::Impl {
         }
         const auto selectionStart=timing ? glfwGetTime() : 0.;
         const auto beforeSelection=uploadedInstances;
+        planLighting();
         if (!planetMode) {
             uploadScenery();
             uploadLeaves(data.paused ? 0.f : uiInput.seconds,{east,north});
@@ -5798,14 +5885,14 @@ struct VulkanView::Impl {
         const auto cameraStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
         refreshPlants();
         const auto lighting=writeLighting(ranges);
-        const auto& lights=scene.getLighting();
+        const auto& lights=frameLighting;
         const CameraPush lampCamera{scene_depth::shadow(lighting.lampViewProjection), camera.eye};
         command->reset();
         command->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         if(fleetShadows.fresh) {
             // Every subresource in the sampled view needs a valid layout,
             // including the spare layers not cleared by a render pass.
-            const auto used=lights.vehicleLayerCount();
+            const auto used=shadowStats.layers;
             const auto capacity=uint32_t(fleetShadows.targets.size());
             if(used<capacity) {
                 const vk::ImageMemoryBarrier readable({},vk::AccessFlagBits::eShaderRead,vk::ImageLayout::eUndefined,
@@ -6006,7 +6093,7 @@ struct VulkanView::Impl {
         };
         if(sunshine) for(size_t i=0;i<lighting.sun.size();++i) {
             const auto& u=lighting.sun[i];
-            const auto& level=sun_shadow::levels[i];
+            const auto& level=cascades[i];
             const CameraPush view{scene_depth::shadow(u.viewProjection),camera.eye,camera.grassWind,
                 {lighting.source.x,lighting.source.y,lighting.source.z,.5f/level.halfDepth()},
                 {lighting.wind.z,lighting.wind.w,0,0}};
@@ -6273,6 +6360,7 @@ struct VulkanView::Impl {
             }
         }
         timestamp(6);
+        if(timing) recordProbe(lighting.clusters.grid);
         timingPending=timing && bool(gpuTiming);
         command->end();
         device->resetFences(*finished);
@@ -6385,6 +6473,14 @@ struct VulkanView::Impl {
                         scene.roadTraffic().size(),close,road,static_cast<unsigned long long>(triangles),
                         cards,trafficStream.size()*sizeof(Scene::Instance));
                 }
+                std::fprintf(stderr,"[lights] submitted %llu admitted %u invalid %llu capacity %llu | masks %zu bytes | shadow faces %u texels %llu denied %u missed %u\n",
+                    static_cast<unsigned long long>(admission.submitted),admission.admitted,
+                    static_cast<unsigned long long>(admission.invalid),static_cast<unsigned long long>(admission.capacity),
+                    lighting.clusters.grid.bytes(),shadowStats.faces,static_cast<unsigned long long>(shadowStats.texels),
+                    shadowStats.denied,shadowStats.missed);
+                if(lastProbe) std::fprintf(stderr,"[lights] previous centre at 100 m | linear %u words | summary %u coarse %u fine | %u candidates\n",
+                    lastProbe->linear,lastProbe->coarse,lastProbe->fine,lastProbe->candidates);
+                if(!frameCosts.samples) std::fprintf(stderr,"[gpu] timestamps unavailable\n");
                 if(frameCosts.samples) {
                     auto ms=frameCosts.gpuMs;
                     for(auto& cost:ms) cost/=frameCosts.samples;
@@ -6961,8 +7057,12 @@ void VulkanView::draw(const SceneState<float>& state, GUI& gui, const DashboardD
         impl.reset();
         while(!impl) {
             try {
+                if(benchmark && live && std::getenv("ENGINE_TEST_REBUILD_FAILURE")!=nullptr)
+                    throw std::runtime_error("Injected device reconstruction failure");
                 impl=std::make_unique<Impl>(*display,*worldScene,benchmark,&failed);
             } catch(const std::exception& e) {
+                std::fprintf(stderr,"[graphics] rebuild failed device=%s driver=%u frame=%llu operation=create-renderer error=%s\n",
+                    failed.deviceName.data(),failed.driverVersion,static_cast<unsigned long long>(frames),e.what());
                 display->detach();
                 if(benchmark) throw;
                 const std::string message=std::string("Fullscreen recovery failed. Retry or cancel to exit.\n")+e.what();

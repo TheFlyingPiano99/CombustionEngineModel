@@ -3,18 +3,16 @@
 #include <cmath>
 #include <cstdint>
 #include "common/geometry.hpp"
-#include "workshop/test_stand.hpp"
 
 namespace SimulatorSandbox::sun_shadow {
     // The local lights retain the original square. All cascades together
     // add one strip (8 MiB at D32), independent of the streamed world.
     constexpr uint32_t atlasWidth = 2048;
     constexpr uint32_t atlasHeight = atlasWidth + 1024;
-    constexpr float casterPadding = 240 * test_stand::unitsPerMeter;
 
     struct Level {
         uint32_t x, side;
-        float radius;
+        float radius,casterPadding;
 
         float halfDepth() const { return radius + casterPadding; }
 
@@ -41,9 +39,11 @@ namespace SimulatorSandbox::sun_shadow {
         }
     };
 
-    constexpr std::array levels{
-        Level{0,    1024,  24 * test_stand::unitsPerMeter},
-        Level{1024,  640, 120 * test_stand::unitsPerMeter},
-        Level{1664,  384, 600 * test_stand::unitsPerMeter}
-    };
+    constexpr auto levels(float unit) {
+        return std::array{
+            Level{0,    1024,  24*unit,240*unit},
+            Level{1024,  640, 120*unit,240*unit},
+            Level{1664,  384, 600*unit,240*unit}
+        };
+    }
 }

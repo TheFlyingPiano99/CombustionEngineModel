@@ -4233,7 +4233,7 @@ bool Scene::buildingPatchVisible(const BuildingPatch& patch) const {
     const float distance=Vector3Distance(lastEye,patch.center);
     if(distance>std::min(buildingRadiusLimit(),lastRanges.buildingReach()*unitsPerMeter)+patch.radius)
         return false;
-    const auto& outer=sun_shadow::levels.back();
+    constexpr auto outer=sun_shadow::levels(unitsPerMeter).back();
     const float margin=50*unitsPerMeter;
     const float nearby=std::max(lastRanges.treeTransition()*unitsPerMeter,
         std::hypot(outer.radius+margin,outer.halfDepth()+margin));
@@ -4280,7 +4280,7 @@ void Scene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix
         const auto d=Vector4Subtract(sides[i],grassPlanes[i]);
         changed|=d.x*d.x+d.y*d.y+d.z*d.z>.0025f;
     }
-    const float buildingRange=std::min(buildingRadiusLimit(),ranges.buildingReach()*unitsPerMeter);
+    const float buildingRange=buildingCardRange(ranges);
     // A stationary free camera can still see a moving or sinking vehicle.
     // Refresh vehicle and workshop cards inside the scenery reuse guard.
     const auto selectObjects=[&] {
@@ -4288,7 +4288,7 @@ void Scene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix
         const auto object=[&](SceneryLod card,Vector3 pos,float yaw,float reach) {
             const auto& src=captures[card-hangarCard];
             auto& batch=batches[card];
-            if(!src || Vector3DistanceSqr(eye,pos)>=reach*reach) {
+            if(!cardInRange(card,eye,pos,reach)) {
                 moved|=!batch.empty();
                 batch.clear();
                 return;
@@ -4305,7 +4305,7 @@ void Scene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix
         if(!planetOverview && !remoteFlight()) {
             if(!sailingFrame && !detailedWorkshop) object(hangarCard,{},0,buildingRange);
         }
-        const float reach=std::min(cameraRadius(),buildingRange);
+        const float reach=vehicleCardRange(ranges);
         moved|=selectVehicleCards(eye,reach,boatCard);
         moved|=selectVehicleCards(eye,reach,truckCard);
         selectTrafficCards(eye,reach);
@@ -4327,7 +4327,7 @@ void Scene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix
     const float treeRange=std::min(localRadius,ranges.treeReach()*unitsPerMeter);
     // Keep off-screen casters for the entire cascaded shadow volume,
     // including the largest crown, culling margin and camera motion.
-    const auto& outer=sun_shadow::levels.back();
+    constexpr auto outer=sun_shadow::levels(unitsPerMeter).back();
     const float margin=50*unitsPerMeter;
     const float nearby=std::max(ranges.treeTransition()*unitsPerMeter,
         std::hypot(outer.radius+margin,outer.halfDepth()+margin));
@@ -7410,30 +7410,8 @@ void Scene::buildLamp(std::vector<SceneVertex>& mesh, const SceneState<float>& s
 
 #include "render/fishing_gear.inl"
 #include "car/car.inl"
-// Each truck fits two 512 px headlights above six 256 px rear emitters.
-// Each launch needs only half a layer: six 256 px cube faces in two rows.
-// All positions are in layer-local pixels; lights never share a depth tile.
 void Scene::Lighting::addVehicle(VehicleLights rig) {
-    if(!rig.count) return;
-    if(rig.shadowStrength<=0) {
-        unshadowed.push_back(rig);
-        return;
-    }
-    const bool paired=rig.lantern && !vehicles.empty() && vehicles.back().lantern &&
-                      vehicles.back().faces.front().shadowTile.y==0;
-    const float layer=float(paired ? vehicles.back().layer() : vehicleLayerCount());
-    constexpr float large=VehicleLights::side/2,small=large/2;
-    const float row=rig.lantern && !paired ? 0.f : large;
-    unsigned head=0,other=0;
-    for(unsigned i=0;i<rig.count;++i) {
-        auto& beam=rig.faces[i];
-        if(beam.headlight) beam.shadowTile={large*head++,0,large,layer};
-        else {
-            beam.shadowTile={small*(other%4),row+small*(other/4),small,layer};
-            ++other;
-        }
-    }
-    vehicles.push_back(rig);
+    if(rig.count) (rig.shadowStrength>0 ? vehicles : unshadowed).push_back(rig);
 }
 
 #include "render/truck.inl"
@@ -7543,7 +7521,7 @@ void Scene::updateLighting(const SceneState<float>& state) {
     // Keep the spotlight and flame lights without rebuilding the interior.
     const float distance=Vector3Length(observer)/unitsPerMeter;
     lighting.lampShadow=workshopInterior && light>0 ? Lighting::rangeFade(distance,Lighting::workshopShadow_m) : 0;
-    if (!renderWorkshop || distance>=Lighting::workshopDistance_m) {
+    if (!renderWorkshop || (!detailedWorkshop && !cardInRange(hangarCard,observer,{},buildingCardRange(objectRanges)))) {
         lighting.lamp.color={};
         return;
     }

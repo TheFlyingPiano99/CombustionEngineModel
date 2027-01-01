@@ -35,7 +35,7 @@ void Scene::updateRoadTraffic(float seconds) {
     input.detail=objectRanges.trafficTransition();
     input.forward=trafficForward;
     input.coneCos=trafficConeCos;
-    input.reach=std::min(cameraRadius()/u,objectRanges.buildingReach());
+    input.reach=vehicleCardRange(objectRanges)/u;
     input.lights=celestial.sun.up<.12 || rainIntensity()>.25f;
     if(!remoteFlight() && !sailingFrame)
         input.obstacles.push_back({.5f*(hall.aft_m+hall.fore_m),0,hall.floor_m,1,0,
@@ -130,18 +130,19 @@ Scene::TrafficDraw Scene::trafficDraw(const traffic::Pose& car,Vector3 eye,Vecto
     return draw;
 }
 
-void Scene::Lighting::addTraffic(const traffic::Pose& car,Vector3 eye) {
+void Scene::Lighting::addTraffic(const traffic::Pose& car) {
     if(!car.lights && !car.braking) return;
     const auto pos=meters(car.p.x,car.p.y,car.z);
-    constexpr float range=trafficDistance_m*unitsPerMeter;
-    if(Vector3DistanceSqr(eye,pos)>=range*range) return;
     // Reuse the lens layout; never configure a chassis per moving light.
     auto bulbs=trafficCarModels()[int(car.model)-1].bulbs;
     for(auto& bulb:bulbs)
         bulb.light=bulb.kind==Car::Lamp::stop ? float(car.braking) : float(car.lights && bulb.kind!=Car::Lamp::reverse);
     const auto tilt=MatrixMultiply(MatrixRotateX(car.roll),MatrixRotateY(-car.pitch));
     const auto attitude=MatrixMultiply(tilt,MatrixRotateZ(std::atan2(car.forward.y,car.forward.x)));
-    addVehicle(carLights(pos,attitude,bulbs,0.f));
+    auto rig=carLights(pos,attitude,bulbs,0.f);
+    rig.id=car.id;
+    rig.priority=0;
+    addVehicle(rig);
 }
 
 void Scene::buildTraffic() {
@@ -174,8 +175,13 @@ void Scene::buildTraffic() {
     }
     constexpr float u=unitsPerMeter;
     for(const auto& car:trafficPoses) {
-        lighting.addTraffic(car,observer);
-        if(car.card) continue;
+        if(car.card) {
+            const auto card=SceneryLod(sevenCard+int(car.model)-1);
+            if(cardInRange(card,observer,meters(car.p.x,car.p.y,car.z),vehicleCardRange(objectRanges)))
+                lighting.addTraffic(car);
+            continue;
+        }
+        lighting.addTraffic(car);
         const float d2=Vector3DistanceSqr(observer,meters(car.p.x,car.p.y,car.z));
         const auto& c=car.spec();
         std::array<float,4> stroke{};
@@ -217,10 +223,10 @@ void Scene::selectTrafficCards(Vector3 eye,float reach) {
         auto& batch=batches[k];
         batch.clear();
         const auto& src=captures[k-hangarCard];
-        if(src && !planetOverview) for(const auto& car:trafficPoses) {
+        if(!planetOverview) for(const auto& car:trafficPoses) {
             if(!car.card || int(car.model)!=k-sevenCard+1) continue;
             const auto pos=meters(car.p.x,car.p.y,car.z);
-            if(Vector3DistanceSqr(eye,pos)>=reach*reach) continue;
+            if(!cardInRange(SceneryLod(k),eye,pos,reach)) continue;
             const float yaw=std::atan2(car.forward.y,car.forward.x);
             const auto p=Vector3Add(pos,Vector3Transform(src->centre,MatrixRotateZ(yaw)));
             const int view=PlantAtlas::trafficView(Vector3Subtract(eye,p),yaw);

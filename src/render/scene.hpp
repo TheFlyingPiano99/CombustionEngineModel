@@ -23,6 +23,7 @@ namespace SimulatorSandbox::world::routes { struct RouteFocus; }
 #include "render/scene_vertex.hpp"
 #include "railway/upload.hpp"
 #include "railway/atlas.hpp"
+#include "render/pipeline/admission.hpp"
 #include "character/character_animation.hpp"
 #include "editor/engine_editor.hpp"
 #include "engine/scene_state.hpp"
@@ -654,41 +655,17 @@ public:
     std::optional<Vector3> getFlowObstacleFocus() const;
 
     // A light in scene units: its colour is its brightness, range the distance where it has fallen to half.
-    struct PointLight {
-        Vector3 position{};
-        Vector3 color{};
-        float range = 1;
-    };
-    struct ShadowBeam {
-        Vector3 position,axis,up,color;
-        float reach,halfAngle;
-        bool headlight;
-        Vector4 shadowTile; // xy: pixel origin, z: side, w: depth array layer
-        float near_m=.045f;
-        Matrix shadowMatrix(bool relative=false) const;
-    };
-    struct VehicleLights {
-        static constexpr uint32_t side=1024;
-        Vector3 center{};
-        float radius=0; // conservative influence sphere, including lens offsets
-        bool lantern=false;
-        uint32_t count=0;
-        std::array<ShadowBeam,8> faces{};
-        float shadowStrength=1;
-        uint32_t layer() const { return uint32_t(faces.front().shadowTile.w); }
-    };
+    using PointLight=render::Point;
+    using ShadowBeam=render::Beam;
+    using VehicleLights=render::Rig;
     /*
         The light of the last build, in scene units: the hangar's hanging lamp (a spotlight down its shade, its
         brightness the ground power loop's - see SceneState::hangarLampLight), the flames at the exhaust
         outlets, the individual vehicle lamps and the hall bounds.
     */
     struct Lighting {
-        // Camera cutoffs only; beam lengths and physical falloff stay local.
-        static constexpr float drawScale=4.f;
-        static constexpr float trafficDistance_m=48*drawScale;
+        // Only shadow maps have independent camera cutoffs.
         static constexpr float lanternShadow_m=120,workshopShadow_m=80;
-        static constexpr float lanternDistance_m=lanternShadow_m*drawScale;
-        static constexpr float workshopDistance_m=workshopShadow_m*drawScale;
         static float rangeFade(float distance,float limit) {
             return std::clamp((limit-distance)/(.2f*limit),0.f,1.f);
         }
@@ -703,8 +680,7 @@ public:
         // Only the first group needs atlas space or caster selection.
         std::vector<VehicleLights> vehicles,unshadowed;
         void addVehicle(VehicleLights rig);
-        void addTraffic(const traffic::Pose& car,Vector3 eye);
-        uint32_t vehicleLayerCount() const { return vehicles.empty() ? 0u : vehicles.back().layer()+1; }
+        void addTraffic(const traffic::Pose& car);
         Vector3 hallMin{}, hallMax{};
     };
     const Lighting& getLighting() const { return lighting; }
@@ -822,7 +798,17 @@ private:
     const Launch& launchAt(size_t id) const { return id==activeLaunch ? boat : *launches[id].parked; }
     Car& truckAt(size_t id) { return id==activeTruck ? truck : *fleet[id].parked; }
     const Car& truckAt(size_t id) const { return id==activeTruck ? truck : *fleet[id].parked; }
-    void collectTruckLights(const Car& t,float shadowStrength);
+    float buildingCardRange(const view_settings::Scenery& ranges) const {
+        return std::min(buildingRadiusLimit(),ranges.buildingReach()*test_stand::unitsPerMeter);
+    }
+    float vehicleCardRange(const view_settings::Scenery& ranges) const {
+        return std::min(cameraRadius(),buildingCardRange(ranges));
+    }
+    bool cardInRange(SceneryLod card,Vector3 eye,Vector3 position,float reach) const {
+        return captures[card-hangarCard] && Vector3DistanceSqr(eye,position)<reach*reach;
+    }
+    void collectLantern(const Launch& vessel,size_t id);
+    void collectTruckLights(const Car& t,float shadowStrength,size_t id);
     void buildTruck(std::vector<SceneVertex>& mesh,const Car& t,std::vector<SceneVertex>& panes,bool portrait=false);
     bool boatInMeshRange(Vector3 eye,const Launch& b) const;
     bool boatInMeshRange(Vector3 eye) const { return boatInMeshRange(eye,boat); }
