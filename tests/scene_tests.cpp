@@ -2370,6 +2370,13 @@ int main(int argc, char** argv) try {
     }
     {
         using namespace sun_shadow;
+        const auto normal=levels(u),fast=levels(u,true);
+        require(fast[0].radius==normal[0].radius && fast[1].radius==normal[1].radius &&
+                fast.back().radius==240*u && normal.back().radius==600*u &&
+                fast.back().casterPadding==normal.back().casterPadding &&
+                fast.back().casts({0,0,400*u},{0,0,1},0) &&
+                !fast.back().casts({300*u,0,0},{0,0,1},0),
+                "Outdoor shadows must preserve close detail and low-angle caster reach");
         uint32_t right=0, previousSide=atlasWidth;
         float previousRadius=0;
         const Vector3 eye{1480*u,-590*u,4*u};
@@ -3910,6 +3917,18 @@ int main(int argc, char** argv) try {
                 retained+=count;
             });
             require(excluded && retained<view->vehicleCasterEnd()-engineEnd,"Culling must remove vehicle triangles");
+            // The camera is just outside the open end. Turn without moving
+            // to verify both culling and immediate restoration of the stand.
+            view->setObserver({-40*test_stand::unitsPerMeter,0,0},true);
+            view->setTrafficView({-1,0,0},.65f);
+            view->build(state,nullptr,0,false,nullptr,&draw);
+            require(!draw.skin.valid() && !draw.building.empty() && !view->boatCasterStart() &&
+                    view->getCharacterVertices().empty(),"Hidden stand rebuilt behind the outdoor camera");
+            view->setTrafficView({1,0,0},.65f);
+            view->build(state,nullptr,0,false,nullptr,&draw);
+            if(draw.skin.valid()) draw.skin.get();
+            require(view->boatCasterStart()==engineEnd && view->getCharacterVertices().size()==pose.size(),
+                    "Stand did not return after turning towards the hangar");
         }
         if(name=="v8" && std::filesystem::exists("landing-13-4529-2866.bin")) {
             std::ofstream out("landing-results.log");

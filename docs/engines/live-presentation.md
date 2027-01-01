@@ -50,7 +50,7 @@ No run meets the live criteria. All skipped active time and had sustained p95 ab
 
 ## Repeating the comparison
 
-Leave `ENGINE_PRESENT_MODE` unset for uncapped mailbox. Set `$env:ENGINE_PRESENT_MODE = 'fifo'` before launch to force FIFO or use `'paced'` for refresh-paced mailbox. Set `$env:ENGINE_PRESENT_MODE = 'mailbox'` to select the default explicitly. Check the actual mode and refresh rate in the stderr swapchain line. Hidden windows and surfaces without mailbox support retain FIFO. The pacer's sleep is included in `outsideDraw`.
+Leave `ENGINE_PRESENT_MODE` unset for uncapped mailbox. Set `$env:ENGINE_PRESENT_MODE = 'fifo'` before launch to force FIFO or use `'paced'` for refresh-paced mailbox. Set `$env:ENGINE_PRESENT_MODE = 'mailbox'` to select the default explicitly. Check the actual mode and refresh rate in the stderr swapchain line. Hidden windows default to FIFO. Explicitly select `mailbox` to benchmark the live presentation mode on a hidden window. Surfaces without mailbox support retain FIFO. The pacer's sleep is included in `outsideDraw`.
 
 The three Release executable SHA-256 values in run order were
 
@@ -96,3 +96,13 @@ In the final sustained interval the road stage peaked at 1.85 ms. No interval ab
 Across the complete final route, including startup and the intentional stall, 2,444 presents took 32.026 s. The road skipped 0.181 s and the stand skipped 3.054 s. The stand replayed 3.015 s and the vehicle used 3,071 fallback samples (128 ms), all before the sustained window. The minimum stand reserve was 37.5 ms overall and 50 ms during sustained driving. The stream logs showed zero device underruns, producer starvation events, clipped samples, overwritten samples or unfilled samples. These results still fall short of the full live criteria.
 
 Release executable SHA-256 `D6B3EBFC6D6B24CF23020FF93643B29E47734618D5092EBA3E7B7AF503A43678`.
+
+## Outdoor frame budget
+
+The World menu's minimum FPS slider now runs from 15 to 70. Its default of 70 targets 14.29 ms per frame. The adaptive controller adjusts scenery distances while retaining the configured limits. At a 70 FPS target it holds the current detail level between 69 and 72 FPS and recovers above 72 FPS. A slower display can still limit visible updates.
+
+Above a 60 FPS target, the outer sunlight shadow map fades between 192 m and 240 m. Select 60 FPS or below for the original 480–600 m fade. Both modes retain the 24 m and 120 m maps, low-angle caster padding and cloud shadows.
+
+During ordinary unpaced inspection the graphics queue can submit and present on a worker while the main thread builds the next scene. The renderer collects the result before waiting for the frame fence, reusing resources or acquiring another swapchain image. Only one graphics submission can be outstanding. Driving physics, journey acknowledgements, explicit pacing, capture and detailed frame diagnostics keep their synchronous presentation path.
+
+Use the [loaded railway comparison](../railway.md) to measure both a fixed camera and a moving outdoor camera. The diagnostic run adds GPU readbacks and per-frame logging, so compare normal game performance using the aggregate run.

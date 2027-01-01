@@ -1226,7 +1226,10 @@ int run(int argc, char** argv) {
         const bool waitForTraffic=compareViews && !inspectRoutes &&
             std::string_view(std::getenv("ENGINE_TEST_WORKSHOP_COMPARE"))=="loaded";
         std::optional<double> comparisonStart;
-        struct Window { double seconds=0; unsigned frames=0; };
+        struct Window {
+            double seconds=0;
+            std::vector<float> durations;
+        };
         std::array<Window,2> windows{};
         if (baseline) std::puts("baseline,wall_s,frame_ms,stand_sim_s,stand_skip_s,stand_backlog_s,"
             "stand_busy_s,stand_steps,stand_rpm,road_sim_s,road_skip_s,road_backlog_s,road_busy_s,"
@@ -2052,7 +2055,7 @@ int run(int argc, char** argv) {
                         const double begin=i ? 28. : 4.;
                         if(elapsed>=begin && elapsed<begin+15.) {
                             windows[i].seconds+=frameTime_s;
-                            ++windows[i].frames;
+                            windows[i].durations.push_back(frameTime_s);
                         }
                     }
                     // A cross-district replay includes the wider mesh and
@@ -2060,9 +2063,17 @@ int run(int argc, char** argv) {
                     const bool travel=inspectRoutes && std::getenv("ENGINE_TEST_ROUTE_TRAVEL");
                     if(elapsed>=(travel?200:44)) {
                         for(unsigned i=0;i<2;++i) {
-                            const auto& w=windows[i];
-                            std::fprintf(stderr,"[comparison] %s frames=%u seconds=%.4f fps=%.3f\n",
-                                i ? "outside" : "workshop",w.frames,w.seconds,w.seconds>0 ? w.frames/w.seconds : 0.);
+                            // Compute percentiles after the replay without per-frame
+                            // diagnostic readbacks or per-frame logging.
+                            auto& w=windows[i];
+                            std::ranges::sort(w.durations);
+                            const auto frames=w.durations.size();
+                            auto percentile=[&](size_t percent) {
+                                return frames ? 1000.*w.durations[(frames*percent-1)/100] : 0.;
+                            };
+                            std::fprintf(stderr,"[comparison] %s frames=%zu seconds=%.4f fps=%.3f p95_ms=%.3f p99_ms=%.3f\n",
+                                i ? "outside" : "workshop",frames,w.seconds,w.seconds>0 ? frames/w.seconds : 0.,
+                                percentile(95),percentile(99));
                         }
                         break;
                     }

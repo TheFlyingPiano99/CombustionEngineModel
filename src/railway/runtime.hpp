@@ -83,6 +83,12 @@ struct Simulation {
         std::vector<Station> buildings;
         std::vector<std::pair<size_t,bool>> seated;
         std::vector<std::pair<Vec,Vec>> levers;
+        // A weak reference never pins an extra upload slot. Replacing the
+        // station or turnout batch automatically invalidates the reuse key.
+        std::weak_ptr<const Visual> farFrame;
+        Vec farEye{};
+        double farUtc=0,farReach=0;
+        uint64_t farTick=0;
     } scenery;
     Batch moving; // Worker scratch, never retained by submitted frames.
     std::shared_ptr<const Network> last;

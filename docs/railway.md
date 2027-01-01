@@ -90,7 +90,13 @@ The district replay in `railway_scene` runs the packaged schedule and a separate
 
 Run the Release game with `ENGINE_TEST_HANGAR_EXIT=full` and `--engine-baseline --debug-fps` to record a 48-second camera replay at local noon. Set `ENGINE_TEST_HANGAR_EXIT=night` for the same full-detail route at 22:00 local time with vehicle lights. Repeat with `ENGINE_TEST_NO_TRAINS=1` to skip the scheduled train worker and its uploads while retaining track generation and road traffic. This switch applies only to baseline runs. Unset it for subsequent railway measurements.
 
+For a loaded comparison, set `ENGINE_TEST_WORKSHOP_COMPARE=loaded` as well. The comparison waits for 750 traffic residents and prints a `[comparison-start]` timestamp. The outdoor measurement covers seconds 28 through 43 relative to that timestamp. Omit `--debug-fps` for normal rendering costs. Each `[comparison]` line reports average FPS and the 95th and 99th percentile frame times in milliseconds. Use a separate diagnostic run for the per-frame CSV, GPU timestamps and lighting readbacks. Use `ENGINE_TEST_HANGAR_EXIT=full` or `night` for the fixed outdoor view. Use `outside` or `outside-night` to move along a 138 m path outside the hangar during the second half. The two moving modes lock scenery detail at 1.0. Use `adaptive` or `adaptive-night` for the same route with live scenery adjustments. In loaded comparisons, adaptation starts on the outdoor leg so the warm-up can reach 750 vehicles. The exit log samples the detail factor and traffic count every 60 frames. Lower detail can reduce distant traffic. Without the loaded comparison, these moving modes start outdoors immediately. Set `ENGINE_PRESENT_MODE=mailbox` to match the normal display mode. Verify the actual mode in the swapchain log.
+
+Configure the build with `-DENGINE_FORWARD_PLUS_SUMMARY=ON` to skip empty groups of lights. Keep the same setting across day and night when comparing frame rates.
+
 Use the CSV wall clock to compare the same camera intervals. Check the traffic counts and railway detail before comparing frames. The `[railway]` log gives worker timings and cumulative transfer bytes. Worker times overlap scene construction and should be reported separately from frame time.
+
+The railway worker can reuse a distant train's current upload between its 20 Hz simulation steps. It still publishes a new safety state at each advance. Camera motion of at least one metre, changed lights, moving points, a different upload ring or a new revision invalidate reuse. The maximum reuse interval is 50 ms.
 
 ## Measuring upload costs
 

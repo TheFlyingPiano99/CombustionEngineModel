@@ -415,6 +415,26 @@ std::shared_ptr<Simulation::Visual> Simulation::draw(const Input& in) {
             }
             scenery=std::move(next);
         }
+        // Distant trains integrate at 20 Hz. Reuse an identical pose and
+        // its upload until the next step. A moving lever always draws live.
+        const bool far=in.upload && output->detail==Train::Detail::far && output->levers.empty();
+        if(far && clockTick-scenery.farTick<6 && std::abs(in.utc-scenery.farUtc)<.05 &&
+           in.reach==scenery.farReach && length(in.eye-scenery.farEye)<1.) {
+            if(auto lastFrame=scenery.farFrame.lock();
+               lastFrame && lastFrame->revision==in.revision && lastFrame->slice &&
+               lastFrame->slice->owner==in.upload && lastFrame->farSteps==output->farSteps &&
+               lastFrame->bodySteps==output->bodySteps && lastFrame->centre==output->centre) {
+                output->slice=lastFrame->slice;
+                output->cards=lastFrame->cards;
+                output->levers=lastFrame->levers;
+                output->lamp=lastFrame->lamp;
+                output->direction=lastFrame->direction;
+                output->light=lastFrame->light;
+                scenery.farFrame=output;
+                return output;
+            }
+        }
+        scenery.farFrame.reset();
         const auto& fixed=scenery.mesh;
         if(!in.upload) vertices.insert(vertices.begin(),fixed->begin(),fixed->end());
         output->levers.insert(output->levers.end(),scenery.levers.begin(),scenery.levers.end());
@@ -448,6 +468,13 @@ std::shared_ptr<Simulation::Visual> Simulation::draw(const Input& in) {
         if(in.upload && (!vertices.empty() || (fixed && !fixed->empty()))) {
             output->slice=in.upload->put(vertices,fixed);
             if(!output->slice) return {};
+            if(far) {
+                scenery.farFrame=output;
+                scenery.farEye=in.eye;
+                scenery.farUtc=in.utc;
+                scenery.farReach=in.reach;
+                scenery.farTick=clockTick;
+            }
         }
     } catch(const std::exception& e) {
         error=e.what();

@@ -43,6 +43,7 @@ struct DrawRanges {
     std::vector<Group> groups;
 
     void build(size_t count,size_t stride,auto visit) {
+        groups.clear();
         groups.reserve((count+stride-1)/stride);
         for(size_t first=0;first<count;first+=stride) {
             Vector3 lo{INFINITY,INFINITY,INFINITY},hi{-INFINITY,-INFINITY,-INFINITY};
@@ -57,14 +58,18 @@ struct DrawRanges {
         }
     }
 
-    void visible(const RouteFrustum& view,auto draw) const {
-        uint32_t first=0,end=0;
+    // A shadow pass can start or end inside a group. Keep the row
+    // restriction even if an adjacent group also intersects this frustum.
+    void visible(const RouteFrustum& view,auto draw,uint32_t first=0,uint32_t limit=UINT32_MAX) const {
+        auto end=first;
         for(const auto& g:groups) {
+            if(g.end<=first) continue;
             if(!view.intersects(g.centre,g.half)) {
                 if(end>first) draw(first,end-first);
                 first=g.end;
             }
-            end=g.end;
+            end=std::min(g.end,limit);
+            if(end==limit) break;
         }
         if(end>first) draw(first,end-first);
     }

@@ -1170,6 +1170,13 @@ void districtCurves() {
         ranges.visible(camera,[&](auto first,auto count){spans.emplace_back(first,count);});
         if(spans!=decltype(spans){{2,4},{8,1}})
             throw std::runtime_error("route draw spans lost a crossing group, gap or partial tail");
+        spans.clear();
+        ranges.visible(camera,[&](auto first,auto count){spans.emplace_back(first,count);},3,5);
+        if(spans!=decltype(spans){{3,2}}) throw std::runtime_error("terrain span exceeded shadow rows");
+        ranges.build(3,3,[&](size_t,auto add) {add(Vector3{10,0,-1});add(Vector3{10,0,2});});
+        spans.clear();
+        ranges.visible(camera,[&](auto first,auto count){spans.emplace_back(first,count);});
+        if(spans!=decltype(spans){{0,3}}) throw std::runtime_error("stale terrain ranges or clipped water");
     }
     {
         auto source=std::make_shared<route_inspection::Snapshot>();

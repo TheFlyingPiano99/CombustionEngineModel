@@ -837,6 +837,10 @@ namespace {
         require(std::abs(firstScale(5)-.95f)<.0001f && std::abs(firstScale(180)-1.025f)<.0001f,
                 "Bound the response to extreme frame rates");
 
+        require(view_settings::Scenery{}.minimumFps==70 &&
+                firstScale(65,70)<1 && firstScale(70,70)==1 && firstScale(72,70)==1 &&
+                firstScale(80,70)>1,"Adaptive scenery must recover only above the 70 FPS target");
+
         performance::AdaptiveRange adaptive;
         auto tick=start;
         adaptive.presented(40,tick);
@@ -1400,7 +1404,7 @@ namespace {
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=true;
         ControlInput fps,release;
         require(gui.readWorkshopMenus(fps) && fps.viewSettings &&
-                std::abs(fps.viewSettings->scenery.minimumFps-37)<2,
+                std::abs(fps.viewSettings->scenery.minimumFps-42)<2,
                 "World keeps only the FPS slider after the workshop controls");
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=false;
         gui.readWorkshopMenus(release);

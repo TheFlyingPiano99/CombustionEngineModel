@@ -39,11 +39,14 @@ namespace SimulatorSandbox::sun_shadow {
         }
     };
 
-    constexpr auto levels(float unit) {
+    constexpr auto levels(float unit,bool highFrameRate=false) {
         return std::array{
             Level{0,    1024,  24*unit,240*unit},
             Level{1024,  640, 120*unit,240*unit},
-            Level{1664,  384, 600*unit,240*unit}
+            // Keep the 24 m and 120 m maps intact. At the higher frame
+            // target, fade the coarsest map over 192–240 m instead of
+            // 480–600 m. Preserve off-screen caster padding at low sun.
+            Level{1664,  384, (highFrameRate?240:600)*unit,240*unit}
         };
     }
 }

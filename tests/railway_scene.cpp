@@ -680,6 +680,25 @@ void play() {
     require(!input.upload->put({},replacement),"wrote over a leased station");
     relit.reset();
     require(bool(input.upload->put({},replacement)),"station range did not retire");
+    third.reset();
+    {
+        auto distant=input;
+        distant.eye=engine.path.at(engine.centre).position+Vec{0,0,300};
+        distant.close=100;
+        auto initial=sim.draw(distant);
+        require(initial && initial->slice && initial->detail==Train::Detail::far,"billboard upload missing");
+        auto sent=input.upload->bytes.load();
+        distant.utc+=1./120;
+        auto same=sim.draw(distant);
+        require(same && same->slice==initial->slice && input.upload->bytes==sent &&
+                same->cards.size()==initial->cards.size(),"unchanged distant pose retransferred");
+        ++distant.revision;
+        auto changed=sim.draw(distant);
+        require(changed && changed->slice && changed->slice!=same->slice,"obsolete train slice reused");
+        distant.utc+=.1;
+        auto aged=sim.draw(distant);
+        require(aged && aged->slice && aged->slice!=changed->slice,"distant plume and clock did not refresh");
+    }
     auto bytes=input.upload->bytes.load();
     input.eye={5000,0,0};
     input.network.reset();

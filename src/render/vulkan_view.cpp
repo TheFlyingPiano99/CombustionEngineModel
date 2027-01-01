@@ -182,7 +182,8 @@ namespace {
         float16 viewProjection;
         Vector4 tile; // xy: pixel origin, z: side in pixels, w: radius in scene units
     };
-    static constexpr auto cascades=sun_shadow::levels(test_stand::unitsPerMeter);
+    static constexpr auto defaultCascades=sun_shadow::levels(test_stand::unitsPerMeter);
+    std::array<sun_shadow::Level,defaultCascades.size()> cascades=defaultCascades;
     using BeamUniform=forward_plus::BeamUniform;
     using VehicleUniform=forward_plus::VehicleUniform;
     static constexpr size_t routeSlots=256;
@@ -205,7 +206,7 @@ namespace {
         Vector4 terrainRange; // xy: coarse fade, z: snowline, w: active mud atlas word offset
         Vector4 fleet; // xy: mud track centre (m), z: farthest local light depth, w: lit vehicle rigs
         Vector4 sunEye; // w: additional light-space depth for offscreen casters
-        std::array<SunUniform,cascades.size()> sun;
+        std::array<SunUniform,defaultCascades.size()> sun;
         Vector4 source; // xyz direction to the shadow caster's light, w total cloud cover
         Vector4 clouds; // low, middle, high cover and low cloud base in metres
         Vector4 wind;   // xy horizontal cloud drift in metres
@@ -352,6 +353,7 @@ struct VulkanView::Impl {
                                           "near mesh", "near roads", "near terrain", "far roads",
                                           "far terrain", "near scenery", "far scenery", "geometry ready"};
     void logDeviceLoss(const char* operation) const noexcept {
+        waitPresent();
         std::fprintf(stderr,"[graphics] session=%lld frame=%llu tick=%llu sim=%.6f %s\n",
             static_cast<long long>(display.session),static_cast<unsigned long long>(presentedFrames),
             static_cast<unsigned long long>(scene.truck.engineSteps),scene.truck.time,operation);
@@ -391,6 +393,34 @@ struct VulkanView::Impl {
     vk::UniqueCommandBuffer command;
     vk::UniqueSemaphore acquired;
     vk::UniqueFence finished;
+    // At most one submission, with the same fence and buffer leases as
+    // synchronous rendering. The worker never reads mutable scene state.
+    route_inspection::PreloadWorker presenter{false};
+    std::future<vk::Result> queuedPresent;
+    bool refreshSwapchain=false;
+
+    void waitPresent() const {
+        // The Windows presentation backend can send synchronous messages
+        // to the window owner. Pump events while joining the queue worker.
+        using namespace std::chrono_literals;
+        while(queuedPresent.valid() && queuedPresent.wait_for(2ms)!=std::future_status::ready)
+            glfwPollEvents();
+    }
+
+    void collectPresent(GUI& gui) {
+        if(!queuedPresent.valid()) return;
+        waitPresent();
+        auto result=queuedPresent.get();
+        if(result==vk::Result::eSuccess || result==vk::Result::eSuboptimalKHR) {
+            if(++presentedFrames%60==1) sampleDeviceMemory();
+            if(planetMode || localView(rayEye).altitude_m>=scene_depth::LocalView::space_m) adaptiveRange.restartWindow();
+            else if(!fixedHangarDetail) adaptiveRange.presented(scenery.minimumFps);
+            gui.frameMonitor.presented();
+        }
+        if(result==vk::Result::eErrorOutOfDateKHR || result==vk::Result::eSuboptimalKHR)
+            refreshSwapchain=true;
+        else check(result,"Present Vulkan view");
+    }
     vk::UniqueDeviceMemory vertexMemory;
     vk::UniqueDeviceMemory hallMemory;
     vk::UniqueBuffer hallBuffer;
@@ -458,12 +488,12 @@ struct VulkanView::Impl {
     static constexpr int cardDesigns=Scene::stakeCard-Scene::sevenCard+1;
     std::array<DrawRange,cardDesigns> carCards{};
     std::array<DrawRange,designs> carBeams{};
-    std::array<std::array<DrawRange,designs>,cascades.size()> carSun{};
+    std::array<std::array<DrawRange,designs>,defaultCascades.size()> carSun{};
     using ModelCounts=std::array<uint32_t,Scene::lodCount>;
     ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
     ModelCounts nearOnly{},farOnly{};
     std::array<Vector2,Scene::lodCount> batchDistances{};
-    std::array<ModelCounts,cascades.size()> sunInstances{};
+    std::array<ModelCounts,defaultCascades.size()> sunInstances{};
     SceneryUpload<Scene::Instance,Scene::lodCount> sceneryUpload;
     struct SceneryScratch {
         std::vector<Scene::Instance> packed,casters;
@@ -617,6 +647,7 @@ struct VulkanView::Impl {
     float grassPhase=0;
     vk::DeviceSize terrainCapacity = 0;
     bool terrainIndexed = false;
+    route_draw::DrawRanges groundRanges;
     std::uint64_t uploadedTerrain = 0;
     vk::DeviceSize vertexCapacity{};
     vk::UniquePipelineLayout pipelineLayout;
@@ -933,7 +964,7 @@ struct VulkanView::Impl {
 
     bool engineBaseline=false;
     bool scriptedDriving=true;
-    bool testHangarExit=false;
+    bool testHangarExit=false, testOutside=false;
     bool compareViews=false;
     bool testRoutes=false;
     std::optional<world::Geodetic> routeDestination;
@@ -941,7 +972,7 @@ struct VulkanView::Impl {
     double testRouteStart=0;
     int reportedRoute=-1;
     bool cyclePanels=false;
-    bool fixedHangarDetail=false;
+    bool fixedHangarDetail=false, adaptiveOutside=false;
     bool liveEntry=false;
     double baselineTime=0;
     std::uint64_t presentedFrames{};
@@ -1210,6 +1241,7 @@ struct VulkanView::Impl {
     }
 
     ~Impl() {
+        waitPresent();
         scene.detachTrainUpload();
         display.detach();
         // Destructors must not throw, including when a device-lost error is unwinding draw().
@@ -1892,7 +1924,7 @@ struct VulkanView::Impl {
                 scene.advanceUncontrolled(seconds,&freeEye);
                 return {};
             }
-            if(compareViews && baselineTime>=22) {
+            if(compareViews && !testOutside && baselineTime>=22) {
                 constexpr float u=test_stand::unitsPerMeter;
                 if (!std::exchange(freeCamera, true)) updateTitle();
                 freeEye=Vector3Scale({-203.48f,-13.88f,0},u);
@@ -1909,7 +1941,15 @@ struct VulkanView::Impl {
                 const float phase=t*(2.f*PI/22.f);
                 constexpr float u=test_stand::unitsPerMeter;
                 if (!std::exchange(freeCamera, true)) updateTitle();
-                freeEye=Vector3Scale({-5-69*std::sin(phase),3,scene.getLighting().hallMin.z/u+2.6f},u);
+                // The outdoor run stays beyond the doors, looking both
+                // towards the workshop and away from it at the same speed.
+                const bool outside=testOutside && (!compareViews || baselineTime>=22);
+                // Keep all 750 residents through the comparison warm-up.
+                // The live controller also scales the traffic population.
+                if(outside && adaptiveOutside) fixedHangarDetail=false;
+                const float centre=outside ? -165.f : -5.f;
+                freeEye=Vector3Scale({centre-69*std::sin(phase),3,scene.getLighting().hallMin.z/u+2.6f},u);
+                if(outside) freeEye.z=scene.terrainHeightAt(freeEye)+2.5f*u;
                 freeVelocity={-69*(2.f*PI/22.f)*std::cos(phase),0,0};
                 const float yaw=PI+std::clamp((t-5.f)*2.f,0.f,1.f)*PI+std::clamp((t-16.f)*2.f,0.f,1.f)*PI;
                 freeForward=Vector3Normalize({std::cos(yaw),std::sin(yaw),-.21f});
@@ -2638,6 +2678,17 @@ struct VulkanView::Impl {
                 auto& panel=panels[i];
                 auto& canvas=*canvases[i];
                 const bool selected=active==i;
+                const auto& panelSurface=surfaces[i];
+                if(!selected && distant) {
+                    const auto delta=Vector3Subtract(panelSurface.center,rayEye);
+                    const auto radius=.5f*std::hypot(panelSurface.width,panelSurface.height);
+                    const auto diagonal=std::tan(halfFov)*std::hypot(1.f,rayAspect);
+                    if(Vector3DotProduct(rayForward,delta)+radius<Vector3Length(delta)/std::hypot(1.f,diagonal)) {
+                        // An empty canvas forces an immediate repaint on return.
+                        canvas.vertices.clear();
+                        continue;
+                    }
+                }
                 // Clear focus on the very first passive frame, and repaint on approach.
                 if(!selected && !panel.selected && !canvas.vertices.empty() &&
                    (distant || !panel.distant) && now<panel.due) continue;
@@ -3262,6 +3313,7 @@ struct VulkanView::Impl {
 
     // An sRGB texture with its mip chain blitted on the GPU when the format allows it.
     GpuTexture uploadTexture(uint32_t width, uint32_t height, const void* rgba) const {
+        waitPresent();
         constexpr auto format = vk::Format::eR8G8B8A8Srgb;
         const auto features = adapter.getFormatProperties(format).optimalTilingFeatures;
         const auto blitting = vk::FormatFeatureFlagBits::eBlitSrc | vk::FormatFeatureFlagBits::eBlitDst
@@ -4079,6 +4131,7 @@ struct VulkanView::Impl {
     // Uploads the avatar's geometry and textures and gives every material its descriptor set, replacing the
     // previous avatar's once the GPU is done with them.
     void uploadCharacter(const character::Model& model) {
+        waitPresent();
         queue.waitIdle();
         characterReady = false;
         characterSets.clear();
@@ -4145,6 +4198,7 @@ struct VulkanView::Impl {
     }
 
     void resize(int width, int height) {
+        waitPresent();
         queue.waitIdle();
         routeFrames.save(*device);
         frame.reset();
@@ -4187,17 +4241,17 @@ struct VulkanView::Impl {
                 break;
             }
         }
-        // Prefer mailbox on the display. Hidden diagnostics and surfaces
-        // without mailbox support keep the guaranteed FIFO mode.
+        // Hidden diagnostics default to FIFO. Allow a replay to request
+        // the same mailbox presentation used on the live display.
         auto presentationMode=vk::PresentModeKHR::eFifo;
         const char* configured=std::getenv("ENGINE_PRESENT_MODE");
         const std::string_view request=configured && *configured ? configured : "mailbox";
         const auto* screen=display.monitor ? glfwGetVideoMode(display.monitor) : nullptr;
-        if(screen && (request=="mailbox" || request=="paced")) {
+        if((request=="mailbox" && (screen || (configured && *configured))) || (screen && request=="paced")) {
             const auto modes=adapter.getSurfacePresentModesKHR(*surface);
             if(std::ranges::find(modes,vk::PresentModeKHR::eMailbox)!=modes.end()) {
                 presentationMode=vk::PresentModeKHR::eMailbox;
-                if(request=="paced" && screen->refreshRate>0)
+                if(screen && request=="paced" && screen->refreshRate>0)
                     next->pacing=std::chrono::round<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(1./screen->refreshRate));
             } else std::fprintf(stderr,"[swapchain] Mailbox unavailable, retaining FIFO\n");
@@ -5326,6 +5380,8 @@ struct VulkanView::Impl {
             return;
         }
         if (!frame || width != framebufferWidth || height != framebufferHeight) {
+            collectPresent(gui);
+            refreshSwapchain=false;
             resize(width, height);
             if (!frame) {
                 return;
@@ -5340,6 +5396,11 @@ struct VulkanView::Impl {
                     workshop::surface(workshop::Station::radio, stand, floor),
                     workshop::surface(workshop::Station::deliveries, stand, floor)};
         positionCamera(state,hall);
+        const auto levels=sun_shadow::levels(test_stand::unitsPerMeter,scenery.minimumFps>60);
+        if(cascades.back().radius!=levels.back().radius) {
+            cascades=levels;
+            uploadedInstances=~std::uint64_t{}; // Reclassify every cached shadow caster.
+        }
         auto ranges=scenery;
         ranges.quality=adaptiveRange.quality();
         ranges.limitMeshes(partition.split_m);
@@ -5350,10 +5411,10 @@ struct VulkanView::Impl {
             arrival->prepareArrival(uiInput.seconds);
         }
         if(testHangarExit && presentedFrames%60==0)
-            std::fprintf(stderr,"[exit] frame %llu time %.2f x %.2f z %.2f forward %.2f terrain %llu quality %.4f\n",
+            std::fprintf(stderr,"[exit] frame %llu time %.2f x %.2f z %.2f forward %.2f terrain %llu quality %.4f traffic %zu\n",
                 static_cast<unsigned long long>(presentedFrames),baselineTime,rayEye.x/test_stand::unitsPerMeter,
                 rayEye.z/test_stand::unitsPerMeter,freeForward.x,static_cast<unsigned long long>(scene.terrainRevision()),
-                ranges.quality);
+                ranges.quality,scene.roadTraffic().size());
         const float diagonal=std::tan(halfFov)*std::hypot(1.f,rayAspect);
         scene.setTrafficView(Vector3Normalize(freeCamera ? freeForward : Vector3Subtract(target,rayEye)),
                              1.f/std::hypot(1.f,diagonal));
@@ -5538,6 +5599,11 @@ struct VulkanView::Impl {
             glfwPollEvents();
             return !glfwWindowShouldClose(window.get());
         };
+        collectPresent(gui);
+        if(std::exchange(refreshSwapchain,false)) {
+            resize(width,height);
+            return;
+        }
         auto fence=device->waitForFences(*finished,VK_TRUE,gpuWaitSliceNs);
         while(fence==vk::Result::eTimeout) {
             if(!waiting()) return;
@@ -5851,6 +5917,20 @@ struct VulkanView::Impl {
                 std::memcpy(dst+terrainIndexOffset,terrainIndices.data(),terrainIndices.size_bytes());
             }
             device->unmapMemory(*terrainMemory);
+            // Row filtering alone still feeds the entire width of the
+            // continent to each shadow cascade. Bound the exact uploaded
+            // triangles, including the native heightfield seam and both
+            // elevations used by the water/solid instances in scene.vert.
+            const auto elements=terrainIndexed ? terrainIndices.size() : terrain.size();
+            groundRanges.build(elements,3*128,[&](size_t k,auto add) {
+                const auto i=terrainIndexed ? terrainIndices[k] : k;
+                const auto& v=i<terrain.size() ? terrain[i] : native[i-terrain.size()];
+                auto p=v.position;
+                p.z=v.solidHeight();
+                add(p);
+                p.z=v.material.z > -1.e19f ? v.material.z : v.position.z;
+                add(p);
+            });
             uploadedTerrain = scene.terrainRevision();
         }
         // Away from the dock in clear weather only the cached terrain may
@@ -6041,11 +6121,12 @@ struct VulkanView::Impl {
             // Single-instance draws stay solid (0). With strict depth
             // testing, draw water (1) before ground (2) to win exact ties.
             const uint32_t firstInstance=instances==2 ? 1 : 0;
-            if(terrainIndices.empty()) command->draw(count,instances,first,firstInstance);
-            else {
-                command->bindIndexBuffer(*terrainBuffer,terrainIndexOffset,vk::IndexType::eUint32);
-                command->drawIndexed(count,instances,first,0,firstInstance);
-            }
+            if(terrainIndexed) command->bindIndexBuffer(*terrainBuffer,terrainIndexOffset,vk::IndexType::eUint32);
+            const route_draw::RouteFrustum groundView(view.viewProjection,view.eye);
+            groundRanges.visible(groundView,[&](uint32_t start,uint32_t size) {
+                if(terrainIndexed) command->drawIndexed(size,instances,start,0,firstInstance);
+                else command->draw(size,instances,start,firstInstance);
+            },first,first+count);
         };
         const auto shadowGround=[&](const CameraPush& view,float y,float reach) {
             if(const auto [row,count]=scene.shadowTerrain(y,reach); count) drawGround(view,row,count);
@@ -6364,14 +6445,32 @@ struct VulkanView::Impl {
         timingPending=timing && bool(gpuTiming);
         command->end();
         device->resetFences(*finished);
-        const vk::PipelineStageFlags waitStages[]={vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                                                  vk::PipelineStageFlagBits::eVertexInput};
-        const vk::Semaphore waits[]={*acquired,railwayFlight?railwayBuffers->acquire(*railwayFlight):vk::Semaphore{}};
-        const vk::SubmitInfo submit(waits[1]?2:1,waits,waitStages,1,&*command,1,&*frame->rendered[index]);
-        const vk::PresentInfoKHR present(1, &*frame->rendered[index], 1, &*frame->swapchain, &index);
+        // A queue task owns every handle it uses. Vulkan structures contain
+        // pointers, so construct them inside the task on the executing thread.
+        auto submit=[graphics=queue,buffer=*command,done=*finished,image=*acquired,
+                     rail=railwayFlight?railwayBuffers->acquire(*railwayFlight):vk::Semaphore{},
+                     ready=*frame->rendered[index],chain=*frame->swapchain,index](double* submitted=nullptr) {
+            const vk::Semaphore waits[]={image,rail};
+            const vk::PipelineStageFlags stages[]={vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                                                   vk::PipelineStageFlagBits::eVertexInput};
+            graphics.submit(vk::SubmitInfo(rail?2:1,waits,stages,1,&buffer,1,&ready),done);
+            if(submitted) *submitted=glfwGetTime();
+            const vk::PresentInfoKHR present(1,&ready,1,&chain,&index);
+            return graphics.presentKHR(&present);
+        };
+        vertexBegin=vertexOffset;
+        vertexEnd=vertexOffset+bytes;
         // Never apply input to a different vehicle after a seat change.
         if(!scene.truck.driving || mainMenu || freeCamera) pendingDrive.reset();
         const auto driveJob=std::exchange(pendingDrive,std::nullopt);
+        // Overlap the driver with the next CPU scene build. Keep explicit
+        // pacing, journey acknowledgements, driving physics and detailed
+        // diagnostics synchronous.
+        if(!driveJob && !timing && !journey && !mainMenu && !frame->pacing.count() &&
+           !routeFrames.enabled() && acquisition==vk::Result::eSuccess) {
+            queuedPresent=presenter.submit(std::move(submit));
+            return;
+        }
         if(driveJob) inputAge_ms=1000*(glfwGetTime()-driveJob->sampled);
         double busy=0;
         if(driveJob) worker.begin(driveJob->span,[&,keys=driveJob->keys](float dt,bool first) mutable {
@@ -6389,11 +6488,7 @@ struct VulkanView::Impl {
         const auto submitStart=timing ? glfwGetTime() : 0.;
         double submitted=0;
         try {
-            queue.submit(submit, *finished);
-            vertexBegin=vertexOffset;
-            vertexEnd=vertexOffset+bytes;
-            if(timing) submitted=glfwGetTime();
-            presentation=queue.presentKHR(&present);
+            presentation=submit(timing?&submitted:nullptr);
         } catch(...) { gpuFailure=std::current_exception(); }
         const auto presented=timing ? glfwGetTime() : 0.;
         if(driveJob) {
@@ -6534,8 +6629,11 @@ VulkanView::VulkanView(const std::filesystem::path& avatarPath, std::optional<bo
         if(const auto* flight=std::getenv("ENGINE_TEST_HANGAR_EXIT")) {
             impl->testHangarExit=true;
             const std::string_view mode=flight;
-            impl->fixedHangarDetail=mode=="full" || mode=="night";
-            if(mode=="night") startHour=22;
+            const bool adaptive=mode=="adaptive" || mode=="adaptive-night";
+            impl->testOutside=mode=="outside" || mode=="outside-night" || adaptive;
+            impl->adaptiveOutside=adaptive;
+            impl->fixedHangarDetail=mode=="full" || mode=="night" || impl->testOutside;
+            if(mode=="night" || mode=="outside-night" || mode=="adaptive-night") startHour=22;
         }
         // Hold the date and starting hour constant across lighting comparisons.
         // Advance normally afterwards so time-dependent scenery still runs.

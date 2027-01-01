@@ -1994,7 +1994,11 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
     // Outside the existing interior range no cloth, cables or stand
     // particles will be drawn. Keep the engine and weather clocks live.
     const float workshopDistance=Vector3Length(observer)/unitsPerMeter;
+    // Only the live renderer supplies a view cone. Keep the public mesh
+    // snapshot complete, including when a caller has set an inspection eye.
+    const bool cameraCull=workshopDraw && frameSeconds>=0 && !planetOverview;
     const bool background=(road && outsideView({},4.f)) ||
+        (cameraCull && workshopDistance>16 && outsideView({},16.f)) ||
         (frameSeconds>=0 && workshopDistance>=Lighting::workshopShadow_m);
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     if (!sampled || state.time_s < previous.time_s || !engineer
@@ -2303,9 +2307,14 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
     }
     // Only cull a solitary docked launch. Moving boats, tow lines and
     // the dock still participate in the world independently of the view.
-    if(!road || launches.size()!=1 || !boat.layout || boat.aboard || boat.adrift || boat.tow ||
-       boat.rig.winch.connected() || !outsideView(boatPosition(),12.f))
+    if((!road && !cameraCull) || launches.size()!=1 || !boat.layout || boat.aboard || boat.adrift || boat.tow ||
+       boat.rig.winch.connected() || boat.rig.mooring.deployed() || boat.rig.anchor.deployed() ||
+       !outsideView(boatPosition(),12.f)) {
         buildLaunches(vertices);
+    } else if(renderBoat && !launches[activeLaunch].distant) {
+        // The hull is outside the view but its lantern can still light the dock.
+        collectLantern(boat,activeLaunch);
+    }
     boatEnd = vertices.size();
     buildMoorings(vertices);
     mark(&BuildTimes::boats);
