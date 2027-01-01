@@ -5,6 +5,8 @@
 #include <array>
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 
 // A concertina-folded, 100 g/m² touring map. Positions in metres in the
@@ -146,3 +148,5 @@ private:
     }
 };
 } // namespace workshop
+
+} // namespace SimulatorSandbox

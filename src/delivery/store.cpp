@@ -3,6 +3,8 @@
 #include <fstream>
 #include <random>
 
+namespace SimulatorSandbox {
+
 namespace world {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Geodetic,latitude_deg,longitude_deg,height_m)
 }
@@ -124,3 +126,5 @@ void Store::flush() {
     }
 }
 }
+
+} // namespace SimulatorSandbox

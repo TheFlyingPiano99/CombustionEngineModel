@@ -2,6 +2,8 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include <stb_truetype.h>
 
+namespace SimulatorSandbox {
+
 namespace workshop_ui {
 Typeface::Typeface(const std::vector<unsigned char>& file, int size, int last) {
     stbtt_fontinfo font{};
@@ -30,3 +32,5 @@ Typeface::Typeface(const std::vector<unsigned char>& file, int size, int last) {
     for (int c : {0x2013,0x2014,0x2018,0x2019,0x201c,0x201d}) add(c);
 }
 }
+
+} // namespace SimulatorSandbox

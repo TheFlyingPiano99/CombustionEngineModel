@@ -3,6 +3,9 @@
 #include "car/winch.hpp"
 #include <source_location>
 #include <stdexcept>
+
+using namespace SimulatorSandbox;
+
 using namespace delivery;
 using namespace linearalgebra;
 

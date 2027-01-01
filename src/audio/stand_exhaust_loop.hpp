@@ -4,6 +4,8 @@
 #include <cmath>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 // The recorder and solver see only real samples. Mixer history is read
 // exclusively when fresh pressure runs out. Both banks use one cursor.
 class StandExhaustLoop {
@@ -126,3 +128,5 @@ public:
         return true;
     }
 };
+
+} // namespace SimulatorSandbox

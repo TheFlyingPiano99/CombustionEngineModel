@@ -8,11 +8,12 @@
 #include <thread>
 #include <vulkan/vulkan.hpp>
 #include "common/image.hpp"
-#include "render/vulkan_engine_view.hpp"
-#include "render/engine_scene.hpp"
+#include "render/vulkan_view.hpp"
+#include "render/scene.hpp"
 #include "render/route_upload.hpp"
 #include "render/railway_upload.hpp"
 #include "render/route_preload_worker.hpp"
+#include "render/scenery_upload.hpp"
 #include "world/terrain_memory.hpp"
 #include "world/route_window.hpp"
 #include "render/route_frame_probe.hpp"
@@ -68,6 +69,8 @@
 #include <utility>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace {
     struct GlfwSession {
         GlfwSession() {
@@ -90,7 +93,7 @@ namespace {
     }
 
     std::vector<uint32_t> readShader(const char* name) {
-        const auto path = engine_paths::resources() / "shaders" / name;
+        const auto path = paths::resources() / "shaders" / name;
         std::ifstream input(path, std::ios::binary | std::ios::ate);
         const std::streamoff size = input.tellg();
         if (size <= 0 || size % sizeof(uint32_t) != 0) {
@@ -216,7 +219,7 @@ namespace {
         std::array<Vector4,4> impacts;
         std::array<float,4> impactAge;
         Vector4 ranges; // xy detail atlas fade, z split (m), w depth at split
-        EngineScene::BuildingFades arrivals;
+        Scene::BuildingFades arrivals;
         Vector4 aerial; // latitude, longitude (rad), cone radius and building cutoff (m)
         Vector4 flight; // atlas word offsets, altitude above datum, globe blend
         Vector4 lod; // aerial scale, horizontal cloud reach (m), local weather, synoptic drift
@@ -226,7 +229,7 @@ namespace {
         std::array<Vector4,routeSlots> routeCoverage;
     };
     static_assert(sizeof(BeamUniform)==112 && sizeof(SunUniform)==80 && sizeof(navigation::CloudField)==17*16 &&
-        sizeof(LightingUniform)==routeSlots*16+560+32+3*80+49*16+sizeof(foliage::Palette)+sizeof(EngineScene::BuildingFades));
+        sizeof(LightingUniform)==routeSlots*16+560+32+3*80+49*16+sizeof(foliage::Palette)+sizeof(Scene::BuildingFades));
 
     struct GpuTexture {
         vk::UniqueImage image;
@@ -235,7 +238,7 @@ namespace {
     };
 
     enum class SceneBlend { opaque, cutout, translucent, alphaLayer, depthOnly, premultiplied };
-    // Specialization ID 0 in scenery.vert and engine_scene.frag. The
+    // Specialization ID 0 in scenery.vert and scene.frag. The
     // shadow-only vertex stage defaults to opaque scenery.
     enum class ScenePass : uint32_t { general=0, scenery=1, cards=2, grass=3, plantShadow=4, canopy=5, traffic=6, terrain=7 };
 
@@ -270,7 +273,7 @@ namespace {
     };
 }
 
-struct VulkanEngineView::Display {
+struct VulkanView::Display {
     explicit Display(bool hiddenWindow): hidden(hiddenWindow) {}
     const bool hidden;
     GLFWmonitor* monitor=nullptr;
@@ -297,7 +300,7 @@ struct VulkanEngineView::Display {
     }
 };
 
-struct VulkanEngineView::Impl {
+struct VulkanView::Impl {
     // Both jobs start before window/scene construction. Only the final
     // immutable mip chain goes to the graphics queue during preload.
     std::shared_future<std::string> starDownload=std::async(std::launch::async,[] {
@@ -320,7 +323,7 @@ struct VulkanEngineView::Impl {
         } catch(const std::exception& e) {
             std::fprintf(stderr,"[sky] Download failed, using packaged catalogue: %s\n",e.what());
         }
-        const auto catalog=world::stars::load(data,(engine_paths::resources() / "assets/sky")/"yale-v50.tsv",
+        const auto catalog=world::stars::load(data,(paths::resources() / "assets/sky")/"yale-v50.tsv",
                                               std::chrono::system_clock::now());
         std::fprintf(stderr,"[sky] %zu catalogue stars, %zu online bytes\n",catalog.size(),data.size());
         return world::stars::Panorama(catalog);
@@ -408,14 +411,14 @@ struct VulkanEngineView::Impl {
     vk::UniqueBuffer terrainBuffer;
     struct RouteBuffer {
         route_draw::Upload upload;
-        vk::DeviceSize allocated=0;
+        vk::DeviceSize allocated=0,capacity=0;
         vk::UniqueDeviceMemory memory;
         vk::UniqueBuffer buffer;
         void clear() {
             buffer.reset();
             memory.reset();
             upload={};
-            allocated=0;
+            allocated=capacity=0;
         }
     };
     RouteBuffer pendingRoutes;
@@ -444,30 +447,33 @@ struct VulkanEngineView::Impl {
         uint32_t woodStart=0,trees=0,blades=0,retained=0;
     };
     std::array<CrownBatch,foliage::assets> crowns{};
-    std::uint64_t uploadedInstances=0;
+    std::uint64_t uploadedInstances=0,uploadedBuildings=0,uploadedVegetation=0;
     // Independent from the cached scenery buffer: even switching from
     // a card to moving wheels never changes a tree or building offset.
     vk::UniqueDeviceMemory trafficMemory;
     vk::UniqueBuffer trafficBuffer;
     size_t trafficCapacity=0;
-    std::vector<EngineScene::Instance> trafficStream;
-    std::vector<const EngineScene::TrafficDraw*> trafficBatch;
-    float trafficDepth=0;
+    std::vector<Scene::Instance> trafficStream;
+    std::vector<const Scene::TrafficDraw*> trafficBatch;
     struct DrawRange { uint32_t first=0,count=0; };
     struct CarGeometry { DrawRange body,wheel; };
-    static constexpr int designs=EngineScene::trafficDesigns;
+    static constexpr int designs=Scene::trafficDesigns;
     std::array<CarGeometry,2*designs> carGeometry{};
     std::array<DrawRange,2*designs> carColour{};
-    static constexpr int cardDesigns=EngineScene::stakeCard-EngineScene::sevenCard+1;
+    static constexpr int cardDesigns=Scene::stakeCard-Scene::sevenCard+1;
     std::array<DrawRange,cardDesigns> carCards{};
     std::array<DrawRange,designs> carBeams{};
     std::array<std::array<DrawRange,designs>,sun_shadow::levels.size()> carSun{};
-    using ModelCounts=std::array<uint32_t,EngineScene::lodCount>;
+    using ModelCounts=std::array<uint32_t,Scene::lodCount>;
     ModelCounts modelSizes{}, modelStarts{}, beamInstances{};
     ModelCounts nearOnly{},farOnly{};
-    std::array<Vector2,EngineScene::lodCount> batchDistances{};
+    std::array<Vector2,Scene::lodCount> batchDistances{};
     std::array<ModelCounts,sun_shadow::levels.size()> sunInstances{};
-    std::vector<EngineScene::Instance> casterScratch;
+    SceneryUpload<Scene::Instance,Scene::lodCount> sceneryUpload;
+    struct SceneryScratch {
+        std::vector<Scene::Instance> packed,casters;
+    };
+    std::array<SceneryScratch,3> sceneryScratch;
     Vector3 uploadedSun{},uploadedForward{};
     struct LightBounds { Vector3 center; float radius; };
     std::vector<LightBounds> uploadedLights;
@@ -515,7 +521,7 @@ struct VulkanEngineView::Impl {
     view_settings::Scenery scenery;
     performance::AdaptiveRange adaptiveRange;
     GpuTexture starsTexture, moonTexture;
-    using PlantAtlas=EngineScene::PlantAtlas;
+    using PlantAtlas=Scene::PlantAtlas;
     using BakeClock=std::chrono::steady_clock;
     std::array<GpuTexture,2> plantImages;
     vk::UniqueDeviceMemory plantStagingMemory;
@@ -523,7 +529,7 @@ struct VulkanEngineView::Impl {
     void* plantMapped=nullptr;
     std::future<float> plantBake;
     std::uint64_t bakeGeneration=0;
-    EngineScene::CardSources bakingObjects{};
+    Scene::CardSources bakingObjects{};
     BakeClock::time_point nextBake{},retryPlants{};
     float plantUp=0, pendingUp=0;
     int activePlants=0, nextPlantLayer=-1;
@@ -605,7 +611,7 @@ struct VulkanEngineView::Impl {
             if(jobs.size()<12) jobs.push_back({i,std::move(source),{}});
         }
         if(!jobs.empty()) bakingRoofs=std::async(std::launch::async,[jobs=std::move(jobs)]() mutable {
-            for(auto& job:jobs) job.output=EngineScene::bakeRoofs(job.source);
+            for(auto& job:jobs) job.output=Scene::bakeRoofs(job.source);
             return std::move(jobs);
         });
     } catch(const std::exception& e) {
@@ -636,7 +642,7 @@ struct VulkanEngineView::Impl {
     vk::Format depthFormat = vk::Format::eD16Unorm;      // sampled by the propeller's sub-frames
     vk::Format propellerSumFormat = vk::Format::eR16G16B16A16Sfloat;
     view_settings::Camera camera;
-    EngineSceneState<float> previousState;
+    SceneState<float> previousState;
     bool havePreviousState = false;
     std::minstd_rand shutterJitter{0x5EED};
   // the frame's scene, then the moving geometry at rest
@@ -681,7 +687,7 @@ struct VulkanEngineView::Impl {
     vk::UniquePipeline shadowPipeline, prismShadowPipeline, characterShadowPipeline, sceneryShadowPipeline, plantShadowPipeline, trafficShadowPipeline;
     vk::UniquePipeline canopyShadowPipeline;
     std::unique_ptr<Swapchain> frame;
-    EngineScene& scene;
+    Scene& scene;
     std::filesystem::path stockLaunch,truckDrawing;
     bool showroom=false,spawnFailed=false;
     garage::Livery order{};
@@ -740,7 +746,7 @@ struct VulkanEngineView::Impl {
     };
     std::optional<FlightPose> orbitReturn;
     std::optional<world::travel::Journey> journey;
-    std::unique_ptr<EngineScene> arrival;
+    std::unique_ptr<Scene> arrival;
     void retireArrival() {
         if(arrival) retireWorker.submit([old=std::move(arrival)]() mutable { old.reset(); });
     }
@@ -780,7 +786,7 @@ struct VulkanEngineView::Impl {
         return freeSpeed.effective(key[GLFW_KEY_LEFT_SHIFT] || key[GLFW_KEY_RIGHT_SHIFT],
                                    key[GLFW_KEY_LEFT_CONTROL] || key[GLFW_KEY_RIGHT_CONTROL]);
     }
-    EngineSceneModel viewModel = EngineSceneModel::v8;
+    SceneModel viewModel = SceneModel::v8;
     // What the camera orbits; F steps to the next one that is in the scene.
     enum class Anchor { engine, engineer, obstacle, console, desk, radio, board };
     Anchor anchor = Anchor::engine;
@@ -941,7 +947,7 @@ struct VulkanEngineView::Impl {
     std::uint64_t presentedFrames{};
     bool shifted=false;
 
-    Impl(Display& host, EngineScene& worldScene, bool baseline,
+    Impl(Display& host, Scene& worldScene, bool baseline,
          const vk::PhysicalDeviceProperties* failed=nullptr)
         : display(host), window(host.window), scene(worldScene), engineBaseline(baseline) {
         scene.enableTerrainWorker();
@@ -975,7 +981,7 @@ struct VulkanEngineView::Impl {
                                       game::title,host.monitor,nullptr));
         }
         if (!window) {
-            throw std::runtime_error("Could not open the Vulkan engine window");
+            throw std::runtime_error("Could not open the Vulkan window");
         }
         int w,h;
         glfwGetWindowSize(window.get(),&w,&h);
@@ -1017,7 +1023,7 @@ struct VulkanEngineView::Impl {
                 }
             }
         });
-        const vk::ApplicationInfo app(game::title, 1, "Engine View", 1, VK_API_VERSION_1_0);
+        const vk::ApplicationInfo app(game::title, 1, game::simulatorName, 1, VK_API_VERSION_1_0);
         uint32_t extensionCount = 0;
         const auto extensions = glfwGetRequiredInstanceExtensions(&extensionCount);
         if (!extensions || extensionCount == 0) {
@@ -1117,7 +1123,7 @@ struct VulkanEngineView::Impl {
         command = std::move(commands.front());
         acquired = device->createSemaphoreUnique({});
         finished = device->createFenceUnique({vk::FenceCreateFlagBits::eSignaled});
-        ensureVertexCapacity(400'000 * sizeof(EngineSceneVertex));
+        ensureVertexCapacity(400'000 * sizeof(SceneVertex));
         const vk::PushConstantRange camera(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
                                            0, sizeof(CameraPush));
         constexpr auto lightStages=vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute;
@@ -1154,11 +1160,11 @@ struct VulkanEngineView::Impl {
             vk::PipelineShaderStageCreateInfo({},vk::ShaderStageFlagBits::eCompute,*cullShader,"main"),*pipelineLayout));
         check(cull.result,"Create Forward+ light culling pipeline");
         lightCullPipeline=std::move(cull.value);
-        vertexShader = load("engine_scene.vert.spv");
+        vertexShader = load("scene.vert.spv");
         prismShader = load("route_prism.vert.spv");
         sceneryShader = load("scenery.vert.spv");
         plantShadowShader = load("plant_shadow.frag.spv");
-        fragmentShader = load("engine_scene.frag.spv");
+        fragmentShader = load("scene.frag.spv");
         glassFragmentShader = load("xray_glass.frag.spv");
         dustFragmentShader = load("dust.frag.spv");
         fullscreenShader = load("fullscreen.vert.spv");
@@ -1484,7 +1490,7 @@ struct VulkanEngineView::Impl {
     void transferTruck(bool enter,GUI& gui,size_t truckId=0) {
         if(enter) {
             truckCamera.resetOrbit();
-            scene.takeControl(EngineScene::FlightTarget::truck,truckId);
+            scene.takeControl(Scene::FlightTarget::truck,truckId);
             truckCamera.zoom=scene.truck.hasWinch() ? 8.6f : 6.3f;
         } else scene.parkTruck();
         using Focus=workshop::CameraMotion::Focus;
@@ -1687,7 +1693,7 @@ struct VulkanEngineView::Impl {
     void transferToBoat(bool board, GUI& gui,size_t id=0) {
         if (board) {
             boatCamera.resetOrbit();
-            scene.takeControl(EngineScene::FlightTarget::boat,id);
+            scene.takeControl(Scene::FlightTarget::boat,id);
         } else {
             scene.boat.dock();
             scene.fishing.stow();
@@ -1785,7 +1791,7 @@ struct VulkanEngineView::Impl {
         return pick.hit;
     }
 
-    EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float seconds) {
+    ControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float seconds) {
         static_assert(int(GLFW_KEY_ESCAPE) == GLFW_KEY_ESCAPE && int(GLFW_KEY_KP_ENTER) == GLFW_KEY_KP_ENTER &&
                       int(GLFW_MOUSE_BUTTON_LEFT) == GLFW_MOUSE_BUTTON_LEFT && int(GLFW_MOUSE_BUTTON_RIGHT) == GLFW_MOUSE_BUTTON_RIGHT);
         uiInput.pressed.fill(false);
@@ -1845,7 +1851,7 @@ struct VulkanEngineView::Impl {
                     return {};
                 }
                 constexpr float u=test_stand::unitsPerMeter;
-                freeCamera=true;
+                if (!std::exchange(freeCamera, true)) updateTitle();
 #ifdef ENGINE_ROUTE_PREVIEW
                 if(!routeFrames.views.empty()) {
                     const auto& view=routeFrames.views[std::min(routeFrames.view,routeFrames.views.size()-1)];
@@ -1888,7 +1894,7 @@ struct VulkanEngineView::Impl {
             }
             if(compareViews && baselineTime>=22) {
                 constexpr float u=test_stand::unitsPerMeter;
-                freeCamera=true;
+                if (!std::exchange(freeCamera, true)) updateTitle();
                 freeEye=Vector3Scale({-203.48f,-13.88f,0},u);
                 freeEye.z=scene.terrainHeightAt(freeEye)+2.5f*u;
                 freeVelocity={};
@@ -1902,7 +1908,7 @@ struct VulkanEngineView::Impl {
                 const float t=float(std::fmod(baselineTime,22.0));
                 const float phase=t*(2.f*PI/22.f);
                 constexpr float u=test_stand::unitsPerMeter;
-                freeCamera=true;
+                if (!std::exchange(freeCamera, true)) updateTitle();
                 freeEye=Vector3Scale({-5-69*std::sin(phase),3,scene.getLighting().hallMin.z/u+2.6f},u);
                 freeVelocity={-69*(2.f*PI/22.f)*std::cos(phase),0,0};
                 const float yaw=PI+std::clamp((t-5.f)*2.f,0.f,1.f)*PI+std::clamp((t-16.f)*2.f,0.f,1.f)*PI;
@@ -1917,7 +1923,10 @@ struct VulkanEngineView::Impl {
                     if(liveEntry) {
                         workshop_ui::Frame scope(consoleCanvas,uiInput);
                         transferTruck(true,gui);
-                    } else scene.takeControl(EngineScene::FlightTarget::truck,0);
+                    } else {
+                        scene.takeControl(Scene::FlightTarget::truck,0);
+                        updateTitle();
+                    }
                     scene.truck.measureEngine=true;
                 }
                 Car::Controls keys;
@@ -1968,7 +1977,7 @@ struct VulkanEngineView::Impl {
         const bool rightHeld = uiInput.buttons[GLFW_MOUSE_BUTTON_RIGHT];
         const bool escape = uiInput.pressed[GLFW_KEY_ESCAPE];
         if (assemblyDesk) {
-            EngineControlInput input;
+            ControlInput input;
             const Vector2 delta{(windowMouse.x-lastWindowMouse.x)*chromeWidth/windowWidth,
                                 (windowMouse.y-lastWindowMouse.y)*chromeHeight/windowHeight};
             if (!assemblyDesk->input(uiInput, mouse, delta, chromeWidth, chromeHeight)) {
@@ -1983,7 +1992,7 @@ struct VulkanEngineView::Impl {
         if (profiling && !mainMenu && !freeCamera && !browsing() && (escape || chrome.action() == "stop")) {
             uiInput.cursor = MOUSE_CURSOR_POINTING_HAND;
             if (escape || leftClick) {
-                EngineControlInput input;
+                ControlInput input;
                 input.cancelProfile = true;
                 applyCursor();
                 return input;
@@ -2030,7 +2039,7 @@ struct VulkanEngineView::Impl {
             return {};
         }
         if (gui.placeSearch.active) {
-            EngineControlInput input;
+            ControlInput input;
             chromeCanvas.bounds = {0, 0, chromeWidth, chromeHeight};
             workshop_ui::Frame chromeFrame(chromeCanvas, uiInput);
             uiInput.mouse = mouse;
@@ -2280,7 +2289,7 @@ struct VulkanEngineView::Impl {
             if (leftClick && ((action == "redo" && canRedo) || (action == "undo" && canUndo))) {
                 chromeCapture = true;
                 gui.cancelInteraction();
-                EngineControlInput input;
+                ControlInput input;
                 input.historyStep = action == "redo" ? 1 : -1;
                 return input;
             }
@@ -2291,7 +2300,7 @@ struct VulkanEngineView::Impl {
                 }
             }
             if (!overChrome && !chromeCapture) {
-                EngineControlInput input;
+                ControlInput input;
                 chromeCanvas.bounds = {0, 0, chromeWidth, chromeHeight};
                 workshop_ui::Frame chromeFrame(chromeCanvas, uiInput);
                 uiInput.mouse = mouse;
@@ -2468,14 +2477,14 @@ struct VulkanEngineView::Impl {
         }
         if (profiling) {
             applyCursor();
-            EngineControlInput input;
+            ControlInput input;
             input.switchClicked = bandClick;
             return input;
         }
         auto result = gui.readInput(magnetos, hasCooling, anchor == Anchor::desk, anchor == Anchor::desk || scene.getXRay(),
                                     anchor == Anchor::console);
         if (bandClick) result.switchClicked = true;
-        using Supply = EngineControlInput::SupplyControl;
+        using Supply = ControlInput::SupplyControl;
         const auto adjust = [&](float& value, float step, float low, float high) {
             value = std::clamp(value + (result.decreaseSupply ? -step : step), low, high);
         };
@@ -2570,7 +2579,7 @@ struct VulkanEngineView::Impl {
         }
     }
 
-    void createUi(const EngineDashboardData& data, GUI& gui) {
+    void createUi(const DashboardData& data, GUI& gui) {
         inventoryBackdrop=0;
         printCanvas.vertices.clear();
         paperVertices.clear();
@@ -2612,7 +2621,7 @@ struct VulkanEngineView::Impl {
     };
     std::array<PanelState,4> panels{};
     std::size_t panelBytes{},panelCopied{};
-    void buildPanels(const EngineDashboardData& data,GUI& gui) {
+    void buildPanels(const DashboardData& data,GUI& gui) {
         if(assemblyDesk) return;
         const auto active = freeCamera || browsing() ? std::nullopt : station();
         if (!scene.workshopDetailed() || (scene.truck.driving && !freeCamera && (!engineBaseline || liveEntry))) {
@@ -2622,7 +2631,7 @@ struct VulkanEngineView::Impl {
             boardCanvas.vertices.clear();
         } else if (!mainMenu) {
             const double now=glfwGetTime();
-            const bool distant=Vector3Length(rayEye)>EngineScene::Lighting::workshopShadow_m*test_stand::unitsPerMeter;
+            const bool distant=Vector3Length(rayEye)>Scene::Lighting::workshopShadow_m*test_stand::unitsPerMeter;
             const std::array canvases{&consoleCanvas,&deskCanvas,&radioCanvas,&boardCanvas};
             unsigned refreshed=0;
             for(std::size_t i=0;i<panels.size();++i) {
@@ -2649,7 +2658,7 @@ struct VulkanEngineView::Impl {
                 std::fprintf(stderr,"[panel-cycle] %zu %u\n",active.value_or(3),refreshed);
         }
     }
-    void drawChrome(const EngineDashboardData& data,GUI& gui) {
+    void drawChrome(const DashboardData& data,GUI& gui) {
         chromeCanvas.start(chromeWidth, chromeHeight);
         workshop_ui::Frame scope(chromeCanvas, uiInput);
         using namespace workshop_ui;
@@ -2918,7 +2927,7 @@ struct VulkanEngineView::Impl {
                 return device->allocateMemoryUnique({requirements.size, i});
             }
         }
-        throw std::runtime_error("No suitable Vulkan memory type for the engine view");
+        throw std::runtime_error("No suitable Vulkan memory type for the scene");
     }
 
     vk::UniqueImageView imageView(vk::Image image, vk::Format format, vk::ImageAspectFlagBits aspect) const {
@@ -2959,7 +2968,7 @@ struct VulkanEngineView::Impl {
         return sample ? budget-std::min(budget,sample->committed) : budget;
     }
 
-    // The uploader owns fresh, host-coherent Vulkan allocations. It never
+    // The uploader owns private, host-coherent Vulkan allocations. It never
     // touches a live buffer, the scene, a command pool or the graphics queue.
     enum class RouteTransfer { district,cell,refresh };
     struct RouteResult {
@@ -2977,8 +2986,11 @@ struct VulkanEngineView::Impl {
     std::unique_ptr<UploadPool> uploadPool=std::make_unique<UploadPool>();
     route_inspection::PreloadWorker retireWorker;
     std::map<RouteKey,std::shared_ptr<UploadTicket>> transfers;
-    std::vector<EngineScene::RouteRevision> visibleRoutes;
+    std::vector<Scene::RouteRevision> visibleRoutes;
     std::mutex uploadAdmission;
+    // One retired district allocation, protected by uploadAdmission.
+    // The render thread only offers it after the previous frame's fence.
+    RouteBuffer refreshSpare;
     std::chrono::steady_clock::time_point retryRouteUpload{};
 
     void retireRouteBuffer(RouteBuffer& entry) {
@@ -2989,13 +3001,14 @@ struct VulkanEngineView::Impl {
 
     struct UploadRequest {
         RouteTransfer kind;
-        EngineScene::RouteRevision source;
+        Scene::RouteRevision source;
         Vector2 eye;
         std::uint64_t used,limit,host,frameNumber;
         bool live;
+        std::shared_ptr<const route_draw::Upload::Slice> previous;
     };
     RouteResult transferRoute(const UploadRequest& input) {
-            const auto& [kind,source,eye,used,limit,host,frameNumber,live]=input;
+            const auto& [kind,source,eye,used,limit,host,frameNumber,live,previous]=input;
             RouteResult result{kind};
             auto& entry=result.entry;
             entry.upload.source=source;
@@ -3008,9 +3021,34 @@ struct VulkanEngineView::Impl {
                     result.deferred=true;
                     return result;
                 }
-                entry.upload.select(eye,routeUnit);
+                entry.upload.select(eye,routeUnit,previous.get());
                 const auto bytes=entry.upload.size();
                 if(!bytes) return result;
+                auto write=[&](bool reused) {
+                    auto* dst=static_cast<std::byte*>(device->mapMemory(*entry.memory,0,bytes));
+                    entry.upload.advance({dst,bytes});
+                    device->unmapMemory(*entry.memory);
+                    if(std::getenv("ENGINE_TEST_ROUTE_TRACE") ||
+                       (kind==RouteTransfer::refresh && bytes>=16*1024*1024 && std::getenv("ENGINE_TEST_ROUTE_REFRESH")))
+                        std::fprintf(stderr,"[route-upload-worker] kind=%d bytes=%zu ms=%.2f reused=%d\n",int(kind),bytes,
+                            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),int(reused));
+                };
+                if(kind==RouteTransfer::refresh && !source->cell) {
+                    std::unique_lock lock(uploadAdmission);
+                    // The driver can pad an allocation. Only the buffer's
+                    // original byte count is addressable by draw commands.
+                    if(refreshSpare.buffer && refreshSpare.upload.source==source && bytes<=refreshSpare.capacity) {
+                        entry.buffer=std::move(refreshSpare.buffer);
+                        entry.memory=std::move(refreshSpare.memory);
+                        entry.allocated=refreshSpare.allocated;
+                        entry.capacity=refreshSpare.capacity;
+                        refreshSpare.clear();
+                        lock.unlock();
+                        write(true);
+                        return result;
+                    }
+                    if(refreshSpare.upload.source==source) refreshSpare.clear();
+                }
                 auto buffer=device->createBufferUnique({{},bytes,vk::BufferUsageFlagBits::eVertexBuffer |
                                                            vk::BufferUsageFlagBits::eIndexBuffer});
                 const auto req=device->getBufferMemoryRequirements(*buffer);
@@ -3032,6 +3070,7 @@ struct VulkanEngineView::Impl {
                     currentLimit=std::min(currentLimit,available);
                 }
                 if(!route_draw::canUpload(req.size,std::min<std::uint64_t>(host,routeProcessAvailable()),currentUsed,currentLimit)) {
+                    refreshSpare.clear();
                     result.deferred=true;
                     return result;
                 }
@@ -3041,13 +3080,9 @@ struct VulkanEngineView::Impl {
                 entry.memory=std::move(memory);
                 entry.buffer=std::move(buffer);
                 entry.allocated=req.size;
+                entry.capacity=bytes;
                 admission.unlock();
-                auto* dst=static_cast<std::byte*>(device->mapMemory(*entry.memory,0,bytes));
-                entry.upload.advance({dst,bytes});
-                device->unmapMemory(*entry.memory);
-                if(std::getenv("ENGINE_TEST_ROUTE_TRACE"))
-                    std::fprintf(stderr,"[route-upload-worker] kind=%d bytes=%zu ms=%.2f\n",int(kind),bytes,
-                        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+                write(false);
             } catch(const vk::OutOfDeviceMemoryError&) {result.deferred=true;}
               catch(const vk::OutOfHostMemoryError&) {result.deferred=true;}
               catch(const std::bad_alloc&) {result.deferred=true;}
@@ -3071,6 +3106,11 @@ struct VulkanEngineView::Impl {
             return std::hypot(a.x-b.x,a.y-b.y)>=metres*routeUnit;
         };
         if(farFrom(eye,routeEye,16)) routeEye=eye;
+        const bool keepSpare=active && !active->cell && !routeFrames.enabled() &&
+            (!readMemory || localUsed<localBudget-localBudget/5);
+        if(std::unique_lock lock(uploadAdmission,std::try_to_lock);lock && refreshSpare.buffer &&
+           (!keepSpare || refreshSpare.upload.source.get()!=active || !inRange(refreshSpare.upload.source)))
+            retireRouteBuffer(refreshSpare);
         const auto retire=[&] {
             for(auto it=routeBuffers.begin();it!=routeBuffers.end();) {
                 if(std::ranges::find(resident,it->second.upload.source)!=resident.end()) {++it;continue;}
@@ -3111,7 +3151,13 @@ struct VulkanEngineView::Impl {
                     pendingRoutes=std::move(entry);
                 } else if(done.kind==RouteTransfer::refresh) {
                     auto found=routeBuffers.find(source.get());
-                    if(found!=routeBuffers.end()) std::swap(found->second,entry);
+                    if(found!=routeBuffers.end()) {
+                        std::swap(found->second,entry);
+                        if(keepSpare && source.get()==active && entry.buffer) {
+                            std::unique_lock lock(uploadAdmission,std::try_to_lock);
+                            if(lock && !refreshSpare.buffer) std::swap(refreshSpare,entry);
+                        }
+                    }
                 } else if(done.kind==RouteTransfer::cell && entry.buffer) {
                     scene.installRouteCell(source);
                     if(std::ranges::find(resident,source)!=resident.end()) {
@@ -3133,7 +3179,7 @@ struct VulkanEngineView::Impl {
         const bool inspectUploads=routeView==route_inspection::View::uploads;
         std::vector<RouteKey> eligible;
         const double ex=eye.x/routeUnit,ey=eye.y/routeUnit;
-        const auto enqueue=[&](RouteTransfer kind,const EngineScene::RouteRevision& item) {
+        const auto enqueue=[&](RouteTransfer kind,const Scene::RouteRevision& item) {
             const auto* key=item.get();
             const auto r=item->radius;
             const double d=item->cell?world::routes::tileDistance(ex,ey,item->centre.x-r,item->centre.y-r,2*r):
@@ -3142,11 +3188,15 @@ struct VulkanEngineView::Impl {
             if(inspectUploads) eligible.push_back(key);
             if(paused) return;
             if(auto old=transfers.find(key);old!=transfers.end() && old->second->claimed.load()) return;
-            ranks.emplace(key,world::routes::RoutePriority{d,int(kind)});
+            const world::routes::DispatchView view{{ex,ey},{rayForward.x,rayForward.y},
+                1./std::hypot(1.,std::tan(halfFov)*std::hypot(1.f,rayAspect))};
+            ranks.emplace(key,world::routes::RoutePriority{d,int(kind)}.inView(
+                view.visible(item->centre,item->cell ? 1.414214*r : r)));
             auto& slot=transfers[key];
             if(!slot) slot=std::make_shared<UploadTicket>();
             UploadRequest input{kind,item,routeEye,localUsed,readMemory?localBudget:UINT64_MAX,
                                 UINT64_MAX,presentedFrames,active!=nullptr};
+            if(kind==RouteTransfer::refresh) input.previous=routeBuffers.at(key).upload.slice;
             if(kind==RouteTransfer::district && routeFrames.enabled()) {
                 input.host=routeProcessAvailable();
                 routeFrames.constrain(input.host,input.limit);
@@ -3284,7 +3334,7 @@ struct VulkanEngineView::Impl {
         vertexBegin=vertexEnd=0;
         vertexBuffer.reset();
         vertexMemory.reset();
-        vertexCapacity = std::max(bytes + bytes / 2, vk::DeviceSize(400'000 * sizeof(EngineSceneVertex)));
+        vertexCapacity = std::max(bytes + bytes / 2, vk::DeviceSize(400'000 * sizeof(SceneVertex)));
         std::tie(vertexBuffer, vertexMemory) = hostBuffer(vertexCapacity,
             vk::BufferUsageFlagBits::eVertexBuffer|vk::BufferUsageFlagBits::eIndexBuffer,nullptr,true);
         vertexMapped=static_cast<std::byte*>(device->mapMemory(*vertexMemory,0,vertexCapacity));
@@ -3395,14 +3445,14 @@ struct VulkanEngineView::Impl {
         nextBake=BakeClock::now()+PlantAtlas::interval;
         bakingObjects=scene.cardSources();
         plantBake=std::async(std::launch::async,[dst=plantMapped,up,objects=bakingObjects] {
-            const auto atlas=EngineScene::foliageAtlas(EngineScene::sceneryModels(),up,objects);
-            std::memcpy(dst,atlas.pixels.data(),atlas.pixels.size()*sizeof(EngineScene::CardPixel));
+            const auto atlas=Scene::foliageAtlas(Scene::sceneryModels(),up,objects);
+            std::memcpy(dst,atlas.pixels.data(),atlas.pixels.size()*sizeof(Scene::CardPixel));
             return atlas.lightUp;
         });
     }
 
     void createPlantImages() {
-        constexpr auto bytes=PlantAtlas::layerPixels*PlantAtlas::layers*sizeof(EngineScene::CardPixel);
+        constexpr auto bytes=PlantAtlas::layerPixels*PlantAtlas::layers*sizeof(Scene::CardPixel);
         std::tie(plantStaging,plantStagingMemory)=hostBuffer(bytes,vk::BufferUsageFlagBits::eTransferSrc);
         plantMapped=device->mapMemory(*plantStagingMemory,0,bytes);
         const auto sky=world::skyAt(scene.getGlobalLocation(),scene.worldClock().now());
@@ -3436,7 +3486,7 @@ struct VulkanEngineView::Impl {
         for(int layer=first;layer<first+count;++layer) {
             for(uint32_t level=0;level<PlantAtlas::levels;++level) {
                 const uint32_t n=PlantAtlas::side>>level;
-                copies.push_back({offset*sizeof(EngineScene::CardPixel),0,0,{color,level,uint32_t(layer),1},
+                copies.push_back({offset*sizeof(Scene::CardPixel),0,0,{color,level,uint32_t(layer),1},
                                   {0,0,0},{PlantAtlas::planes*n,n,1}});
                 offset+=PlantAtlas::planes*n*n;
             }
@@ -3496,14 +3546,14 @@ struct VulkanEngineView::Impl {
     // Shared scenery meshes and textures, including the shadow-only tree silhouette.
     void createWorldAssets() {
         createPlantImages();
-        EngineScene::IndexedScenery geometry;
-        const auto models=EngineScene::sceneryModels();
+        Scene::IndexedScenery geometry;
+        const auto models=Scene::sceneryModels();
         for (std::size_t i=0;i<models.size();++i) {
             modelStarts[i]=uint32_t(geometry.indices.size());
             modelSizes[i]=uint32_t(models[i].size());
             geometry.append(models[i]);
         }
-        const auto& cars=EngineScene::trafficCarModels();
+        const auto& cars=Scene::trafficCarModels();
         const auto append=[&](const auto& mesh) {
             const DrawRange range{uint32_t(geometry.indices.size()),uint32_t(mesh.size())};
             geometry.append(mesh);
@@ -3514,22 +3564,22 @@ struct VulkanEngineView::Impl {
         crownIndices=uint32_t(geometry.indices.size());
         for(uint32_t i=0;i<4*crownGroup;i+=4)
             geometry.indices.insert(geometry.indices.end(),{i,i+1,i+2,i,i+2,i+3});
-        std::vector<EngineScene::Leaf> blades;
+        std::vector<Scene::Leaf> blades;
         for(int i=0;i<foliage::assets;++i) {
-            const auto layout=EngineScene::leafLayout(i);
-            crowns[i].bladeOffset=blades.size()*sizeof(EngineScene::Leaf);
+            const auto layout=Scene::leafLayout(i);
+            crowns[i].bladeOffset=blades.size()*sizeof(Scene::Leaf);
             crowns[i].blades=uint32_t(layout.size());
             blades.insert(blades.end(),layout.begin(),layout.end());
         }
-        std::tie(bladeBuffer,bladeMemory)=hostBuffer(blades.size()*sizeof(EngineScene::Leaf),
+        std::tie(bladeBuffer,bladeMemory)=hostBuffer(blades.size()*sizeof(Scene::Leaf),
             vk::BufferUsageFlagBits::eVertexBuffer,blades.data(),true);
-        std::tie(modelBuffer,modelMemory)=hostBuffer(geometry.vertices.size()*sizeof(EngineSceneVertex),
+        std::tie(modelBuffer,modelMemory)=hostBuffer(geometry.vertices.size()*sizeof(SceneVertex),
             vk::BufferUsageFlagBits::eVertexBuffer,geometry.vertices.data(),true);
         std::tie(modelIndexBuffer,modelIndexMemory)=hostBuffer(geometry.indices.size()*sizeof(uint32_t),
             vk::BufferUsageFlagBits::eIndexBuffer,geometry.indices.data(),true);
 
         const auto loadSky=[&](const char* name) {
-            const auto path=(engine_paths::resources() / "assets/sky")/name;
+            const auto path=(paths::resources() / "assets/sky")/name;
             std::ifstream input(path, std::ios::binary);
             const std::vector<unsigned char> bytes(std::istreambuf_iterator<char>{input}, {});
             auto image = media::decodeImage(bytes);
@@ -3579,12 +3629,12 @@ struct VulkanEngineView::Impl {
         shadowFramebuffer = device->createFramebufferUnique(
             {{}, *shadowRenderPass, 1, &*shadowMap.view, shadowMapSize, sun_shadow::atlasHeight, 1});
 
-        const vk::VertexInputBindingDescription sceneBinding(0, sizeof(EngineSceneVertex), vk::VertexInputRate::eVertex);
+        const vk::VertexInputBindingDescription sceneBinding(0, sizeof(SceneVertex), vk::VertexInputRate::eVertex);
         const std::array sceneAttributes{
-            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, position)),
-            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, normal)),
-            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(EngineSceneVertex, material)),
-            vk::VertexInputAttributeDescription(3, 0, vk::Format::eR32Uint, offsetof(EngineSceneVertex, part))};
+            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(SceneVertex, position)),
+            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(SceneVertex, normal)),
+            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(SceneVertex, material)),
+            vk::VertexInputAttributeDescription(3, 0, vk::Format::eR32Uint, offsetof(SceneVertex, part))};
         shadowPipeline = createShadowPipeline(
             *vertexShader, *pipelineLayout,
             {{}, 1, &sceneBinding, uint32_t(sceneAttributes.size()), sceneAttributes.data()});
@@ -3684,7 +3734,7 @@ struct VulkanEngineView::Impl {
             if(spareFrames<180) return;
         }
         spareFrames=0;
-        constexpr auto side=EngineScene::VehicleLights::side;
+        constexpr auto side=Scene::VehicleLights::side;
         const auto count=std::min(needed+needed/4,adapter.getProperties().limits.maxImageArrayLayers);
         if(count<needed) throw std::runtime_error("Vehicle shadow layers exceed device limit");
         FleetShadows next;
@@ -3789,7 +3839,7 @@ struct VulkanEngineView::Impl {
         vehicleUniforms.resize(light.vehicles.size()+light.unshadowed.size());
         u.fleet={scene.truck.x,scene.truck.y,0,float(vehicleUniforms.size())};
         prepareFleetShadows(std::max(1u,light.vehicleLayerCount()));
-        const auto writeBeam=[](BeamUniform& out,const EngineScene::ShadowBeam& beam) {
+        const auto writeBeam=[](BeamUniform& out,const Scene::ShadowBeam& beam) {
             const auto p=beam.position;
             // Both the caster and receiver use this exact [0,w] projection.
             // Translate before projecting to avoid subtracting kilometre-scale
@@ -4517,18 +4567,18 @@ struct VulkanEngineView::Impl {
 
     vk::UniquePipeline createSceneryPipeline(const Swapchain* target, ScenePass pass=ScenePass::scenery) const {
         const bool leaves=pass==ScenePass::canopy;
-        using Blade=EngineScene::Leaf;
+        using Blade=Scene::Leaf;
         const auto perVertex=vk::VertexInputRate::eVertex,perInstance=vk::VertexInputRate::eInstance;
         const std::array bindings{
-            vk::VertexInputBindingDescription(0,leaves ? sizeof(Blade) : sizeof(EngineSceneVertex),leaves ? perInstance : perVertex),
-            vk::VertexInputBindingDescription(1,sizeof(EngineScene::Instance),leaves ? perVertex : perInstance)};
+            vk::VertexInputBindingDescription(0,leaves ? sizeof(Blade) : sizeof(SceneVertex),leaves ? perInstance : perVertex),
+            vk::VertexInputBindingDescription(1,sizeof(Scene::Instance),leaves ? perVertex : perInstance)};
         constexpr auto xyz=vk::Format::eR32G32B32Sfloat, xyzw=vk::Format::eR32G32B32A32Sfloat;
         const std::array attributes{
-            vk::VertexInputAttributeDescription(0,0,xyz,leaves ? offsetof(Blade,stem) : offsetof(EngineSceneVertex,position)),
-            vk::VertexInputAttributeDescription(1,0,xyz,leaves ? offsetof(Blade,axis) : offsetof(EngineSceneVertex,normal)),
-            vk::VertexInputAttributeDescription(2,0,xyzw,leaves ? offsetof(Blade,acrossTint) : offsetof(EngineSceneVertex,material)),
-            vk::VertexInputAttributeDescription(3,1,xyzw,offsetof(EngineScene::Instance,positionAngle)),
-            vk::VertexInputAttributeDescription(4,1,xyzw,offsetof(EngineScene::Instance,sizeTint))};
+            vk::VertexInputAttributeDescription(0,0,xyz,leaves ? offsetof(Blade,stem) : offsetof(SceneVertex,position)),
+            vk::VertexInputAttributeDescription(1,0,xyz,leaves ? offsetof(Blade,axis) : offsetof(SceneVertex,normal)),
+            vk::VertexInputAttributeDescription(2,0,xyzw,leaves ? offsetof(Blade,acrossTint) : offsetof(SceneVertex,material)),
+            vk::VertexInputAttributeDescription(3,1,xyzw,offsetof(Scene::Instance,positionAngle)),
+            vk::VertexInputAttributeDescription(4,1,xyzw,offsetof(Scene::Instance,sizeTint))};
         const vk::PipelineVertexInputStateCreateInfo inputs({},uint32_t(bindings.size()),bindings.data(),
                                                             uint32_t(attributes.size()),attributes.data());
         if(!target) return createShadowPipeline(*sceneryShader,*pipelineLayout,inputs,pass);
@@ -4545,18 +4595,18 @@ struct VulkanEngineView::Impl {
         const auto& leaves=scene.fallingLeaves();
         leafCount=scenery.trees_m>0 ? uint32_t(leaves.size()) : 0;
         if(!leafCount) return;
-        const size_t bytes=leafCount*sizeof(EngineScene::Instance);
+        const size_t bytes=leafCount*sizeof(Scene::Instance);
         if(bytes>leafCapacity) {
             leafCapacity=std::max(bytes*2,size_t(4096));
             std::tie(leafBuffer,leafMemory)=hostBuffer(leafCapacity,vk::BufferUsageFlagBits::eVertexBuffer);
         }
-        auto* dst=static_cast<EngineScene::Instance*>(device->mapMemory(*leafMemory,0,bytes));
+        auto* dst=static_cast<Scene::Instance*>(device->mapMemory(*leafMemory,0,bytes));
         std::copy(leaves.begin(),leaves.end(),dst);
         device->unmapMemory(*leafMemory);
     }
 
     static bool trafficCard(size_t i) {
-        return i>=EngineScene::sevenCard && i<=EngineScene::stakeCard;
+        return i>=Scene::sevenCard && i<=Scene::stakeCard;
     }
 
     void uploadTraffic() {
@@ -4582,12 +4632,7 @@ struct VulkanEngineView::Impl {
                     trafficStream.insert(trafficStream.end(),car->wheels.begin(),car->wheels.end());
             }
         };
-        trafficDepth=0;
-        pack(carColour,[&](const auto& car,Vector3 p){
-            if(!car.visible) return false;
-            trafficDepth=std::max(trafficDepth,Vector3DotProduct(Vector3Subtract(p,rayEye),rayForward)+radius);
-            return true;
-        });
+        pack(carColour,[](const auto& car,Vector3){ return car.visible; });
         // Off-screen shadows remain visible. Use the lighter 3D silhouettes
         // even at close range and reject cars outside each shadow volume.
         pack(carBeams,[&](const auto&,Vector3 p) {
@@ -4602,11 +4647,11 @@ struct VulkanEngineView::Impl {
                     Vector3Subtract(p,rayEye),lights.lightDirection,radius);
             });
         for(int i=0;i<cardDesigns;++i) {
-            const auto& cards=scene.instances()[EngineScene::sevenCard+i];
+            const auto& cards=scene.instances()[Scene::sevenCard+i];
             carCards[i]={uint32_t(trafficStream.size()),uint32_t(cards.size())};
             trafficStream.insert(trafficStream.end(),cards.begin(),cards.end());
         }
-        const auto bytes=trafficStream.size()*sizeof(EngineScene::Instance);
+        const auto bytes=trafficStream.size()*sizeof(Scene::Instance);
         if(!bytes) return;
         if(bytes>trafficCapacity) {
             trafficCapacity=std::max<size_t>(32768,2*bytes);
@@ -4622,47 +4667,52 @@ struct VulkanEngineView::Impl {
         const auto sun=scene.getLighting().lightDirection;
         const float slack=4*test_stand::unitsPerMeter;
         constexpr float turnSlack=.05f;
-        const bool sameLights=std::ranges::equal(uploadedLights,rigs,[&](const LightBounds& a,const EngineScene::VehicleLights& b) {
+        const bool sameLights=std::ranges::equal(uploadedLights,rigs,[&](const LightBounds& a,const Scene::VehicleLights& b) {
             return a.radius==b.radius && Vector3DistanceSqr(a.center,b.center)<slack*slack;
         });
-        if (uploadedInstances==scene.instanceRevision() && sameLights &&
-            Vector3DistanceSqr(rayForward,uploadedForward)<=turnSlack*turnSlack &&
-            (sun.z>0)==(uploadedSun.z>0) && (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f)) {
-            return;
+        const bool sameView=Vector3DistanceSqr(rayForward,uploadedForward)<=turnSlack*turnSlack;
+        const bool sameSun=(sun.z>0)==(uploadedSun.z>0) &&
+            (sun.z<=0 || Vector3DistanceSqr(sun,uploadedSun)<.0001f);
+        const bool refreshAll=!sameView || !sameLights || !sameSun || uploadedInstances==~std::uint64_t{};
+        if(!refreshAll && uploadedInstances==scene.instanceRevision()) return;
+        using Instance=Scene::Instance;
+        std::array<size_t,Scene::lodCount> counts{};
+        for(size_t i=0;i<modelSizes.size();++i) if(!trafficCard(i)) {
+            const bool tree=i>=Scene::solidTree && i<Scene::treeCard;
+            counts[i]=scene.instances()[i].size()*(tree ? 6 : 1);
         }
-        uploadedSun=sun;
-        uploadedForward=rayForward;
-        uploadedLights.clear();
-        for(const auto& rig:rigs) uploadedLights.push_back({rig.center,rig.radius});
-        beamInstances.fill(0);
-        nearOnly.fill(0);
-        farOnly.fill(0);
-        sunInstances={};
+        const auto layout=sceneryUpload.revision();
+        const vk::DeviceSize bytes=sceneryUpload.layout(counts)*sizeof(Instance);
+        const bool repack=refreshAll || sceneryUpload.revision()!=layout;
+        const bool buildings=repack || uploadedBuildings!=scene.buildingRevision();
+        const bool vegetation=repack || uploadedVegetation!=scene.vegetationRevision();
+        // Keep the original shadow and turn guard anchors until every
+        // model has been evaluated against the new light and camera pose.
+        if(buildings && vegetation) {
+            uploadedSun=sun;
+            uploadedForward=rayForward;
+            uploadedLights.clear();
+            for(const auto& rig:rigs) uploadedLights.push_back({rig.center,rig.radius});
+        }
+        if(vegetation) for(auto& batch:crowns) batch.trees=0;
         uploadedInstances=scene.instanceRevision();
-        vk::DeviceSize bytes=0;
-        for(size_t i=0;i<modelSizes.size();++i)
-            if(!trafficCard(i)) bytes+=scene.instances()[i].size()*sizeof(EngineScene::Instance);
-        for(auto& batch:crowns) batch.trees=0;
-        if (!bytes) return;
-        const auto crownBegin=bytes;
-        for(int i=0;i<foliage::assets;++i)
-            bytes+=5*scene.instances()[EngineScene::solidTree+i].size()*sizeof(EngineScene::Instance);
-        if (bytes>instanceCapacity) {
-            instanceCapacity=bytes+bytes/2;
-            std::tie(instanceBuffer,instanceMemory)=hostBuffer(instanceCapacity,vk::BufferUsageFlagBits::eVertexBuffer,nullptr,true);
+        uploadedBuildings=scene.buildingRevision();
+        uploadedVegetation=scene.vegetationRevision();
+        if(!bytes) return;
+        if(bytes>instanceCapacity) {
+            std::tie(instanceBuffer,instanceMemory)=hostBuffer(bytes,vk::BufferUsageFlagBits::eVertexBuffer,nullptr,true);
+            instanceCapacity=bytes;
         }
-        auto* dst=static_cast<EngineScene::Instance*>(device->mapMemory(*instanceMemory,0,bytes));
-        auto* const dstBase=dst;
-        auto* nextCrown=dst+crownBegin/sizeof(EngineScene::Instance);
-        const auto addCrowns=[&](size_t i,std::span<const EngineScene::Instance> items) {
-            if(i<EngineScene::solidTree || i>=EngineScene::treeCard) return;
-            auto& batch=crowns[i-EngineScene::solidTree];
+        auto* mapped=static_cast<Instance*>(device->mapMemory(*instanceMemory,0,bytes));
+        const auto addCrowns=[&](size_t i,std::span<const Instance> items,Instance* dst) {
+            if(i<Scene::solidTree || i>=Scene::treeCard) return;
+            auto& batch=crowns[i-Scene::solidTree];
             // The original list still serves every shadow cascade. Reuse
             // the tighter crown selection for the colour pass's wood too.
-            batch.woodStart=uint32_t(nextCrown-dstBase);
-            auto* wood=nextCrown;
-            nextCrown+=items.size();
-            batch.treeOffset=(nextCrown-dstBase)*sizeof(EngineScene::Instance);
+            batch.woodStart=uint32_t(sceneryUpload.first(i)+items.size());
+            auto* wood=dst+items.size();
+            auto* nextCrown=wood+items.size();
+            batch.treeOffset=(batch.woodStart+items.size())*sizeof(Instance);
             const auto required=std::max(beamInstances[i],sunInstances[0][i]);
             for(auto tree:items) {
                 // Preserve both shadow prefixes exactly, even behind the viewer.
@@ -4674,19 +4724,18 @@ struct VulkanEngineView::Impl {
         };
         // Nested prefixes in the ordinary instance buffer: local lights,
         // then near, middle and far sun. Never read back mapped GPU memory.
-        for(size_t i=0;i<modelSizes.size();++i) {
+        const auto pack=[&](size_t i,Instance* dst,std::vector<Instance>& casterScratch) {
             const auto& batch=scene.instances()[i];
-            if(batch.empty() || trafficCard(i)) continue;
-            const bool grass=i>=EngineScene::grassClose;
+            const bool grass=i>=Scene::grassClose;
             // Sweeps pack two end rings, not centre and radii. Include
             // the entire chord and deck width when culling shadow casters.
-            const bool sweep=i==EngineScene::trackBed || i==EngineScene::trackCrossing || EngineScene::bridgeSweep(i);
-            const float sweepBound=(EngineScene::bridgeSweep(i) ? 24.f : 5.f)*test_stand::unitsPerMeter;
+            const bool sweep=i==Scene::trackBed || i==Scene::trackCrossing || Scene::bridgeSweep(i);
+            const float sweepBound=(Scene::bridgeSweep(i) ? 24.f : 5.f)*test_stand::unitsPerMeter;
             // These long-range batches have no shadow prefixes. Write
             // [near only | straddling | far only] once, without reading
             // mapped GPU memory. Only the middle slice needs both draws.
-            if(i==EngineScene::houseCard || i==EngineScene::towerCard ||
-               i==EngineScene::grassFar || i==EngineScene::grassFarEdge) {
+            if(i==Scene::houseCard || i==Scene::towerCard ||
+               i==Scene::grassFar || i==Scene::grassFarEdge) {
                 const float split=partition.split_m*test_stand::unitsPerMeter;
                 auto* front=dst;
                 auto* back=dst+batch.size();
@@ -4709,9 +4758,8 @@ struct VulkanEngineView::Impl {
                 nearOnly[i]=uint32_t(front-dst);
                 farOnly[i]=uint32_t(dst+batch.size()-back);
                 std::copy(casterScratch.begin(),casterScratch.end(),front);
-                dst+=batch.size();
                 batchDistances[i]={0,std::numeric_limits<float>::max()};
-                continue;
+                return;
             }
             // Bound whole draws at upload time, not each frame. Conservative
             // spheres cover camera-facing cards and the selection cache slack.
@@ -4723,25 +4771,25 @@ struct VulkanEngineView::Impl {
                 closest=std::min(closest,d2);
                 farthest=std::max(farthest,d2);
                 if(sweep) extent=sweepBound;
-                else if(i==EngineScene::signPost || i==EngineScene::signCard) extent=5*test_stand::unitsPerMeter;
+                else if(i==Scene::signPost || i==Scene::signCard) extent=5*test_stand::unitsPerMeter;
                 else if(grass) extent=std::max(extent,32*test_stand::unitsPerMeter+
                     std::max({std::abs(s.y-z),std::abs(s.z-z),std::abs(s.w-z)}));
                 else extent=std::max(extent,2*(std::abs(s.x)+std::abs(s.y)+std::abs(s.z)));
             }
             batchDistances[i]={std::sqrt(closest)-extent-slack,std::sqrt(farthest)+extent+slack};
-            const bool local=!uploadedLights.empty() && i!=EngineScene::treeCard;
+            const bool local=!uploadedLights.empty() && i!=Scene::treeCard;
             // Grass receives light and shadows in the colour pass only.
             // Leave all its beam and cascade counts at zero, even nearby.
-            if(grass || i==EngineScene::leafQuad || (sun.z<=0 && !local) || i==EngineScene::roadStripe ||
-               (i>=EngineScene::deckCard && i<=EngineScene::steelCard) || i==EngineScene::crossingCard ||
-               (i>=EngineScene::signPost && i<=EngineScene::saloonCard)) {
-                addCrowns(i,batch);
-                dst=std::copy(batch.begin(),batch.end(),dst);
-                continue;
+            if(grass || i==Scene::leafQuad || (sun.z<=0 && !local) || i==Scene::roadStripe ||
+               (i>=Scene::deckCard && i<=Scene::steelCard) || i==Scene::crossingCard ||
+               (i>=Scene::signPost && i<=Scene::saloonCard)) {
+                addCrowns(i,batch,dst);
+                std::copy(batch.begin(),batch.end(),dst);
+                return;
             }
             // Distant cards never cast into a local shadow cascade. Copy
             // them straight into the same instance buffer after its prefix.
-            const auto casterEnd=i==EngineScene::treeCard ? batch.begin()+scene.shadowCardCount() : batch.end();
+            const auto casterEnd=i==Scene::treeCard ? batch.begin()+scene.shadowCardCount() : batch.end();
             casterScratch.assign(batch.begin(),casterEnd);
             const auto first=casterScratch.begin();
             auto end=casterScratch.end();
@@ -4768,9 +4816,36 @@ struct VulkanEngineView::Impl {
                 });
                 sunInstances[j][i]=uint32_t(end-first);
             }
-            addCrowns(i,casterScratch);
+            addCrowns(i,casterScratch,dst);
             dst=std::copy(first,casterScratch.end(),dst);
-            dst=std::copy(casterEnd,batch.end(),dst);
+            std::copy(casterEnd,batch.end(),dst);
+        };
+        const auto upload=[&](SceneryScratch& scratch,size_t begin,size_t end) {
+            for(size_t i=begin;i<end;++i) {
+                beamInstances[i]=nearOnly[i]=farOnly[i]=0;
+                for(auto& level:sunInstances) level[i]=0;
+                if(!counts[i]) continue;
+                if(scratch.packed.size()<counts[i]) scratch.packed.resize(counts[i]);
+                pack(i,scratch.packed.data(),scratch.casters);
+                sceneryUpload.write(i,{scratch.packed.data(),counts[i]},mapped);
+            }
+        };
+        try {
+            const auto furniture=[&] {
+                upload(sceneryScratch[2],Scene::bridgeDeck,Scene::sevenCard);
+            };
+            if(!buildings && !vegetation) furniture();
+            else scene.prepareScenery([&] {
+                if(buildings) upload(sceneryScratch[0],Scene::detailedHouse,Scene::solidTree);
+            },[&] {
+                if(!vegetation) return;
+                upload(sceneryScratch[1],Scene::solidTree,Scene::bridgeDeck);
+                upload(sceneryScratch[1],Scene::grassClose,Scene::lodCount);
+            },furniture);
+        } catch(...) {
+            device->unmapMemory(*instanceMemory);
+            uploadedInstances=~std::uint64_t{};
+            throw;
         }
         device->unmapMemory(*instanceMemory);
     }
@@ -4780,10 +4855,10 @@ struct VulkanEngineView::Impl {
         if(!casters) {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->sceneryPipeline);
             for(int i=0;i<cardDesigns;++i) if(carCards[i].count) {
-                const auto k=EngineScene::sevenCard+i;
+                const auto k=Scene::sevenCard+i;
                 command->drawIndexed(modelSizes[k],carCards[i].count,modelStarts[k],0,carCards[i].first);
             }
-            if(trafficDepth<from) return;
+            if(from>0) return; // Far traffic consists entirely of cards.
         }
         if(scene.trafficInstances().empty()) return;
         command->bindPipeline(vk::PipelineBindPoint::eGraphics,
@@ -4811,35 +4886,34 @@ struct VulkanEngineView::Impl {
         if(!trafficStream.empty()) drawTraffic(casters,lod,from);
         if(!instanceBuffer) return;
         command->bindVertexBuffers(1,*instanceBuffer,vk::DeviceSize(0));
-        uint32_t instance=0;
         vk::Pipeline bound{};
         for (std::size_t i=0;i<modelSizes.size();++i) {
-            if(trafficCard(i)) continue;
+            if(trafficCard(i) || (from>0 && !Scene::farBillboard(i))) continue;
             const auto count=uint32_t(scene.instances()[i].size());
             const auto skip=!casters && from>0 ? nearOnly[i] : 0u;
             const auto excluded=skip+(from>0 ? 0u : farOnly[i]);
             if(excluded>count || (casters && (*casters)[i]>count))
                 throw std::runtime_error("Invalid scenery draw range for model "+std::to_string(i));
             auto visible=casters ? (*casters)[i] : count-excluded;
-            if(i>=EngineScene::bridgeDeck && i<=EngineScene::signCard &&
-               (showingRoutes() || i<=EngineScene::trackCrossing)) visible=0;
-            auto first=instance+skip;
-            if(!casters && i>=EngineScene::solidTree && i<EngineScene::treeCard) {
-                const auto& batch=crowns[i-EngineScene::solidTree];
+            if(i>=Scene::bridgeDeck && i<=Scene::signCard &&
+               (showingRoutes() || i<=Scene::trackCrossing)) visible=0;
+            auto first=uint32_t(sceneryUpload.first(i))+skip;
+            if(!casters && i>=Scene::solidTree && i<Scene::treeCard) {
+                const auto& batch=crowns[i-Scene::solidTree];
                 first=batch.woodStart;
                 visible=batch.trees;
             }
             auto model=i;
-            if(casters && !celestial && i==EngineScene::treeCard) model=EngineScene::shadowTree;
+            if(casters && !celestial && i==Scene::treeCard) model=Scene::shadowTree;
             if(lod>0) {
-                if(i>=EngineScene::solidTree && i<EngineScene::treeCard) model=EngineScene::treeCard;
+                if(i>=Scene::solidTree && i<Scene::treeCard) model=Scene::treeCard;
             }
             if (visible && (casters || (batchDistances[i].y>=from && batchDistances[i].x<=to))) {
                 // The two-sided cutout pipeline serves instanced branches,
                 // loose leaves and directional cards.
-                const bool plant=(model>=EngineScene::solidTree && model<=EngineScene::treeCard) ||
-                                 model==EngineScene::leafQuad;
-                const bool grass=model>=EngineScene::grassClose;
+                const bool plant=(model>=Scene::solidTree && model<=Scene::treeCard) ||
+                                 model==Scene::leafQuad;
+                const bool grass=model>=Scene::grassClose;
                 const auto pipeline=casters ? (plant ? *plantShadowPipeline : *sceneryShadowPipeline)
                                             : (plant ? *frame->treeCardPipeline : grass ? *frame->grassPipeline : *frame->sceneryPipeline);
                 if(bound!=pipeline) {
@@ -4848,14 +4922,13 @@ struct VulkanEngineView::Impl {
                 }
                 command->drawIndexed(modelSizes[model],visible,modelStarts[model],0,first);
             }
-            instance+=count;
         }
         // Coarser sun cascades already draw the complete light-facing
         // tree card. Near and local shadows use the same individual blades.
-        if(lod==0) {
+        if(lod==0 && from==0) {
             for(size_t id=0;id<crowns.size();++id) {
                 const auto& batch=crowns[id];
-                const size_t model=EngineScene::solidTree+id;
+                const size_t model=Scene::solidTree+id;
                 const uint32_t trees=casters ? (*casters)[model] : batch.trees;
                 if(!trees || !batch.retained) continue;
                 if(trees>batch.trees || batch.retained>batch.blades)
@@ -4878,7 +4951,7 @@ struct VulkanEngineView::Impl {
             command->bindVertexBuffers(0,*modelBuffer,vk::DeviceSize(0));
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->treeCardPipeline);
             command->bindVertexBuffers(1,*leafBuffer,vk::DeviceSize(0));
-            command->drawIndexed(modelSizes[EngineScene::leafQuad],leafCount,modelStarts[EngineScene::leafQuad],0,0);
+            command->drawIndexed(modelSizes[Scene::leafQuad],leafCount,modelStarts[Scene::leafQuad],0,0);
         }
     }
 
@@ -4900,12 +4973,12 @@ struct VulkanEngineView::Impl {
     vk::UniquePipeline createScenePipeline(const Swapchain& target, vk::ShaderModule fragment, SceneBlend mode,
                                            vk::RenderPass renderPass, vk::PipelineLayout layout, uint32_t subpass = 0,
                                            ScenePass pass = ScenePass::general) const {
-        const vk::VertexInputBindingDescription binding(0, sizeof(EngineSceneVertex), vk::VertexInputRate::eVertex);
+        const vk::VertexInputBindingDescription binding(0, sizeof(SceneVertex), vk::VertexInputRate::eVertex);
         const std::array attribute{
-            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, position)),
-            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, normal)),
-            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(EngineSceneVertex, material)),
-            vk::VertexInputAttributeDescription(3, 0, vk::Format::eR32Uint, offsetof(EngineSceneVertex, part))};
+            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(SceneVertex, position)),
+            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(SceneVertex, normal)),
+            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(SceneVertex, material)),
+            vk::VertexInputAttributeDescription(3, 0, vk::Format::eR32Uint, offsetof(SceneVertex, part))};
         const vk::PipelineVertexInputStateCreateInfo inputs({}, 1, &binding, uint32_t(attribute.size()), attribute.data());
         return createPipeline(target, renderPass, *vertexShader, fragment, layout, inputs, vk::CullModeFlagBits::eBack,
                               mode != SceneBlend::alphaLayer, mode, subpass, pass);
@@ -4917,12 +4990,12 @@ struct VulkanEngineView::Impl {
         const std::array shaderStages{
             vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eVertex, *propellerVertexShader, "main"),
             vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eFragment, *propellerFragmentShader, "main")};
-        const vk::VertexInputBindingDescription binding(0, sizeof(EngineSceneVertex), vk::VertexInputRate::eVertex);
+        const vk::VertexInputBindingDescription binding(0, sizeof(SceneVertex), vk::VertexInputRate::eVertex);
         const std::array attribute{
-            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, position)),
-            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(EngineSceneVertex, normal)),
-            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(EngineSceneVertex, material)),
-            vk::VertexInputAttributeDescription(3, 0, vk::Format::eR32Uint, offsetof(EngineSceneVertex, part))};
+            vk::VertexInputAttributeDescription(0, 0, vk::Format::eR32G32B32Sfloat, offsetof(SceneVertex, position)),
+            vk::VertexInputAttributeDescription(1, 0, vk::Format::eR32G32B32Sfloat, offsetof(SceneVertex, normal)),
+            vk::VertexInputAttributeDescription(2, 0, vk::Format::eR32G32B32A32Sfloat, offsetof(SceneVertex, material)),
+            vk::VertexInputAttributeDescription(3, 0, vk::Format::eR32Uint, offsetof(SceneVertex, part))};
         const vk::PipelineVertexInputStateCreateInfo inputs({}, 1, &binding, uint32_t(attribute.size()), attribute.data());
         const vk::PipelineInputAssemblyStateCreateInfo triangles({}, vk::PrimitiveTopology::eTriangleList);
         const vk::Viewport viewport(0, 0, float(target.extent.width), float(target.extent.height), partition.boundary, 1);
@@ -4965,7 +5038,7 @@ struct VulkanEngineView::Impl {
 
     // Only the pose depends on the mount. Resolve it before building the
     // scene so its LOD tests see the same eye as the GPU, even mid-glide.
-    void positionCamera(const EngineSceneState<float>& state,const hangar::Hall& hall) {
+    void positionCamera(const SceneState<float>& state,const hangar::Hall& hall) {
         constexpr float units=test_stand::unitsPerMeter;
         rayAspect=float(frame->extent.width)/frame->extent.height;
         if(freeCamera) {
@@ -5135,7 +5208,7 @@ struct VulkanEngineView::Impl {
         }
     }
 
-    void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data, CFD_simulation* airflow) {
+    void draw(const SceneState<float>& state, GUI& gui, const DashboardData& data, CFD_simulation* airflow) {
         const bool timing=gui.frameMonitor.debug;
         const auto start=timing ? glfwGetTime() : 0.;
         canUndo = data.canUndo;
@@ -5156,7 +5229,7 @@ struct VulkanEngineView::Impl {
             if (!havePreviousState) {
                 // Establish the workshop only on entry. The small bench sits
                 // lower, so a shallower angle keeps the console in frame.
-                if (viewModel == EngineSceneModel::singleTwoStroke) elevation = 0.30f;
+                if (viewModel == SceneModel::singleTwoStroke) elevation = 0.30f;
                 zoom = std::max(5.7f, stand.cameraDistance_m + 1.5f) * test_stand::unitsPerMeter;
             } else {
                 zoom = anchorZoom(anchor);
@@ -5184,6 +5257,7 @@ struct VulkanEngineView::Impl {
         positionCamera(state,hall);
         auto ranges=scenery;
         ranges.quality=adaptiveRange.quality();
+        ranges.limitMeshes(partition.split_m);
         scene.setObjectRanges(ranges);
         scene.setObserver(planetMode ? Vector3{} : rayEye,freeCamera,arrival ? std::nullopt : preloadTarget());
         if(arrival) {
@@ -5199,9 +5273,9 @@ struct VulkanEngineView::Impl {
         scene.setTrafficView(Vector3Normalize(freeCamera ? freeForward : Vector3Subtract(target,rayEye)),
                              1.f/std::hypot(1.f,diagonal));
         const auto positioned=timing ? glfwGetTime() : 0.;
-        EngineScene::BuildTimes stages;
+        Scene::BuildTimes stages;
         double railwayDrawMs=0;
-        EngineScene::WorkshopDraw workshopDraw;
+        Scene::WorkshopDraw workshopDraw;
         {
             const auto candidate=scene.routeCandidate();
             const auto cached=routeBuffers.find(candidate.get());
@@ -5288,7 +5362,7 @@ struct VulkanEngineView::Impl {
                 return angle - float(seconds) * (speed + 0.5f * (previousSpeed - speed) * f);
             };
             // Only the kinematic inputs are needed; the editor's graph and fluid snapshots are not sampled.
-            EngineSceneState<float> moment;
+            SceneState<float> moment;
             moment.model = state.model;
             moment.layout = state.layout;
             moment.supercharger = state.supercharger;
@@ -5343,7 +5417,7 @@ struct VulkanEngineView::Impl {
         if(!planetMode) scene.selectScenery(rayEye,ranges,&viewProjection);
         const auto streamStart=timing ? glfwGetTime() : 0.;
         buildPanels(data,gui);
-        constexpr auto stride=sizeof(EngineSceneVertex);
+        constexpr auto stride=sizeof(SceneVertex);
         static_assert(stride%sizeof(uint32_t)==0);
         const auto indexStart=(vertices.size()+moving.size())*stride;
         const auto indices=workshopDraw.exhaustIndices;
@@ -5356,8 +5430,20 @@ struct VulkanEngineView::Impl {
         const vk::DeviceSize spare=bytes<=vertexBegin ? 0 : vertexEnd;
         const bool early=bytes && bytes<=vertexCapacity-spare;
         const vk::DeviceSize vertexOffset=early ? spare : 0;
-        if(early && sortedStart)
-            std::memcpy(vertexMapped+vertexOffset,vertices.data(),sortedStart*stride);
+        // The large workshop stream can copy while we prepare the UI,
+        // scenery and glass order. Only use the spare range before the
+        // fence. A growing buffer must be remapped before starting a copy.
+        std::future<void> vertexCopy;
+        const auto copyOpaque=[&] {
+            const auto length=sortedStart*stride;
+            if(!length) return;
+            auto* dst=vertexMapped+vertexOffset;
+            if(length<8*1024*1024) std::memcpy(dst,vertices.data(),length);
+            else vertexCopy=std::async(std::launch::async,[dst,src=vertices.data(),length] {
+                std::memcpy(dst,src,length);
+            });
+        };
+        if(early) copyOpaque();
         const auto waitStart=timing ? glfwGetTime() : 0.;
         if(compareViews && timing)
             std::fprintf(stderr,"[stream-ms] %.4f %zu %d\n",1000*(waitStart-streamStart),bytes,int(early));
@@ -5394,6 +5480,10 @@ struct VulkanEngineView::Impl {
         }
         if (acquisition != vk::Result::eSuboptimalKHR) {
             check(acquisition, "Acquire Vulkan swapchain image");
+        }
+        if(bytes && !early) {
+            ensureVertexCapacity(bytes);
+            copyOpaque();
         }
 
         const auto& grassWeather=scene.getWeather();
@@ -5679,9 +5769,8 @@ struct VulkanEngineView::Impl {
         // Away from the dock in clear weather only the cached terrain may
         // remain. Vulkan does not permit a zero-length memory mapping.
         if (bytes) {
-            ensureVertexCapacity(bytes);
+            if(vertexCopy.valid()) vertexCopy.get();
             auto* vertexData=vertexMapped+vertexOffset;
-            if (!early && sortedStart) std::memcpy(vertexData, vertices.data(), sortedStart * stride);
             auto* glassData = vertexData + sortedStart * stride;
             for (const auto& entry : glassDrawOrder) {
                 std::memcpy(glassData, vertices.data() + entry.second, 3 * stride);
@@ -5696,6 +5785,7 @@ struct VulkanEngineView::Impl {
             std::memcpy(device->mapMemory(*momentMemory, 0, momentBytes), moments.data(), momentBytes);
             device->unmapMemory(*momentMemory);
         }
+        if(workshopDraw.skin.valid()) workshopDraw.skin.get();
         const auto& characterVertices = scene.getCharacterVertices();
         const auto* model = scene.getCharacterModel();
         const bool drawCharacter = scene.workshopDetailed() && characterReady && model
@@ -5766,13 +5856,7 @@ struct VulkanEngineView::Impl {
         command->beginRenderPass({*shadowRenderPass, *shadowFramebuffer, {{0, 0}, {shadowMapSize, shadowHeight}}, 1,
                                   &shadowClear},
                                  vk::SubpassContents::eInline);
-        std::optional<route_draw::ClipVolume> routeClip;
-        const auto clipRoutes=[&](const CameraPush& view) {
-            routeClip.emplace(view.viewProjection,view.eye.w>0 ? Vector3{} :
-                              Vector3{view.eye.x,view.eye.y,view.eye.z});
-        };
         const auto shadowView=[&](float x,float y,float side,const CameraPush& view) {
-            clipRoutes(view);
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*shadowPipeline);
             command->setViewport(0,vk::Viewport{x,y,side,side,0,1});
             command->setScissor(0,vk::Rect2D{{int32_t(x),int32_t(y)},{uint32_t(side),uint32_t(side)}});
@@ -5809,16 +5893,16 @@ struct VulkanEngineView::Impl {
             drawWithHall(casterStart,dustStart);
             shadowCharacter(lampCamera);
         }
-        // The planet overview can issue a near pass without a local clip.
-        if(!routeClip) routeClip.emplace(camera.viewProjection);
         bool drewRoutes=false;
-        const auto drawGround=[&](uint32_t first,uint32_t count,bool surface=false,bool nearField=false) {
+        const auto drawGround=[&](const CameraPush& view,uint32_t first,uint32_t count,bool surface=false,bool nearField=false) {
             if(surface && markPass)
                 markPass(*command,&passNames[nearField ? 8 : 10]);
             // Strict depth compares keep the first fragment on a tie.
             // Give the thin road priority even on fixed-point depth buffers,
             // without projecting a second water instance onto it.
-            if(!routeBuffers.empty() && !showingRoutes() && !routeFrames.terrainOnly()) {
+            // The far colour pass uses terrain paint for roads and railways.
+            if((!surface || nearField) && !routeBuffers.empty() && !showingRoutes() && !routeFrames.terrainOnly()) {
+                const route_draw::RouteFrustum frustum(view.viewProjection,view.eye);
                 uint32_t layer=0;
                 for(const auto& item:visibleRoutes) {
                     const auto id=layer++;
@@ -5829,23 +5913,22 @@ struct VulkanEngineView::Impl {
                     const double dy=item->centre.y*test_stand::unitsPerMeter-rayEye.y;
                     if(id && std::hypot(dx,dy)>scene.terrainRadius()+2*item->radius*test_stand::unitsPerMeter) continue;
                     if(surface && nearField) drewRoutes=true;
-                    const auto& slice=*draw.slice;
-                    bool bound=false;
-                    auto bind=[&] {
-                        if(!bound) command->bindVertexBuffers(0,*entry.buffer,vk::DeviceSize(0));
+                    bool bound=false,prisms=false;
+                    const auto bind=[&] {
+                        if(bound) return;
+                        command->bindVertexBuffers(0,*entry.buffer,vk::DeviceSize(0));
+                        command->bindIndexBuffer(*entry.buffer,draw.indexOffset(),vk::IndexType::eUint32);
                         bound=true;
                     };
-                    slice.pavement.visit(*routeClip,[&](uint32_t start,uint32_t size){
-                        if(!bound) command->bindIndexBuffer(*entry.buffer,draw.indexOffset(),vk::IndexType::eUint32);
+                    draw.slice->pavement.visible(frustum,[&](uint32_t start,uint32_t size) {
                         bind();
                         command->drawIndexed(size,1,start,0,id+1);
                     });
-                    slice.decoration.visit(*routeClip,[&](uint32_t start,uint32_t size){
+                    draw.slice->trim.visible(frustum,[&](uint32_t start,uint32_t size) {
                         bind();
                         command->draw(size,1,uint32_t(draw.vertexCount())+start,id+1);
                     });
-                    bool prisms=false;
-                    slice.members.visit(*routeClip,[&](uint32_t start,uint32_t size){
+                    draw.slice->structures.visible(frustum,[&](uint32_t start,uint32_t size) {
                         if(!prisms) {
                             command->bindPipeline(vk::PipelineBindPoint::eGraphics,
                                 surface?*frame->prismPipeline:*prismShadowPipeline);
@@ -5854,7 +5937,9 @@ struct VulkanEngineView::Impl {
                         }
                         command->draw(36,size,36*(id+1),start);
                     });
-                    if(prisms) command->bindPipeline(vk::PipelineBindPoint::eGraphics,surface?*frame->pipeline:*shadowPipeline);
+                    if(prisms) {
+                        command->bindPipeline(vk::PipelineBindPoint::eGraphics,surface?*frame->pipeline:*shadowPipeline);
+                    }
                 }
             }
             // The colour pass can project water independently; only the
@@ -5875,13 +5960,13 @@ struct VulkanEngineView::Impl {
                 command->drawIndexed(count,instances,first,0,firstInstance);
             }
         };
-        const auto shadowGround=[&](float y,float reach) {
-            if(const auto [row,count]=scene.shadowTerrain(y,reach); count) drawGround(row,count);
+        const auto shadowGround=[&](const CameraPush& view,float y,float reach) {
+            if(const auto [row,count]=scene.shadowTerrain(y,reach); count) drawGround(view,row,count);
         };
         const auto drawVehicles=[&](size_t first,size_t count) {
             command->draw(uint32_t(count),1,uint32_t(first),0);
         };
-        const auto drawBeam=[&](const EngineScene::ShadowBeam& beam,const BeamUniform& u) {
+        const auto drawBeam=[&](const Scene::ShadowBeam& beam,const BeamUniform& u) {
             // Negative eye.w selects light-relative vertices in the three caster shaders.
             const CameraPush view{u.viewProjection,{u.position.x,u.position.y,u.position.z,-1},camera.grassWind};
             shadowView(u.tile.x,u.tile.y,u.tile.z,view);
@@ -5911,7 +5996,7 @@ struct VulkanEngineView::Impl {
                 const auto stop=engine ? dustStart : propellerStart;
                 drawWithHall(begin,stop);
             }
-            shadowGround(p.y,beam.reach);
+            shadowGround(view,p.y,beam.reach);
             drawScenery(&beamInstances);
             if(nearHall && drawCharacter) {
                 const auto feet=scene.getEngineerFeet_m();
@@ -5943,7 +6028,7 @@ struct VulkanEngineView::Impl {
             const bool detailed=i==0 && scene.workshopDetailed() && casts({},12*unit);
             if(detailed && boatStart) command->draw(boatStart,1,0,0);
             if(detailed && dustStart>propellerStart) command->draw(dustStart-propellerStart,1,propellerStart,0);
-            shadowGround(rayEye.y,level.radius+std::abs(lights.lightDirection.y)*level.halfDepth());
+            shadowGround(view,rayEye.y,level.radius+std::abs(lights.lightDirection.y)*level.halfDepth());
             drawScenery(&sunInstances[i],i);
             if(detailed) shadowCharacter(view);
         }
@@ -5954,7 +6039,7 @@ struct VulkanEngineView::Impl {
             const auto layer=rig.layer();
             if(!i || layer!=lights.vehicles[i-1].layer()) {
                 if(i) command->endRenderPass();
-                constexpr auto side=EngineScene::VehicleLights::side;
+                constexpr auto side=Scene::VehicleLights::side;
                 command->beginRenderPass({*shadowRenderPass,*fleetShadows.targets[layer],{{0,0},{side,side}},1,
                                           &shadowClear},vk::SubpassContents::eInline);
             }
@@ -5975,9 +6060,9 @@ struct VulkanEngineView::Impl {
                 view.eye.w=0;
                 view.viewProjection=MatrixToFloatV(scene_depth::eyeRelative(
                     viewProjection,far ? split : cameraNear,far ? cameraFar : split));
-                clipRoutes(view);
             }
             command->pushConstants(layout,cameraStages,0,sizeof(view),&view);
+            return view;
         };
         const float tangent=std::tan(halfFov);
         const float nearReach=split*std::sqrt(1+tangent*tangent*(1+rayAspect*rayAspect));
@@ -5989,24 +6074,21 @@ struct VulkanEngineView::Impl {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics,*frame->pipeline);
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics,*pipelineLayout,0,lightingSet,{});
             command->bindVertexBuffers(0,*vertexBuffer,vertexOffset);
-            setRange(*pipelineLayout,far,!planetMode);
-            if(far && scene.workshopDetailed() && Vector3Length(rayEye)+60*test_stand::unitsPerMeter<split) {
-                // A distant workshop shell can straddle the depth split.
-                const auto first=uint32_t(scene.boatCasterStart());
-                const auto end=std::max(scene.vehicleCasterStart(),scene.vehicleCasterEnd());
-                command->draw(uint32_t(end)-first,1,first,0);
-            } else if(!planetMode) drawWithHall(0,blurring ? propellerStart+solidRotor : meshCount);
-            if(railwayFlight && !planetMode) {
-                const auto before=timing?glfwGetTime():0.;
-                railwayBuffers->draw(*command,*railwayFlight);
-                command->bindVertexBuffers(0,*vertexBuffer,vertexOffset);
-                if(timing) railwayDrawMs+=1000*(glfwGetTime()-before);
+            const auto view=setRange(*pipelineLayout,far,!planetMode);
+            if(!far && !planetMode) {
+                drawWithHall(0,blurring ? propellerStart+solidRotor : meshCount);
+                if(railwayFlight) {
+                    const auto before=timing?glfwGetTime():0.;
+                    railwayBuffers->draw(*command,*railwayFlight);
+                    command->bindVertexBuffers(0,*vertexBuffer,vertexOffset);
+                    if(timing) railwayDrawMs+=1000*(glfwGetTime()-before);
+                }
+                if(dustStart>meshCount) command->draw(dustStart-meshCount,1,meshCount,0);
             }
-            if(dustStart>meshCount) command->draw(dustStart-meshCount,1,meshCount,0);
             if(!far && markPass) markPass(*command,&passNames[7]);
             if(!planetMode && !terrain.empty()) {
-                if(far) drawGround(0,uint32_t(terrainIndices.empty()?terrain.size():terrainIndices.size()),true);
-                else if(const auto [row,count]=scene.shadowTerrain(rayEye.y,nearReach); count) drawGround(row,count,true,true);
+                if(far) drawGround(view,0,uint32_t(terrainIndices.empty()?terrain.size():terrainIndices.size()),true);
+                else if(const auto [row,count]=scene.shadowTerrain(rayEye.y,nearReach); count) drawGround(view,row,count,true,true);
             }
             if(!far) timestamp(4);
             if(markPass) markPass(*command,&passNames[far ? 13 : 12]);
@@ -6039,10 +6121,6 @@ struct VulkanEngineView::Impl {
             command->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *glassPipelineLayout, 0, glassSets, {});
             command->bindVertexBuffers(0, *vertexBuffer, vertexOffset);
             command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->glassPipeline);
-            if(!planetMode) {
-                setRange(*glassPipelineLayout,true);
-                command->draw(glassCount,1,glassStart,0);
-            }
             setRange(*glassPipelineLayout,false);
             command->draw(glassCount, 1, glassStart, 0);
             if (blurring) {
@@ -6152,23 +6230,15 @@ struct VulkanEngineView::Impl {
         }
         if (glassStart > dustStart) {
             command->bindPipeline(vk::PipelineBindPoint::eGraphics, *frame->presentDustPipeline);
-            const auto drawParticles=[&] {
-                uint32_t first=dustStart;
-                if(!indices.empty()) {
-                    const auto plume=uint32_t(workshopDraw.exhaustFirst);
-                    if(plume>first) command->draw(plume-first,1,first,0);
-                    command->bindIndexBuffer(*vertexBuffer,vertexOffset+indexStart,vk::IndexType::eUint32);
-                    command->drawIndexed(uint32_t(indices.size()),1,0,int32_t(plume),0);
-                    first=plume+uint32_t(workshopDraw.exhaustCount);
-                }
-                if(glassStart>first) command->draw(glassStart-first,1,first,0);
-            };
-            if(!planetMode) {
-                setRange(*pipelineLayout,true);
-                drawParticles();
-                setRange(*pipelineLayout,false);
+            uint32_t first=dustStart;
+            if(!indices.empty()) {
+                const auto plume=uint32_t(workshopDraw.exhaustFirst);
+                if(plume>first) command->draw(plume-first,1,first,0);
+                command->bindIndexBuffer(*vertexBuffer,vertexOffset+indexStart,vk::IndexType::eUint32);
+                command->drawIndexed(uint32_t(indices.size()),1,0,int32_t(plume),0);
+                first=plume+uint32_t(workshopDraw.exhaustCount);
             }
-            drawParticles();
+            if(glassStart>first) command->draw(glassStart-first,1,first,0);
         }
         const auto chromeTransform=canvasProjection(chromeWidth,chromeHeight);
         auto chromePipeline = *frame->chromePipeline;
@@ -6299,9 +6369,9 @@ struct VulkanEngineView::Impl {
                              std::min(ranges.buildingTransition(),ranges.buildingReach()),
                              std::min(ranges.buildingReach(),scene.buildingRadiusLimit()/test_stand::unitsPerMeter));
                 if(frameCosts.drivingFrames)
-                    std::fprintf(stderr,"[truck] simulation %.2f ms mean, %.2f ms peak, %.2f ms deferred, %.3f s skipped\n",
+                    std::fprintf(stderr,"[truck] simulation %.2f ms mean, %.2f ms peak, %.2f ms deferred, %.3f s skipped | %.1f km/h, %.0f rpm\n",
                         frameCosts.drivingMs/frameCosts.drivingFrames,frameCosts.peakDrivingMs,
-                        drivingClock.deferred*1000,drivingClock.skipped_s);
+                        drivingClock.deferred*1000,drivingClock.skipped_s,scene.truck.speed*3.6f,scene.truck.rpm);
                 if(!planetMode && !scene.roadTraffic().empty()) {
                     uint32_t close=0,road=0,cards=0;
                     uint64_t triangles=0;
@@ -6313,14 +6383,14 @@ struct VulkanEngineView::Impl {
                     for(const auto& batch:carCards) cards+=batch.count;
                     std::fprintf(stderr,"[traffic] %zu residents | 3D colour: %u close, %u road, %llu triangles | %u cards | %zu instance bytes incl. shadows\n",
                         scene.roadTraffic().size(),close,road,static_cast<unsigned long long>(triangles),
-                        cards,trafficStream.size()*sizeof(EngineScene::Instance));
+                        cards,trafficStream.size()*sizeof(Scene::Instance));
                 }
                 if(frameCosts.samples) {
                     auto ms=frameCosts.gpuMs;
                     for(auto& cost:ms) cost/=frameCosts.samples;
                     const auto& groups=scene.instances();
                     uint64_t grass=0;
-                    for(size_t i=EngineScene::grassClose;i<groups.size();++i)
+                    for(size_t i=Scene::grassClose;i<groups.size();++i)
                         grass+=groups[i].size()*modelSizes[i]/3;
                     std::fprintf(stderr,"[gpu] Forward+ %.2f ms (%zu lights, %zu mask bytes) | shadow %.2f far %.2f near %.2f scenery %.2f post %.2f ms | grass %llu triangles | scene %u vertices\n",
                         ms[0],localLights.size(),lighting.clusters.grid.bytes(),ms[1],ms[2],ms[3],ms[4],ms[5],static_cast<unsigned long long>(grass),total);
@@ -6332,16 +6402,16 @@ struct VulkanEngineView::Impl {
             || (presentation == vk::Result::eSuccess && acquisition == vk::Result::eSuboptimalKHR)) {
             resize(width, height);
         } else {
-            check(presentation, "Present Vulkan engine view");
+            check(presentation, "Present Vulkan view");
         }
     }
 };
 
-VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt,
+VulkanView::VulkanView(const std::filesystem::path& avatarPath, std::optional<bool> clothSkirt,
                                    const std::filesystem::path& boatEngine, bool engineBaseline,
                                    bool scriptedDriving, bool visibleBenchmark)
     : display(std::make_unique<Display>(engineBaseline && !visibleBenchmark)),
-      worldScene(std::make_unique<EngineScene>(avatarPath,clothSkirt)),
+      worldScene(std::make_unique<Scene>(avatarPath,clothSkirt)),
       impl(std::make_unique<Impl>(*display,*worldScene, engineBaseline)) {
     impl->scriptedDriving=scriptedDriving;
     if (engineBaseline) {
@@ -6388,8 +6458,8 @@ VulkanEngineView::VulkanEngineView(const std::filesystem::path& avatarPath, std:
         impl->scene.truck.install(impl->truckDrawing);
     }
 }
-VulkanEngineView::~VulkanEngineView() = default;
-void VulkanEngineView::testLiveTruckEntry(bool exerciseRecovery) {
+VulkanView::~VulkanView() = default;
+void VulkanView::testLiveTruckEntry(bool exerciseRecovery) {
     if (!impl->engineBaseline || !impl->scene.truck.roadDrive())
         throw std::logic_error("Live entry check requires a scripted predictive T4");
     impl->liveEntry=true;
@@ -6397,9 +6467,9 @@ void VulkanEngineView::testLiveTruckEntry(bool exerciseRecovery) {
     impl->injectStartup=exerciseRecovery && std::getenv("ENGINE_TEST_STARTUP_FAULT")!=nullptr;
     exerciseDeviceLoss=exerciseRecovery;
 }
-std::uint64_t VulkanEngineView::presentedFrames() const { return impl->presentedFrames; }
-void VulkanEngineView::resetComparisonCameraClock() { impl->baselineTime=0; }
-VulkanEngineView::BaselineFrame VulkanEngineView::baselineFrame() const {
+std::uint64_t VulkanView::presentedFrames() const { return impl->presentedFrames; }
+void VulkanView::resetComparisonCameraClock() { impl->baselineTime=0; }
+VulkanView::BaselineFrame VulkanView::baselineFrame() const {
     const auto& t=impl->scene.truck;
     const auto* drive=t.roadDrive();
     const double seconds=drive ? std::chrono::duration<double>(drive->total.elapsed).count() : 0;
@@ -6417,20 +6487,20 @@ VulkanEngineView::BaselineFrame VulkanEngineView::baselineFrame() const {
             drive ? std::chrono::duration<double>(drive->resting).count() : 0,
             impl->inputAge_ms,impl->adaptiveRange.quality(),impl->advancedDuringPresent};
 }
-void VulkanEngineView::openDeliveries(const std::filesystem::path& path) {
+void VulkanView::openDeliveries(const std::filesystem::path& path) {
     worldScene->deliveries=std::make_shared<delivery::Store>(path);
     try {
-        worldScene->catalogue=std::make_shared<delivery::Catalogue>(engine_paths::resources()/"assets/delivery/catalogue.xml");
+        worldScene->catalogue=std::make_shared<delivery::Catalogue>(paths::resources()/"assets/delivery/catalogue.xml");
     } catch(const std::exception& e) {
         worldScene->deliveries->error=e.what();
         std::fprintf(stderr,"Delivery catalogue: %s\n",e.what());
     }
 }
 
-void VulkanEngineView::fitBoat(const engine_document::BasicDocument<float>& document) {
+void VulkanView::fitBoat(const engine_document::BasicDocument<float>& document) {
     impl->scene.boat.install(document);
 }
-std::optional<std::filesystem::path> VulkanEngineView::chooseEngineFile(bool save) {
+std::optional<std::filesystem::path> VulkanView::chooseEngineFile(bool save) {
     // Otherwise GLFW minimizes the fullscreen owner when the modal dialog
     // gets focus, which can hide the dialog along with it.
     struct Restore {
@@ -6442,29 +6512,29 @@ std::optional<std::filesystem::path> VulkanEngineView::chooseEngineFile(bool sav
     return engine_document::chooseFile(save);
 }
 
-bool VulkanEngineView::isOpen() const { return glfwWindowShouldClose(impl->window.get()) == GLFW_FALSE; }
-void VulkanEngineView::inspect(engine_document::MeasuredAssembly drawing, bool resumeStand) {
+bool VulkanView::isOpen() const { return glfwWindowShouldClose(impl->window.get()) == GLFW_FALSE; }
+void VulkanView::inspect(engine_document::MeasuredAssembly drawing, bool resumeStand) {
     impl->assemblyDesk.emplace(std::move(drawing),resumeStand);
     impl->loadedPlate = -1;
 }
-bool VulkanEngineView::inMainMenu() const { return impl->mainMenu; }
-void VulkanEngineView::setMapPreload(std::size_t loaded, std::size_t total) {
+bool VulkanView::inMainMenu() const { return impl->mainMenu; }
+void VulkanView::setMapPreload(std::size_t loaded, std::size_t total) {
     impl->preloadLoaded=loaded;
     impl->preloadTotal=total;
 }
-bool VulkanEngineView::inFreeCamera() const { return impl->freeCamera; }
-bool VulkanEngineView::drivingTruck() const { return impl->scene.truck.driving; }
-bool VulkanEngineView::standInBackground() const {
+bool VulkanView::inFreeCamera() const { return impl->freeCamera; }
+bool VulkanView::drivingTruck() const { return impl->scene.truck.driving; }
+bool VulkanView::standInBackground() const {
     return impl->scene.truck.driving || impl->scene.boat.aboard || impl->freeCamera;
 }
-spatial::Listener VulkanEngineView::vehicleListener(const spatial::Listener& workshop) const {
+spatial::Listener VulkanView::vehicleListener(const spatial::Listener& workshop) const {
     if(!remoteFlight()) return workshop;
     const auto camera=Vector3Scale(impl->freeCamera ? impl->freeEye : impl->cameraMotion.listener().eye,
                                    1.f/test_stand::unitsPerMeter);
     return workshop.inTerrainFrame({camera.x,camera.y,camera.z});
 }
 
-spatial::LaunchSound VulkanEngineView::launchSound() const {
+spatial::LaunchSound VulkanView::launchSound() const {
     const bool bridge=!impl->engineBaseline || impl->liveEntry;
     const auto& t=impl->scene.truck;
     if((!impl->scene.boat.aboard || !impl->scene.boat.ignition) && t.ignition && !impl->planetMode && impl->scene.truckInFrame()) {
@@ -6480,7 +6550,7 @@ spatial::LaunchSound VulkanEngineView::launchSound() const {
             boat.audioFeed,boat.rpm,bridge,!boat.aboard};
 }
 
-spatial::TrafficSounds VulkanEngineView::trafficSounds(const spatial::Listener& listener) const {
+spatial::TrafficSounds VulkanView::trafficSounds(const spatial::Listener& listener) const {
     spatial::TrafficSounds result{};
     if(impl->mainMenu || impl->planetMode || !glfwGetWindowAttrib(impl->window.get(),GLFW_FOCUSED)) return result;
     const auto eye=Vector3Scale(impl->freeCamera ? impl->freeEye : impl->cameraMotion.listener().eye,
@@ -6503,7 +6573,7 @@ spatial::TrafficSounds VulkanEngineView::trafficSounds(const spatial::Listener& 
     return result;
 }
 
-spatial::WinchSound VulkanEngineView::winchSound(const spatial::Listener& listener) const {
+spatial::WinchSound VulkanView::winchSound(const spatial::Listener& listener) const {
     const auto& scene=impl->scene;
     spatial::WinchSound sound{};
     sound.breaks=scene.lineBreaks;
@@ -6520,7 +6590,7 @@ spatial::WinchSound VulkanEngineView::winchSound(const spatial::Listener& listen
     return sound;
 }
 
-tire_audio::SplashFrame VulkanEngineView::splashSounds(const spatial::Listener& listener) const {
+tire_audio::SplashFrame VulkanView::splashSounds(const spatial::Listener& listener) const {
     tire_audio::SplashFrame frame{};
     if(impl->mainMenu || impl->planetMode || !glfwGetWindowAttrib(impl->window.get(),GLFW_FOCUSED)) return frame;
     const auto eye=impl->freeCamera ? impl->freeEye : impl->cameraMotion.listener().eye;
@@ -6532,7 +6602,7 @@ tire_audio::SplashFrame VulkanEngineView::splashSounds(const spatial::Listener& 
     return frame;
 }
 
-tire_audio::Frame VulkanEngineView::tireSounds() const {
+tire_audio::Frame VulkanView::tireSounds() const {
     tire_audio::Frame frame{};
     const auto& t=impl->scene.truck;
     // A card retains the last tread speed, but isn't rolling.
@@ -6555,7 +6625,7 @@ tire_audio::Frame VulkanEngineView::tireSounds() const {
     return frame;
 }
 
-spatial::Listener VulkanEngineView::audioListener() const {
+spatial::Listener VulkanView::audioListener() const {
     const auto point = [](Vector3 v, float scale = 1.f) -> spatial::Point {
         return {v.x / scale, v.y / scale, v.z / scale};
     };
@@ -6586,31 +6656,31 @@ spatial::Listener VulkanEngineView::audioListener() const {
             atDock(impl->scene.getEngineerFocus())};
 }
 
-workshop::SpeechCue VulkanEngineView::speechCue() const {
+workshop::SpeechCue VulkanView::speechCue() const {
     auto cue = impl->dialogue.speech();
     if (impl->mainMenu || impl->freeCamera || !impl->overlaysVisible) cue.letter = 0;
     return cue;
 }
 
-const WorkshopPower& VulkanEngineView::workshopPower() const { return impl->powerSettings; }
-void VulkanEngineView::restoreReceiver(bool on, WorkshopPower power, const workshop_radio::Tuning& tuning) {
+const WorkshopPower& VulkanView::workshopPower() const { return impl->powerSettings; }
+void VulkanView::restoreReceiver(bool on, WorkshopPower power, const workshop_radio::Tuning& tuning) {
     impl->radioOn = on;
     impl->powerSettings = power;
     impl->tuner.restore(tuning);
 }
-const workshop_radio::Tuning& VulkanEngineView::radioTuning() const { return impl->tuner.settings(); }
-bool VulkanEngineView::isRadioOn() const { return impl->radioOn; }
-float VulkanEngineView::getRadioFrequency_kHz() const { return impl->tuner.frequency(); }
-bool VulkanEngineView::isRadioFM() const { return impl->tuner.isFM(); }
-void VulkanEngineView::setRadioReception(float supply, std::string message, bool live, workshop_radio::Dial stations) {
+const workshop_radio::Tuning& VulkanView::radioTuning() const { return impl->tuner.settings(); }
+bool VulkanView::isRadioOn() const { return impl->radioOn; }
+float VulkanView::getRadioFrequency_kHz() const { return impl->tuner.frequency(); }
+bool VulkanView::isRadioFM() const { return impl->tuner.isFM(); }
+void VulkanView::setRadioReception(float supply, std::string message, bool live, workshop_radio::Dial stations) {
     impl->tuner.select(live, std::move(stations));
     impl->radioSupply = supply;
     impl->radioMessage = std::move(message);
 }
-world::Geodetic VulkanEngineView::terrainOrigin() const { return impl->scene.terrainFrame().origin(); }
-std::uint64_t VulkanEngineView::deliveryGeneration() const { return impl->scene.deliveryGeneration(); }
-bool VulkanEngineView::remoteFlight() const { return impl->scene.remoteFlight(); }
-void VulkanEngineView::flyTo(world::Geodetic location,std::optional<std::size_t> hangar) {
+world::Geodetic VulkanView::terrainOrigin() const { return impl->scene.terrainFrame().origin(); }
+std::uint64_t VulkanView::deliveryGeneration() const { return impl->scene.deliveryGeneration(); }
+bool VulkanView::remoteFlight() const { return impl->scene.remoteFlight(); }
+void VulkanView::flyTo(world::Geodetic location,std::optional<std::size_t> hangar) {
     if(!location.valid()) return;
     auto& v=*impl;
     const auto start=v.flightStart();
@@ -6637,15 +6707,15 @@ void VulkanEngineView::flyTo(world::Geodetic location,std::optional<std::size_t>
     advanceFlight(0);
 }
 
-bool VulkanEngineView::guidedFlight() const {
+bool VulkanView::guidedFlight() const {
     return impl->journey && !impl->journey->presented;
 }
 
-void VulkanEngineView::destinationElevation(double metres) {
+void VulkanView::destinationElevation(double metres) {
     if(impl->journey && std::isfinite(metres)) impl->destinationHeight=metres;
 }
 
-std::optional<std::size_t> VulkanEngineView::advanceFlight(double seconds) {
+std::optional<std::size_t> VulkanView::advanceFlight(double seconds) {
     auto& v=*impl;
     if(!v.journey || v.mainMenu || !glfwGetWindowAttrib(v.window.get(),GLFW_FOCUSED)) return {};
     auto& trip=*v.journey;
@@ -6692,13 +6762,13 @@ std::optional<std::size_t> VulkanEngineView::advanceFlight(double seconds) {
     return {};
 }
 
-void VulkanEngineView::showTravelError(std::string message) {
+void VulkanView::showTravelError(std::string message) {
     impl->cancelFlight();
     impl->travelError=std::move(message);
     impl->travelErrorUntil=glfwGetTime()+6;
 }
 
-void VulkanEngineView::teleportWorkshop(std::size_t index) {
+void VulkanView::teleportWorkshop(std::size_t index) {
     const bool glide=impl->freeCamera;
     constexpr float u=test_stand::unitsPerMeter;
     const auto eye=impl->freeEye;
@@ -6730,9 +6800,9 @@ void VulkanEngineView::teleportWorkshop(std::size_t index) {
     impl->dialogue.dismiss();
     impl->radioMessage.clear();
 }
-void VulkanEngineView::setWeather(world::WeatherSample reading) { impl->scene.setWeather(std::move(reading)); }
-void VulkanEngineView::setDepthWindow(const world::DepthWindow& depths) { impl->scene.setDepthWindow(depths); }
-void VulkanEngineView::setArrivalWindow(std::uint64_t id,const std::vector<world::TileKey>& keys,
+void VulkanView::setWeather(world::WeatherSample reading) { impl->scene.setWeather(std::move(reading)); }
+void VulkanView::setDepthWindow(const world::DepthWindow& depths) { impl->scene.setDepthWindow(depths); }
+void VulkanView::setArrivalWindow(std::uint64_t id,const std::vector<world::TileKey>& keys,
                                         const world::residency::ArrivalWindow& tiles) {
     if(!impl->arrival || id!=impl->travelId) return;
     auto& scene=*impl->arrival;
@@ -6741,36 +6811,36 @@ void VulkanEngineView::setArrivalWindow(std::uint64_t id,const std::vector<world
     scene.setDepthWindow(tiles.depths);
     scene.setMapWindow(tiles.maps,tiles.detail,tiles.horizon,tiles.skyline);
 }
-void VulkanEngineView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
+void VulkanView::setMapWindow(const world::MapWindow& maps,const world::MapWindow& detail,
                                     const world::HorizonWindow& horizon,const world::SkylineWindow& skyline) {
     impl->scene.setMapWindow(maps,detail,horizon,skyline);
     impl->updateRoofs(maps,detail,skyline);
     impl->airports.select(detail);
 }
-void VulkanEngineView::setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather,
+void VulkanView::setChartSource(world::TileStreamService::Fetcher fetch,world::WeatherService::Fetcher weather,
                                       world::TerrainCache& cache) {
     impl->chart.fetch=std::move(fetch);
     impl->scene.setCurrentSource(weather,cache);
     impl->chart.weather.fetch=std::move(weather);
 }
-world::TerrainTile VulkanEngineView::decodeElevationTile(world::TileKey tile, const std::string& png) {
+world::TerrainTile VulkanView::decodeElevationTile(world::TileKey tile, const std::string& png) {
     return Impl::decodeElevationTile(tile, png);
 }
-void VulkanEngineView::setElevationTile(world::ElevationData tile) {
+void VulkanView::setElevationTile(world::ElevationData tile) {
     impl->scene.setElevationData(std::move(tile));
 }
-void VulkanEngineView::setAerialWindow(const world::AerialWindow& tiles) {
+void VulkanView::setAerialWindow(const world::AerialWindow& tiles) {
     impl->aerial=tiles;
 }
-void VulkanEngineView::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
+void VulkanView::evictTerrainTiles(const std::vector<world::TileKey>& visible) {
     impl->terrainRequested = visible.size();
     impl->scene.evictTerrainTiles(visible);
 }
-bool VulkanEngineView::terrainCalibrated() const { return impl->scene.terrainCalibrated(); }
-world::Geodetic VulkanEngineView::terrainCenter() const {
+bool VulkanView::terrainCalibrated() const { return impl->scene.terrainCalibrated(); }
+world::Geodetic VulkanView::terrainCenter() const {
     return impl->planetMode ? workshopLocation() : impl->scene.locationAt(impl->streamEye());
 }
-VulkanEngineView::StreamingView VulkanEngineView::streamingView() const {
+VulkanView::StreamingView VulkanView::streamingView() const {
     StreamingView result{};
     result.center=terrainCenter();
     if(guidedFlight()) {
@@ -6813,21 +6883,21 @@ VulkanEngineView::StreamingView VulkanEngineView::streamingView() const {
     }
     return result;
 }
-void VulkanEngineView::setTerrainLod(int lod) { impl->scene.setTerrainLod(lod); }
-void VulkanEngineView::setPlanetOverview(bool enabled) { impl->setPlanetMode(enabled); }
-void VulkanEngineView::togglePlanetOverview() { impl->setPlanetMode(!impl->planetMode); }
-bool VulkanEngineView::planetOverview() const { return impl->planetMode; }
-std::size_t VulkanEngineView::workshopLocationIndex() const { return impl->scene.getWorkshopLocationIndex(); }
-std::size_t VulkanEngineView::workshopLocationCount() const { return impl->scene.getWorkshopLocationCount(); }
-world::Geodetic VulkanEngineView::workshopLocation() const { return impl->scene.getGlobalLocation(); }
-world::SolarPosition VulkanEngineView::solarPosition() const { return impl->scene.getSolarPosition(); }
-world::LocalTime VulkanEngineView::localTime() const { return impl->scene.localTime(); }
-void VulkanEngineView::setLocalTime(std::optional<world::LocalDateTime> value) { impl->scene.setLocalTime(value); }
-std::string VulkanEngineView::workshopLocationName() const { return std::string(impl->scene.getWorkshopLocation().name); }
-EngineControlInput VulkanEngineView::readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime) {
+void VulkanView::setTerrainLod(int lod) { impl->scene.setTerrainLod(lod); }
+void VulkanView::setPlanetOverview(bool enabled) { impl->setPlanetMode(enabled); }
+void VulkanView::togglePlanetOverview() { impl->setPlanetMode(!impl->planetMode); }
+bool VulkanView::planetOverview() const { return impl->planetMode; }
+std::size_t VulkanView::workshopLocationIndex() const { return impl->scene.getWorkshopLocationIndex(); }
+std::size_t VulkanView::workshopLocationCount() const { return impl->scene.getWorkshopLocationCount(); }
+world::Geodetic VulkanView::workshopLocation() const { return impl->scene.getGlobalLocation(); }
+world::SolarPosition VulkanView::solarPosition() const { return impl->scene.getSolarPosition(); }
+world::LocalTime VulkanView::localTime() const { return impl->scene.localTime(); }
+void VulkanView::setLocalTime(std::optional<world::LocalDateTime> value) { impl->scene.setLocalTime(value); }
+std::string VulkanView::workshopLocationName() const { return std::string(impl->scene.getWorkshopLocation().name); }
+ControlInput VulkanView::readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime) {
     return impl->readControls(gui, magnetos, hasCooling, frameTime);
 }
-void VulkanEngineView::draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data,
+void VulkanView::draw(const SceneState<float>& state, GUI& gui, const DashboardData& data,
                             CFD_simulation* airflow) {
     try {
         impl->draw(state, gui, data, airflow);
@@ -6869,6 +6939,7 @@ void VulkanEngineView::draw(const EngineSceneState<float>& state, GUI& gui, cons
         const auto keyState=impl->uiInput.keys;
         const auto freeEye=impl->freeEye;
         const auto freeCamera=impl->freeCamera;
+        const auto avatarError=impl->avatarError;
         const auto freeYaw=impl->freeYaw;
         const auto credit=impl->advancedDuringPresent;
         const auto quality=impl->adaptiveRange;
@@ -6925,21 +6996,23 @@ void VulkanEngineView::draw(const EngineSceneState<float>& state, GUI& gui, cons
         impl->mainMenu=menu;
         impl->enteredWorkshop=entered;
         impl->setAnchor(anchor);
+        impl->avatarError=avatarError;
+        impl->updateTitle();
         std::fprintf(stderr,"[T4] Vulkan renderer restored at %.1f rpm\n",worldScene->truck.rpm);
     }
 }
-std::string VulkanEngineView::loadAvatar(const std::filesystem::path& path) {
+std::string VulkanView::loadAvatar(const std::filesystem::path& path) {
     impl->pendingAvatar = path;
     impl->loadPendingAvatar();
     return impl->avatarError;
 }
-std::string VulkanEngineView::getAvatarName() const { return impl->scene.getAvatarName(); }
+std::string VulkanView::getAvatarName() const { return impl->scene.getAvatarName(); }
 
-view_settings::Settings VulkanEngineView::getSettings() const {
+view_settings::Settings VulkanView::getSettings() const {
     return impl->captureSettings();
 }
 
-void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
+void VulkanView::setSettings(const view_settings::Settings& settings) {
     auto& scene = impl->scene;
     const auto before = getSettings();
     impl->scenery=settings.scenery;
@@ -6973,16 +7046,16 @@ void VulkanEngineView::setSettings(const view_settings::Settings& settings) {
     }
 }
 
-std::optional<engine_editor::PartRef> VulkanEngineView::getSelection() const { return impl->scene.getSelection(); }
-void VulkanEngineView::selectPart(const EngineLayout<float>& layout, engine_editor::PartRef part) {
+std::optional<engine_editor::PartRef> VulkanView::getSelection() const { return impl->scene.getSelection(); }
+void VulkanView::selectPart(const EngineLayout<float>& layout, engine_editor::PartRef part) {
     impl->selectPart(layout, part);
 }
-void VulkanEngineView::restoreSelection(std::optional<engine_editor::PartRef> part) {
+void VulkanView::restoreSelection(std::optional<engine_editor::PartRef> part) {
     impl->dialogue.endInspection();
     impl->scene.setSelection(part);
 }
 
-view_settings::Ranges VulkanEngineView::getRanges() const {
+view_settings::Ranges VulkanView::getRanges() const {
     const auto& scene = impl->scene;
     view_settings::Ranges ranges;
     const auto area = scene.getEngineerArea();
@@ -6996,3 +7069,5 @@ view_settings::Ranges VulkanEngineView::getRanges() const {
     ranges.engineerDefaultHeading_rad = stand.engineerHeading_rad;
     return ranges;
 }
+
+} // namespace SimulatorSandbox

@@ -3,6 +3,8 @@
 #include <array>
 #include <cstddef>
 
+namespace SimulatorSandbox {
+
 // All distances in metres, forces in N. The line lives in a frame translated
 // to the fairlead at hookup, so the short links retain millimetre precision.
 struct Winch {
@@ -249,3 +251,5 @@ private:
         return {support(first,nodes[1]-start),support(last,nodes[links-1]-end)};
     }
 };
+
+} // namespace SimulatorSandbox

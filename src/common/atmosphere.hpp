@@ -2,6 +2,8 @@
 #include <cmath>
 #include <algorithm>
 
+namespace SimulatorSandbox {
+
 // Dry air, standard troposphere below 11 km. Pressure and temperature can
 // also be varied independently (pressure altitude is not density altitude).
 struct Atmosphere {
@@ -18,3 +20,5 @@ struct Atmosphere {
         return 288.15f / .0065f * (1 - std::pow(pressure_kPa / 101.325f, 1 / 5.25588f));
     }
 };
+
+} // namespace SimulatorSandbox

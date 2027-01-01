@@ -4,6 +4,8 @@
 #include <functional>
 #include <string>
 
+namespace SimulatorSandbox {
+
 namespace ui {
 // A procedural face participates in the RML paint order. Its bounds, type,
 // caption and inherited ink come from the document and its stylesheets.
@@ -37,3 +39,5 @@ public:
     void render(const Painter& paint = {});
 };
 }
+
+} // namespace SimulatorSandbox

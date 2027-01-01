@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include "world/global_coordinates.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world {
 
 // Until the weather service supplies a civil offset, use local solar
@@ -129,3 +131,5 @@ inline SolarPosition sunAt(Geodetic location, RealTimeClock::TimePoint time) {
 }
 
 } // namespace world
+
+} // namespace SimulatorSandbox

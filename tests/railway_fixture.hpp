@@ -2,7 +2,7 @@
 #include "world/route_graph.hpp"
 #include "world/level_crossing.hpp"
 
-namespace railway_fixture {
+namespace SimulatorSandbox::railway_fixture {
 using namespace world::routes;
 struct District {
     static constexpr std::array<double,3> markers{90,320,535};

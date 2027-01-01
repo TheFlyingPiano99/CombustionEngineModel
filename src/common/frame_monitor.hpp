@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <deque>
 
-namespace performance {
+namespace SimulatorSandbox::performance {
     inline constexpr std::uint64_t processLimitBytes = 6'000'000'000ull;
     struct ProcessMemory {
         std::uint64_t committed, peakCommitted, resident;

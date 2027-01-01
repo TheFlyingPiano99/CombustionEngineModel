@@ -4,6 +4,8 @@
 #include <vulkan/vulkan.hpp>
 #include <filesystem>
 
+namespace SimulatorSandbox {
+
 // Optional fixed-camera readback for the hidden route comparison. Copy
 // before present and read after the existing submission fence. No desktop
 // capture or extra wait is needed, even for consecutive frames.
@@ -77,3 +79,5 @@ struct RouteFrameProbe {
         cmd.pipelineBarrier(Stage::eTransfer,Stage::eHost|Stage::eBottomOfPipe,{},host,{},present);
     }
 };
+
+} // namespace SimulatorSandbox

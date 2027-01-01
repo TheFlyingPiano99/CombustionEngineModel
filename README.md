@@ -340,7 +340,7 @@ The V8 starts cold, with ignition and electrics off and the throttle slightly op
 
 The dashboard shows crankshaft RPM, manifold pressure, propeller power, fuel flow, air/fuel ratio, temperatures, and fuel reserve. Switching **INSTRUMENTS** off zeroes only the powered gauges; the tachometer and pressure and temperature gauges remain available. The tachometer has one crankshaft needle and a fixed crank-to-propeller ratio inscription. There is no cockpit gear selector or propeller clutch switch.
 
-Use **Engine**, **Console**, **Desk**, and **Radio** to move between camera positions. The engine camera orbits the geometric centre of the fitted block shell, excluding the stand and bolt-on accessories. From the engine view, you can also click the console, drafting bench, or radio in the scene. **F** cycles through camera positions, including the engineer and flow obstacle when present. Drag the engineer, flow obstacle or smoke rake anywhere in the same 16 m by 12 m area, including ahead of the propeller and behind the engine. Their centres can move 8 m fore or aft and 6 m to either side. Beyond the detailed airflow grid, they use the coarser hangar simulation. The rake keeps the same dimensions and position above the floor across engine changes. Drag empty space to orbit, scroll to zoom, and press **X** for a cutaway. **L** toggles smoke lines, **O** toggles the flow obstacle, and **J** toggles the avatar's cloth skirt when available.
+Use **Engine**, **Console**, **Desk**, and **Radio** to move between camera positions. The engine camera orbits the geometric centre of the fitted block shell, excluding the stand and bolt-on accessories. From the scene, you can also click the console, drafting bench, or radio in the scene. **F** cycles through camera positions, including the engineer and flow obstacle when present. Drag the engineer, flow obstacle or smoke rake anywhere in the same 16 m by 12 m area, including ahead of the propeller and behind the engine. Their centres can move 8 m fore or aft and 6 m to either side. Beyond the detailed airflow grid, they use the coarser hangar simulation. The rake keeps the same dimensions and position above the floor across engine changes. Drag empty space to orbit, scroll to zoom, and press **X** for a cutaway. **L** toggles smoke lines, **O** toggles the flow obstacle, and **J** toggles the avatar's cloth skirt when available.
 
 ### Fluid loss and refilling
 
@@ -745,13 +745,29 @@ See [User files and upgrades](docs/installation.md#user-files-and-upgrades) for 
 
 Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan driver with a queue that supports graphics, compute and presentation. CMake fetches pinned versions of GLFW 3.4, stb, RmlUi 6.1, pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs. Steam Linux builds use SDL3 and the desktop portal. Other builds use portable-file-dialogs. On standalone Linux, install Zenity or KDialog for the file picker. Use the [release packaging instructions](docs/releases.md) to move the program with its resources. On Linux, install the X11 and ALSA development headers. The workshop uses dr_libs for WAV and MP3, and stb for Ogg Vorbis, images and font rasterization. Windows uses WinHTTP for live radio and the Windows SDK's WinSQLite3 for terrain caching. Other platforms require libcurl and SQLite3 development headers.
 
-```text
-cmake -S . -B build
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+**SimulatorSandbox** is the CMake project and the root namespace for the simulator. The game target is `PassingThrough` and the window title is **Passing Through**. Code that uses the shared scene includes [render/scene.hpp](src/render/scene.hpp) and names `SimulatorSandbox::Scene`. The Vulkan frontend is [SimulatorSandbox::VulkanView](src/render/vulkan_view.hpp). Types such as `SimulatorSandbox::EngineBlock` describe simulated machinery.
+
+On Windows, run these commands from the repository root in PowerShell. Use a fresh build directory when switching between earlier source revisions and the namespaced API.
+
+```powershell
+$buildDir = 'build/stable'
+cmake -S . -B "$buildDir"
+cmake --build "$buildDir" --config Release
+ctest --test-dir "$buildDir" -C Release --output-on-failure
+.\Start-Predictive.cmd
 ```
 
-The game target is `PassingThrough`. On Windows, run `Start-Predictive.cmd` or point your shortcut to `"build\Release\PassingThrough.exe"`. The launcher prefers the stable build in `build\stable\Release`. The separate `Start-Route-Preview.cmd` expects `build\route-verify\Release\PassingThrough-8.7.3.exe`. On Linux with a single-configuration build, run `"./build/PassingThrough"`.
+For a shortcut, use the absolute path to `build\stable\Release\PassingThrough.exe`. The launcher falls back to `build\Release\PassingThrough.exe`. If you choose a different build directory, launch its executable directly. Run `& ".\build\stable\Release\PassingThrough.exe" --check-install` to verify the matching resources under `build\stable\share\PassingThrough`.
+
+For the separate Windows route preview, build with testing enabled. This creates both `PassingThrough.exe` for tests and `PassingThrough-8.7.3.exe` for the preview launcher.
+
+```powershell
+cmake -S . -B build/route-verify -DBUILD_TESTING=ON -DENGINE_ROUTE_PREVIEW=ON
+cmake --build build/route-verify --config Release --target PassingThrough
+.\Start-Route-Preview.cmd
+```
+
+On Linux with a single-configuration generator, use `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, `cmake --build build`, `ctest --test-dir build --output-on-failure`, then `./build/PassingThrough`.
 
 The Vulkan workshop includes the RmlUi instrument panel. Tests cover thermodynamics, gas exchange, engine dynamics, circuit behavior, and scene data.
 

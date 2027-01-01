@@ -6,7 +6,7 @@ namespace {
     constexpr Vector4 steel{0.43f, 0.42f, 0.385f, -.95f};
     constexpr Vector4 brass{0.70f, 0.395f, 0.11f, -.75f};
 
-    using Mesh = std::vector<EngineSceneVertex>;
+    using Mesh = std::vector<SceneVertex>;
     void tri(Mesh& mesh, Vector3 a, Vector3 b, Vector3 c, Vector4 material) {
         const auto n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
         mesh.insert(mesh.end(), {{a, n, material}, {b, n, material}, {c, n, material}});
@@ -30,8 +30,8 @@ namespace {
         }
     }
 
-    void smoothQuad(Mesh& mesh, const EngineSceneVertex& a, const EngineSceneVertex& b,
-                    const EngineSceneVertex& c, const EngineSceneVertex& d) {
+    void smoothQuad(Mesh& mesh, const SceneVertex& a, const SceneVertex& b,
+                    const SceneVertex& c, const SceneVertex& d) {
         mesh.insert(mesh.end(), {a, b, c, a, c, d});
     }
 
@@ -45,7 +45,7 @@ namespace {
         for (int axis = 0; axis < 3; ++axis) {
             const int u = (axis + 1) % 3, v = (axis + 2) % 3;
             for (float sign : {-1.f, 1.f}) {
-                EngineSceneVertex grid[4][4];
+                SceneVertex grid[4][4];
                 for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
                     std::array<float, 3> q{}, n{};
                     q[axis] = sign * (h[axis] - r);
@@ -75,7 +75,7 @@ namespace {
         const auto tangent = Vector3CrossProduct(axis, radial);
         const auto edge = [&](Vector3 spoke) {
             const auto n = Vector3Normalize(Vector3Add(Vector3Scale(spoke, length), Vector3Scale(axis, r0 - r1)));
-            return std::array<EngineSceneVertex, 2>{{
+            return std::array<SceneVertex, 2>{{
                 {Vector3Add(a, Vector3Scale(spoke, r0)), n, material},
                 {Vector3Add(b, Vector3Scale(spoke, r1)), n, material}}};
         };
@@ -179,7 +179,7 @@ namespace {
             const auto before = ring[i == sides-1 && !upper ? i : (i+count-1)%count];
             const auto after = ring[i == sides-1 && upper ? i : (i+1)%count];
             const auto n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(after, before), span));
-            return EngineSceneVertex{ring[i], n, color};
+            return SceneVertex{ring[i], n, color};
         };
         for (std::size_t k = 1; k < rings.size(); ++k) {
             const auto color = stations[k] > .93f ? tipPaint : paint;
@@ -347,7 +347,7 @@ namespace {
             nb[i] = normal(b, i);
         }
         const auto vertex = [&](int i, float t) {
-            return EngineSceneVertex{Vector3Lerp(a[i], b[i], t), Vector3Lerp(na[i], nb[i], t), material};
+            return SceneVertex{Vector3Lerp(a[i], b[i], t), Vector3Lerp(na[i], nb[i], t), material};
         };
         for (int i = 0; i < pipeSides; ++i) {
             const int next = (i + 1) % pipeSides;

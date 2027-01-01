@@ -7,7 +7,7 @@ The game’s title is **Passing Through**. The former engineering name still app
 ## What Changes
 
 - Use **Passing Through** in every game window, dialog caption, Vulkan application label, guide and FBX creator field.
-- **BREAKING** Rename the CMake project and target to `PassingThrough` and the executable to `PassingThrough` with its platform extension. Update both launchers, process checks and command examples together.
+- **BREAKING** Use `SimulatorSandbox` for the CMake project and root C++ namespace. Rename the game target to `PassingThrough` and the executable to `PassingThrough` with its platform extension. Update both launchers, process checks and command examples together.
 - Use the new identity in radio requests and storage paths. Preserve existing bookmarks, downloaded editions and offline terrain through a documented upgrade.
 
 ## Capabilities
@@ -20,4 +20,4 @@ The game’s title is **Passing Through**. The former engineering name still app
 
 ## Impact
 
-The change touches CMake, GUI and renderer code, editor dialogs, radio clients, user directories, model tooling and assets, scripts, tests and documentation. Existing shortcuts need retargeting. Gameplay, engine terminology and file formats remain unchanged.
+The change touches CMake, GUI and renderer code, editor dialogs, radio clients, user directories, model tooling and assets, scripts, tests and documentation. Existing shortcuts need retargeting. The application scene and view lose their historic engine prefix. Gameplay, physical engine terminology and file formats remain unchanged.

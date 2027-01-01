@@ -1,6 +1,8 @@
 #pragma once
 #include "common/linearalgebra.hpp"
 
+namespace SimulatorSandbox {
+
 namespace vehicle_rotation {
 // Both solvers express velocities in horizontal, heading-aligned axes.
 // The positive pitch convention is nose up (rotation around -Y).
@@ -40,3 +42,5 @@ inline float advance(float dt,float& heading,float& roll,float& pitch,
     return turn;
 }
 }
+
+} // namespace SimulatorSandbox

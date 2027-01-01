@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A native observation at a physics boundary. Positive flow leaves the
 // engine. Keep the two signals on one clock through playback and overflow.
@@ -85,3 +87,5 @@ private:
     double lastTime = -std::numeric_limits<double>::infinity();
 };
 }
+
+} // namespace SimulatorSandbox

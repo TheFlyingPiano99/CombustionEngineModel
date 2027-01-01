@@ -3,7 +3,7 @@
 #include <vulkan/vulkan.hpp>
 #include <optional>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 inline std::optional<uint32_t> transferFamily(vk::PhysicalDevice adapter) {
     auto families=adapter.getQueueFamilyProperties();
     for(uint32_t i=0;i<families.size();++i) {

@@ -259,7 +259,7 @@ float cloudNoise(vec3 p) {
 
 // Both cloud rendering and shadows trace the same wind-advected density.
 // x is transmission, y the integrated fraction of sunlit cloud colour.
-vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow) {
+vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow,float shadowRange) {
     float coverage=lighting.clouds[layer];
     if (coverage<=0.) return vec2(1,0);
     // Base and thickness in metres, optical thickness, horizontal scale.
@@ -274,10 +274,14 @@ vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow)
     // Merge adjacent midpoint pairs continuously (8 -> 4 -> 2). Weight
     // the surviving samples by the length they represent, not their count.
     float radial=.5*(start+end);
-    float medium=smoothstep(5000.,11000.,radial);
+    // A distant receiver can still sit directly under a low deck. Merge
+    // shadow samples over 625-1375 m and 1875-3250 m from the eye. Keep
+    // the middle noise octave so shadows follow the visible cloud shapes.
+    float medium=smoothstep(5000.,11000.,max(radial,shadowRange));
     float coarse=smoothstep(15000.,26000.,radial);
-    int stepCount=coarse>=1. ? 2 : medium>=1. ? 4 : 8;
-    float merge=stepCount==8 ? medium : stepCount==4 ? coarse : 0.;
+    float pairs=smoothstep(15000.,26000.,max(radial,shadowRange));
+    int stepCount=pairs>=1. ? 2 : medium>=1. ? 4 : 8;
+    float merge=stepCount==8 ? medium : stepCount==4 ? pairs : 0.;
     float stride=(end-start)/float(stepCount);
     float extinction=deck.z*min(stride/deck.y,5.2/float(stepCount))*smoothstep(0.,.08,coverage);
     // Coverage describes the projected footprint. Eight overlapping noise
@@ -309,10 +313,13 @@ vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow)
 }
 
 float traceCloudTransmission(vec3 p) {
-    if (all(lessThanEqual(lighting.clouds.xyz,vec3(0)))) return 1.;
+    // Grazing rays cross more cloud horizontally. Let distance alone
+    // reduce them to four samples. Allow two as the light rises.
+    float limit=max(11000.,50000.*(lighting.source.z-.08));
+    float shadowRange=min(8.*length(p-lighting.lightEye.xyz)/lighting.unit,limit);
     float clear=1.;
     for(int layer=0;layer<3 && clear>.005;layer++)
-        clear*=cloudPath(layer,p/lighting.skyColor.w,lighting.source.xyz,36000.,false,0.).x;
+        clear*=cloudPath(layer,p/lighting.skyColor.w,lighting.source.xyz,36000.,false,0.,shadowRange).x;
     return clear;
 }
 
@@ -397,6 +404,15 @@ float sampleSun(int level,vec3 p,vec3 n,float softness) {
     return sum/9.;
 }
 
+bool farScenePass() {
+#ifdef SCENE_DEPTH_BANDS
+    // Reversed Z puts the far frustum below the shared depth boundary.
+    return gl_FragCoord.z<=lighting.ranges.w;
+#else
+    return false;
+#endif
+}
+
 float shadowVisibility(vec3 p,vec3 n,float softness) {
     if(lighting.sunEye.w==0.) return 1.;
     vec3 delta=p-lighting.sunEye.xyz;
@@ -424,11 +440,13 @@ vec3 directLight(vec3 p,vec3 n,float selfVisibility) {
     vec2 path=column(h,up,exp(-h/heights));
     vec3 beam=lighting.skyColor.rgb*transmission(max(path-heights,vec2(0)));
     float clear=cloudTransmission(p);
+    float intensity=smoothstep(0.,.02,up)*clear;
+    if(farScenePass()) return beam*intensity;
     float softness=max(1.-clear,.65*lighting.source.w);
     // Impostors also receive shadows beyond the last local cascade. Take
     // the darker visibility rather than applying a crown's shadow twice.
     float visibility=min(shadowVisibility(p,n,softness),mix(selfVisibility,1.,.55*softness));
-    return beam*(smoothstep(0.,.02,up)*clear*visibility);
+    return beam*(intensity*visibility);
 }
 vec3 directLight(vec3 p,vec3 n) {
     return directLight(p,n,1.);
@@ -488,7 +506,7 @@ vec3 lanternLight(int rig,vec3 p,vec3 n) {
     float attenuation=(1.-smoothstep(.45,1.,r2))/(1.+32.*r2);
     vec3 light=rigs[rig].faces[0].color.rgb*(facing/d)*attenuation;
     float strength=rigs[rig].shadowStrength;
-    if(strength<=0.) return light;
+    if(strength<=0. || farScenePass()) return light;
     // One point source, not six additive cones. Select the face after
     // applying the normal bias so even corner samples stay in bounds.
     vec3 v=ray+n*(.003*lighting.skyColor.w+1.6*d/rigs[rig].faces[0].tile.z);
@@ -518,7 +536,7 @@ vec3 spotLight(int rig,int face,vec3 p,vec3 n) {
     float cone=1.-smoothstep(.10,.94,dot(fan,fan));
     if(cone<=0.) return vec3(0.);
     float strength=rigs[rig].shadowStrength;
-    float visible=strength>0. ? mix(1.,beamVisibility(b,q),strength) : 1.;
+    float visible=strength>0. && !farScenePass() ? mix(1.,beamVisibility(b,q),strength) : 1.;
     float attenuation=(1.-smoothstep(.40,1.,r2))/(1.+10.*r2);
     return b.color.rgb*(facing/d)*cone*attenuation*visible;
 }
@@ -531,7 +549,7 @@ vec3 workshopLight(vec3 p,vec3 n,bool shadowed) {
     if(cone<=0. || dot(n,l)<=0.) return vec3(0.);
     float r=d/lighting.lampPosition.w;
     float strength=lighting.lampAxis.w;
-    float visible=shadowed && strength>0. ? mix(1.,lampVisibility(p,n),strength) : 1.;
+    float visible=shadowed && strength>0. && !farScenePass() ? mix(1.,lampVisibility(p,n),strength) : 1.;
     return lighting.lampColor.rgb*toonStep(dot(n,l)/(1.+r*r))*cone*visible;
 }
 

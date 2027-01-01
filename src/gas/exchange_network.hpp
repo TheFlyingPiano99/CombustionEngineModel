@@ -1,6 +1,8 @@
 #pragma once
 #include "gas/duct.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A junction is a finite 0D volume with any number of incident restrictions.
 // Each link is evaluated once from the same boundary snapshot, including
@@ -519,3 +521,5 @@ private:
     }
 };
 }
+
+} // namespace SimulatorSandbox

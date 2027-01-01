@@ -4,7 +4,7 @@
 
 `docs/world_generation/road_placement_algorithm.md` governs the complete pavement rework. Its sequence and the four capability specifications supersede previous pavement choices. The document repeats step numbers, so references below use stage names.
 
-The restored renderer builds bridge panels in `bridges.inl`, cuts road ways around decks in `roads.inl` and fits crossing rails to road height in `railways.inl`. Traffic builds sampled links separately. The terrain shader uses distance to a road patch as a proxy for coverage. Tests in `tests/engine_scene_tests.cpp` even expect some nearby ends to snap. These are migration points. Their results cannot serve as reference answers for the new geometry.
+The restored renderer builds bridge panels in `bridges.inl`, cuts road ways around decks in `roads.inl` and fits crossing rails to road height in `railways.inl`. Traffic builds sampled links separately. The terrain shader uses distance to a road patch as a proxy for coverage. Tests in `tests/scene_tests.cpp` even expect some nearby ends to snap. These are migration points. Their results cannot serve as reference answers for the new geometry.
 
 ## Goals / Non-Goals
 
@@ -71,7 +71,7 @@ Decode the original transportation vectors alongside water polygons in `src/worl
 
 Use local metric coordinates with double precision for geometric operations. The terrain system already performs subdivision, interpolation and stitching. The terrain interpolation step in the placement document is satisfied by consuming this existing geometry. Take a read-only view of the terrain revision being built together with the routes. Keep all terrain generation in the terrain system.
 
-Follow the existing triangle traversal in `EngineScene::gradeRoads` in `roads.inl`. Use the terrain vertices, `nativeVertices()` and `terrainIndices()`, including the stitch triangles and the non-indexed terrain layout when applicable. Read ground heights and normals from the corresponding solid surface. Use `solidHeightAt` where it matches that surface and the actual supporting triangle at seams. Water levels remain a separate bridge input. If required geometry is unavailable, defer the affected placement under the existing streaming rules.
+Follow the existing triangle traversal in `Scene::gradeRoads` in `roads.inl`. Use the terrain vertices, `nativeVertices()` and `terrainIndices()`, including the stitch triangles and the non-indexed terrain layout when applicable. Read ground heights and normals from the corresponding solid surface. Use `solidHeightAt` where it matches that surface and the actual supporting triangle at seams. Water levels remain a separate bridge input. If required geometry is unavailable, defer the affected placement under the existing streaming rules.
 
 **No rejection rules at any stage.** Preserve every input route and every physical contact through generation, drawing, support and routing. Numerical predicates, attribution, sampling and diagnostics must never decide whether geometry survives. Resolve discrepancies locally without changing which routes meet, losing holes or mixing levels.
 

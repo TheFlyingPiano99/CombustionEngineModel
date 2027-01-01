@@ -14,7 +14,7 @@
 #include <mach/mach.h>
 #endif
 
-namespace performance {
+namespace SimulatorSandbox::performance {
 #if defined(_WIN32)
     bool installProcessLimit() noexcept {
         if (sizeof(SIZE_T)<8) return false;

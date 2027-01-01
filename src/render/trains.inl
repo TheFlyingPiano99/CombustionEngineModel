@@ -1,15 +1,15 @@
-std::optional<trains::Atlas> EngineScene::railwayAtlas() const {
+std::optional<trains::Atlas> Scene::railwayAtlas() const {
     if(!trainWorker) return trains::Atlas{};
     auto state=trainWorker->control(railRevision);
     if(!state) return std::nullopt; // Await the first update in the new frame.
     return state->atlas;
 }
-void EngineScene::detachTrainUpload() {
+void Scene::detachTrainUpload() {
     trainWorker.reset();
     trainSlice.reset();
     trainUpload.reset();
 }
-bool EngineScene::pickPointLever(Vector3 eye,Vector3 direction) {
+bool Scene::pickPointLever(Vector3 eye,Vector3 direction) {
     auto frame=trainWorker?trainWorker->frame(railRevision):nullptr;
     if(!frame) return false;
     auto vec=[](trains::Vec p){return Vector3{float(p.x),float(p.y),float(p.z)};};
@@ -30,7 +30,7 @@ bool EngineScene::pickPointLever(Vector3 eye,Vector3 direction) {
     ++pointCommand;
     return true;
 }
-void EngineScene::buildTrains(double dt,BuildTimes* times) {
+void Scene::buildTrains(double dt,BuildTimes* times) {
     trainSlice.reset();
     trainCards.clear();
 #if ENGINE_RAILWAY

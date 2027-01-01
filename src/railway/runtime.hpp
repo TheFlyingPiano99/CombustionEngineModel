@@ -10,7 +10,7 @@
 #include "render/procedural_plume.hpp"
 #include "render/scene_vertex.hpp"
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 struct Gate {
     Id id;
     double x,y,half;
@@ -48,7 +48,7 @@ struct Simulation {
     };
     struct Visual {
         uint64_t revision;
-        std::vector<EngineSceneVertex> vertices;
+        std::vector<SceneVertex> vertices;
         struct Card {Vec p;float yaw;Type type;};
         std::vector<Card> cards;
         std::vector<std::pair<Vec,Vec>> levers;

@@ -8,11 +8,13 @@
 #include "mechanics/engine_block.hpp"
 #include "layout/engine_layout.hpp"
 
-// 3D model the engine view draws for the engine.
-enum class EngineSceneModel { v8, v12, singleTwoStroke, inlineSix, inlineFour };
+namespace SimulatorSandbox {
+
+// 3D model the scene draws for the engine.
+enum class SceneModel { v8, v12, singleTwoStroke, inlineSix, inlineFour };
 
 template<class T>
-struct EngineSceneState {
+struct SceneState {
     struct Exhaust {
         T wallTemperature_K{};
         T gasTemperature_K{};
@@ -119,7 +121,7 @@ struct EngineSceneState {
         bool slipping = false;
     };
 
-    EngineSceneModel model = EngineSceneModel::v8;
+    SceneModel model = SceneModel::v8;
     double time_s{};
     std::vector<bool> leadSparking;
     EngineBlockPose<T> block;
@@ -169,3 +171,5 @@ struct EngineSceneState {
     T hangarLampCurrent_A = T(0);
     T radioCurrent_A = T(0), primary_A{}, secondary_A{};
 };
+
+} // namespace SimulatorSandbox

@@ -4,6 +4,8 @@
 #include <type_traits>
 #include <queue>
 
+namespace SimulatorSandbox {
+
 namespace roads {
 inline constexpr float asphalt=-3.625f, dirt=-3.75f, shoulder=-3.875f;
 
@@ -772,3 +774,5 @@ struct Mesh {
     }
 };
 } // namespace roads
+
+} // namespace SimulatorSandbox

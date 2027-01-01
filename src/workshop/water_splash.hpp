@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 
 // A packet represents a small cluster of droplets. Positions and speeds
@@ -93,3 +95,5 @@ struct SplashCloud {
     }
 };
 }
+
+} // namespace SimulatorSandbox

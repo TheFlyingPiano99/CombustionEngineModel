@@ -1,5 +1,7 @@
 #include "world/route_spans.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 namespace {
 template<class Visit>
@@ -354,3 +356,5 @@ bool elevate(std::span<Crossing> crossings,const Ground& ground,BridgeSettings c
     return true;
 }
 }
+
+} // namespace SimulatorSandbox

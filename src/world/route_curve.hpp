@@ -1,6 +1,8 @@
 #pragma once
 #include "world/route_ground.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 // Vertical separation in metres at the same XY. The railway curve
 // always describes the running plane, including through crossings.
@@ -91,3 +93,5 @@ void clearRibbon(Curve&,std::span<const Penetration>,std::vector<double> rise={}
 std::optional<Curve> smoothLift(const Curve&,const Ground&,const Clearance&,double reach=5);
 bool lift(Curve&,const Ground&,std::vector<Penetration>&,double reach=5,StageCounts* counts=nullptr);
 }
+
+} // namespace SimulatorSandbox

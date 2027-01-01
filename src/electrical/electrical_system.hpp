@@ -12,6 +12,8 @@
 #include "common/circuit_network.hpp"
 #include "layout/engine_layout.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     The engine's DC electrical system. Every device has a positive and a return terminal; the engine's
     metal is not part of the circuit. Wires join terminals with the resistance of their routed copper.
@@ -683,3 +685,5 @@ private:
     bool generatorOnline = false;
     bool currentLimited = false;
 };
+
+} // namespace SimulatorSandbox

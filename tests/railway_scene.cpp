@@ -6,6 +6,8 @@
 #include <iostream>
 #include <fstream>
 
+using namespace SimulatorSandbox;
+
 namespace {
 void require(bool ok,const char* why) {
     if(!ok) throw std::runtime_error(why);
@@ -15,7 +17,7 @@ void capture(const char* label,const trains::Simulation::Visual& frame) {
     auto root=std::getenv("ENGINE_RAILWAY_CAPTURE");
     if(!root) return;
     std::ofstream out(std::filesystem::path(root)/(std::string(label)+".bin"),std::ios::binary);
-    out.write(reinterpret_cast<const char*>(frame.vertices.data()),frame.vertices.size()*sizeof(EngineSceneVertex));
+    out.write(reinterpret_cast<const char*>(frame.vertices.data()),frame.vertices.size()*sizeof(SceneVertex));
     require(bool(out),"railway snapshot write");
 }
 void plumes() {
@@ -638,12 +640,12 @@ void play() {
     require(first->slice->scenery && first->slice->scenery==second->slice->scenery &&
             second->slice->scenery==third->slice->scenery &&
             first->slice->scenery->offset>=3*Upload::stride,"station lease not shared");
-    auto slotBytes=first->slice->count*sizeof(EngineSceneVertex);
+    auto slotBytes=first->slice->count*sizeof(SceneVertex);
     auto previous=input.upload->bytes.load(),saved=input.upload->reused.load();
     auto offset=first->slice->offset;
     first.reset();
     require(sim.draw(input)->slice->offset==offset && input.upload->dropped==1,"slot retirement");
-    size_t fixedBytes=fixed->size()*sizeof(EngineSceneVertex);
+    size_t fixedBytes=fixed->size()*sizeof(SceneVertex);
     require(input.upload->bytes-previous==slotBytes && input.upload->reused-saved==fixedBytes,
             "unchanged platform reuploaded");
     input.lights=false;

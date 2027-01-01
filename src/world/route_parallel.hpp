@@ -16,6 +16,8 @@
 #include <vector>
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 inline constexpr unsigned routeLanes() { return 3; }
 inline constexpr double uploadRadius=750;
@@ -59,6 +61,21 @@ struct PendingTiles {
         return result;
     }
 };
+// Source and paint work use projected coordinates (south-positive Y).
+// Geometry and scene work use metres in the east/north tangent frame.
+inline constexpr int curveTileSide=1<<(elevationZoom-generalZoom-1);
+struct DispatchView {
+    XY eye{},forward{};
+    double cosine=0,metresPerUnit=1;
+    bool operator==(const DispatchView&) const = default;
+    bool visible(XY centre,double radius) const {
+        const double x=centre.x-eye.x,y=centre.y-eye.y;
+        const double along=x*forward.x+y*forward.y;
+        const double across=std::abs(x*forward.y-y*forward.x);
+        const double guard=radius*std::hypot(forward.x,forward.y);
+        return along>=-guard && across*cosine-along*std::sqrt(std::max(0.,1-cosine*cosine))<=guard;
+    }
+};
 struct RouteFocus {
     std::atomic<std::shared_ptr<PendingTiles>> paint,geometry;
     std::mutex mutex;
@@ -91,7 +108,13 @@ struct RouteFocus {
         }
         return result;
     }
-    XY local{},projected{};
+    XY local{},projected{},forward{};
+    double cosine=0,projectedMetres=1;
+    DispatchView view(bool map) {
+        std::lock_guard lock(mutex);
+        if(map) return {projected,{forward.x,-forward.y},cosine,projectedMetres};
+        return {local,forward,cosine};
+    }
     XY read(bool map) {
         std::lock_guard lock(mutex);
         return map?projected:local;
@@ -104,12 +127,25 @@ struct RouteQueue {
     bool map=false;
     std::function<XY(size_t)> tileCentre;
     std::function<std::vector<XY>(size_t)> footprint;
+    std::function<bool(size_t,const DispatchView&)> visible;
 };
 struct RoutePriority {
     double distance;
     int tier=0;
     bool refresh=false;
-    auto operator<=>(const RoutePriority&) const = default;
+    // Strict distance order for the nearest 100 m. Beyond that point
+    // visibility may win only within the same 100 m distance band.
+    double band=0;
+    bool behind=false;
+    RoutePriority inView(bool visible,double metresPerUnit=1) const {
+        auto result=*this;
+        result.band=std::floor(std::sqrt(distance)*metresPerUnit/geometryTileMetres);
+        result.behind=result.band>0 && !visible;
+        return result;
+    }
+    auto key() const { return std::tie(band,behind,distance,tier,refresh); }
+    auto operator<=>(const RoutePriority& other) const { return key()<=>other.key(); }
+    bool operator==(const RoutePriority& other) const { return key()==other.key(); }
 };
 
 // Caller holds the pool lock through selection and removal. No worker
@@ -153,7 +189,7 @@ class RouteScheduler {
     std::vector<std::optional<RoutePriority>> distances;
     std::shared_ptr<PendingTiles> labels;
     std::mutex dispatch;
-    std::optional<XY> eye;
+    std::optional<DispatchView> view;
 public:
     RouteScheduler(size_t count,RouteQueue input):claimed(count),queue(input),pool(count),distances(count) {
         for(size_t i=0;i<count;++i) pool[i]=i;
@@ -171,14 +207,20 @@ public:
     std::optional<size_t> claim(Rank rank) {
         std::lock_guard lock(dispatch);
         if(queue.cancel.stop_requested()) return {};
-        const auto current=queue.focus?queue.focus->read(queue.map):queue.initial;
-        if(batch.due(!eye || *eye!=current)) {
-            eye=current;
+        const auto current=queue.focus?queue.focus->view(queue.map):DispatchView{queue.initial};
+        if(batch.due(!view || *view!=current)) {
+            view=current;
             pool.clear();
             for(size_t i=0;i<claimed.size();++i) {
                 if(claimed[i]) continue;
                 if(queue.cancel.stop_requested()) return {};
-                distances[i]=rank(i,current);
+                distances[i]=rank(i,current.eye);
+                if(distances[i] && (queue.visible || labels)) {
+                    const double side=queue.map ? curveTileSide : geometryTileMetres;
+                    const bool visible=queue.visible ? queue.visible(i,current) :
+                        std::ranges::any_of(labels->tiles[i],[&](XY p){return current.visible(p,.707107*side);});
+                    distances[i]=distances[i]->inView(visible,current.metresPerUnit);
+                }
                 if(labels) labels->state[i]=distances[i]?TileState::waiting:TileState::omitted;
                 if(distances[i]) pool.push_back(i);
             }
@@ -214,3 +256,5 @@ void parallelRoutes(size_t count,Distance distance,Work work,RouteQueue queue={}
     for(auto& helper:helpers) if(helper.valid()) helper.get();
 }
 }
+
+} // namespace SimulatorSandbox

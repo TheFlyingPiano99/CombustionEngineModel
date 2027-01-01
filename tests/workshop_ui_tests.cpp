@@ -25,6 +25,8 @@
 #include <cstdio>
 #include <stdexcept>
 
+using namespace SimulatorSandbox;
+
 namespace {
     void require(bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
@@ -157,11 +159,11 @@ namespace {
         Input input;
         canvas.start(width,height);
         Frame frame(canvas,input);
-        EngineDashboardData data;
+        DashboardData data;
         data.world.locationIndex=2;
         gui.update(data,0);
         auto click=[&](float x,float y) {
-            EngineControlInput change;
+            ControlInput change;
             input.mouse={x,y};
             input.clicked[0]=input.buttons[0]=true;
             require(gui.readWorkshopMenus(change),"Workshop destination button must capture the click");
@@ -191,13 +193,13 @@ namespace {
         Input input;
         canvas.start(width,height);
         Frame frame(canvas,input);
-        EngineDashboardData data;
+        DashboardData data;
         using namespace std::chrono;
         data.world.clock={{2024y/January/31,15*60+27},3600,false,false};
         gui.update(data,0);
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         auto click=[&](int row,float x=881.f) {
-            EngineControlInput change,release;
+            ControlInput change,release;
             input.mouse={x,190.f+28*row};
             input.clicked[0]=input.buttons[0]=true;
             require(gui.readWorkshopMenus(change),"Clock controls must capture the pointer");
@@ -252,7 +254,7 @@ namespace {
         };
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         auto step=[&] {
-            EngineControlInput change;
+            ControlInput change;
             gui.readWorkshopMenus(change);
             input={};
             return change;
@@ -917,7 +919,7 @@ namespace {
 
     void pickingMatchesMountedDrawing() {
         using namespace workshop_ui;
-        const auto stand = test_stand::layout(EngineSceneModel::v8);
+        const auto stand = test_stand::layout(SceneModel::v8);
         for (auto station : {workshop::Station::console, workshop::Station::desk, workshop::Station::radio}) {
             const auto surface = workshop::surface(station, stand, -2.0f);
             const auto transform = surface.canvasToWorld(width, height);
@@ -955,7 +957,7 @@ namespace {
     }
 
     void stationSelectionUsesPhysicalFurniture() {
-        const auto stand = test_stand::layout(EngineSceneModel::v8);
+        const auto stand = test_stand::layout(SceneModel::v8);
         for (auto station : {workshop::Station::console, workshop::Station::desk, workshop::Station::radio}) {
             const auto surface = workshop::surface(station, stand, -2.0f);
             const auto back = Vector3Subtract(surface.boardCenter(), Vector3Scale(surface.normal(), 0.5f));
@@ -978,7 +980,7 @@ namespace {
         require(hit && hit->x == 3 && hit->y == 0, "Dragging must project the pointer onto the deck");
         require(!workshop::floorPoint({0, 0, 4}, {1, 0, 0}, 0) &&
                 !workshop::floorPoint({0, 0, 4}, {0, 0, 1}, 0), "Parallel and skyward rays must not move equipment");
-        constexpr auto model = EngineSceneModel::v8;
+        constexpr auto model = SceneModel::v8;
         EngineLayout<float> block;
         block.shell.push_back(ShellPart<float>::box({2, 1, 3}, {1, 2, 1}));
         block.shell.push_back(ShellPart<float>::cylinder({3, 1, 3}, {5, 1, 3}, .5f, .5f));
@@ -998,8 +1000,8 @@ namespace {
                 std::abs(moved.first_m[0] - base.first_m[0] - 0.5f) < 1e-5f &&
                 moved.first_m[1] == base.first_m[1], "Dragging a horizontal rake must not change nozzle height");
         using namespace test_stand;
-        for (auto engine : {EngineSceneModel::v8, EngineSceneModel::v12, EngineSceneModel::singleTwoStroke}) {
-            const float diameter = engine == EngineSceneModel::v12 ? 3.4f : engine == model ? 2.1f : .45f;
+        for (auto engine : {SceneModel::v8, SceneModel::v12, SceneModel::singleTwoStroke}) {
+            const float diameter = engine == SceneModel::v12 ? 3.4f : engine == model ? 2.1f : .45f;
             const auto limits = flowObstacleOffsetRange(engine, diameter);
             for (int i : {0, 1}) {
                 const float far = i ? 100.f : -100.f;
@@ -1020,7 +1022,7 @@ namespace {
     }
 
     void radioCableClearsStand() {
-        for (auto model : {EngineSceneModel::v8, EngineSceneModel::v12, EngineSceneModel::singleTwoStroke}) {
+        for (auto model : {SceneModel::v8, SceneModel::v12, SceneModel::singleTwoStroke}) {
             const auto stand = test_stand::layout(model);
             const auto route = workshop::radioCableRoute(stand, -2.f);
             const auto cart = workshop::cartSpot(stand);
@@ -1041,17 +1043,17 @@ namespace {
 
     void workshopEquipmentAcrossEngines() {
         using namespace test_stand;
-        for (const auto model : {EngineSceneModel::v8, EngineSceneModel::v12, EngineSceneModel::singleTwoStroke}) {
-            const float diameter = model == EngineSceneModel::v12 ? 3.4f :
-                model == EngineSceneModel::v8 ? 2.1f : .45f;
+        for (const auto model : {SceneModel::v8, SceneModel::v12, SceneModel::singleTwoStroke}) {
+            const float diameter = model == SceneModel::v12 ? 3.4f :
+                model == SceneModel::v8 ? 2.1f : .45f;
             for (const bool level : {false, true}) {
-                const auto reference = smokeRake(EngineSceneModel::v8, 2.1f, .4f, level, 1.5f, {.3f, .45f});
+                const auto reference = smokeRake(SceneModel::v8, 2.1f, .4f, level, 1.5f, {.3f, .45f});
                 const auto rake = smokeRake(model, diameter, .4f, level, 1.5f, {.3f, .45f});
                 require(rake.x_m == reference.x_m && rake.count == reference.count, "Rake must keep its position");
                 for (int i = 0; i < rake.count; ++i) {
                     const auto a = rake.nozzle(i), b = reference.nozzle(i);
                     require(a[0] == b[0] && std::abs((a[1] - floorHeight_m(model, diameter)) -
-                            (b[1] - floorHeight_m(EngineSceneModel::v8, 2.1f))) < 1e-5f,
+                            (b[1] - floorHeight_m(SceneModel::v8, 2.1f))) < 1e-5f,
                             "Nozzles must retain their spacing and height above the workshop floor");
                 }
             }
@@ -1073,7 +1075,7 @@ namespace {
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
         Frame frame(canvas, pointer);
         GUI gui;
-        EngineDashboardData data;
+        DashboardData data;
         data.hasCoolingSystem = data.hasLubricationSystem = true;
         data.oilTank = {.82, .012};
         data.coolantTank = {.64, 0};
@@ -1101,7 +1103,7 @@ namespace {
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
         Frame frame(canvas, pointer);
         GUI gui;
-        EngineDashboardData data;
+        DashboardData data;
         data.electrics.emplace();
         gui.update(data, 0);
         const Vector2 electricButton{67, 64}, batteryTile{66, 193};
@@ -1114,7 +1116,7 @@ namespace {
         click(electricButton, true);
         data.electrics->gridPower_W = 630.f;
         gui.draw(data, false);
-        using Supply = EngineControlInput::SupplyControl;
+        using Supply = ControlInput::SupplyControl;
         const Vector2 tapUp{600, 710};
         require(click({95, 710}, true).supplyControl == Supply::lamp, "Lamp belongs to the electric page");
         const auto up = click(tapUp, true);
@@ -1168,7 +1170,7 @@ namespace {
         Input input;
         Frame frame(canvas, input);
         GUI gui;
-        EngineDashboardData data;
+        DashboardData data;
         data.engineBlockPose.emplace();
         data.exhaustPressureWave_kPa.assign(5000, 100.f);
         data.exhaustPressureWave_kPa[321] = 120.f;
@@ -1361,7 +1363,7 @@ namespace {
         canvas.start(width, height);
         Frame frame(canvas, pointer);
         GUI gui;
-        EngineDashboardData data;
+        DashboardData data;
         data.viewSettings.emplace();
         data.editor.emplace();
         gui.update(data, 0);
@@ -1369,10 +1371,10 @@ namespace {
         const auto click = [&](int row, float x) {
             pointer.mouse = {x, 280.f + 28 * row};
             pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
-            EngineControlInput input;
+            ControlInput input;
             require(gui.readWorkshopMenus(input), "Audio controls must capture the pointer above the stations");
             pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = false;
-            EngineControlInput released;
+            ControlInput released;
             gui.readWorkshopMenus(released);
             return input;
         };
@@ -1396,7 +1398,7 @@ namespace {
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::world);
         pointer.mouse={881,190+28*15};
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=true;
-        EngineControlInput fps,release;
+        ControlInput fps,release;
         require(gui.readWorkshopMenus(fps) && fps.viewSettings &&
                 std::abs(fps.viewSettings->scenery.minimumFps-37)<2,
                 "World keeps only the FPS slider after the workshop controls");
@@ -1407,14 +1409,14 @@ namespace {
         for (int row : {1,13,14,0}) {
             pointer.mouse={881.f,190.f+28*row};
             pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=true;
-            EngineControlInput action;
+            ControlInput action;
             gui.readWorkshopMenus(action);
             require(!action.showWorkshops && !action.workshopLocationChange && !action.planetViewToggle &&
                     (!action.viewSettings || action.viewSettings->scenery==data.viewSettings->scenery) &&
                     action.openPlaceSearch==(row==0),
                     "Free flight keeps place search but hides workshop destinations and their hit targets");
             pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=false;
-            EngineControlInput release;
+            ControlInput release;
             gui.readWorkshopMenus(release);
         }
         data.world.freeCamera=false;
@@ -1424,7 +1426,7 @@ namespace {
         gui.toggleWorkshopMenu(GUI::WorkshopMenu::atmosphere);
         pointer.mouse = {941,310};
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
-        EngineControlInput air;
+        ControlInput air;
         require(gui.readWorkshopMenus(air) && air.atmosphere && air.atmosphere->pressure_kPa < 70 &&
                 air.atmosphere->temperature_C < 0, "Altitude slider sets both pressure and temperature");
         gui.drawWorkshopMenus(data);
@@ -1437,9 +1439,9 @@ namespace {
         canvas.start(width, height);
         Frame frame(canvas, pointer);
         GUI gui;
-        EngineSceneState<float> scene;
+        SceneState<float> scene;
         scene.layout = std::make_shared<EngineLayout<float>>();
-        EngineDashboardData data;
+        DashboardData data;
         data.viewSettings.emplace();
         data.editor.emplace();
         data.schematicScene = &scene;
@@ -1516,7 +1518,7 @@ namespace {
                 "Chase camera must face ahead from behind without resetting zoom");
         chase.advance(.016f,0,false,{},-40);
         require(chase.zoom==40,"Extended chase zoom limit");
-        const auto hall=hangar::hall(EngineSceneModel::v8,2.1f);
+        const auto hall=hangar::hall(SceneModel::v8,2.1f);
         const auto distance=[&](float x,float y,float height) {
             return workshop::hangarSurfaceDistance(hall,{x,y,hall.floor_m+height});
         };
@@ -1581,7 +1583,7 @@ namespace {
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT] = pointer.clicked[GLFW_MOUSE_BUTTON_LEFT] = true;
         Frame frame(canvas, pointer);
         GUI gui;
-        EngineDashboardData data;
+        DashboardData data;
         const auto press = [&](float x) {
             gui.update(data, 0);
             pointer.mouse = {x, 578};
@@ -1606,12 +1608,12 @@ namespace {
         Input pointer;
         canvas.start(width, height);
         Frame frame(canvas, pointer);
-        EngineSceneState<float> scene;
+        SceneState<float> scene;
         auto layout = std::make_shared<EngineLayout<float>>();
         layout->shafts.push_back({ShaftRole::crankshaft});
         layout->shafts.push_back({ShaftRole::propeller});
         scene.layout = layout;
-        EngineDashboardData data;
+        DashboardData data;
         data.engineName = "Test";
         data.viewSettings.emplace();
         data.editor.emplace();

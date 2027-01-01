@@ -7,6 +7,8 @@
 #include "gas/cylinder_wall.hpp"
 #include "gas/runner_network.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 template<class T> class ShaftCycle;
 template<class T> class ThermalCircuit;
@@ -492,3 +494,5 @@ private:
     }
 };
 }
+
+} // namespace SimulatorSandbox

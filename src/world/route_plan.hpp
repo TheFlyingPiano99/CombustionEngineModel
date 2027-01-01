@@ -1,6 +1,8 @@
 #pragma once
 #include "world/route_contacts.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes::pavement {
 // Local metres. Outer loops have positive signed area and holes negative.
 using Ring=std::vector<XY>;
@@ -54,3 +56,5 @@ using Contours=std::vector<std::vector<Vec>>;
 std::optional<Contours> heights(const Sheet&,const Sweep&,const Shape& samples,
                                std::span<const Mode> modes={},double reach=5);
 }
+
+} // namespace SimulatorSandbox

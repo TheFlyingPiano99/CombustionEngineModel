@@ -4,6 +4,8 @@
 #include <cmath>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace terrain {
 struct ElevationBlend {
     float start=0,goal=0,value=0,phase=1,delta=0;
@@ -171,3 +173,5 @@ inline float coreDistance_m(float x,float y,float dz) {
     return std::sqrt(x*x+y*y+dz*dz);
 }
 }
+
+} // namespace SimulatorSandbox

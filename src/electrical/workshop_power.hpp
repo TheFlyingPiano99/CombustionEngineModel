@@ -1,5 +1,7 @@
 #pragma once
 
+namespace SimulatorSandbox {
+
 struct WorkshopPower {
     bool lamp = true;
     float volume = 0.7f;
@@ -8,3 +10,5 @@ struct WorkshopPower {
     float tap = 1, diode = 0.8f, trim = 1;
     bool operator==(const WorkshopPower&) const = default;
 };
+
+} // namespace SimulatorSandbox

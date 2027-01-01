@@ -2,6 +2,8 @@
 #include "gas/mixture_properties.hpp"
 #include <numeric>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A small displacement can do less work than one float ULP of the
 // chamber energy. Integrate the isentrope with gamma frozen locally
@@ -135,3 +137,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

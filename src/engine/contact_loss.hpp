@@ -1,6 +1,8 @@
 #pragma once
 #include "editor/engine_document.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // The lubricant film is common to parallel feeds. Their shares cancel
 // between gallery flow, oil demand and film volume (lubrication.hpp).
@@ -126,3 +128,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

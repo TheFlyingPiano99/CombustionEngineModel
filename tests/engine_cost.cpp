@@ -25,6 +25,8 @@ struct Meter {
 #include "editor/engine_document.hpp"
 #include "engine/timed_shaft.hpp"
 
+using namespace SimulatorSandbox;
+
 // One full-detail engine on one thread. Repeat the first engine's
 // prescribed flight disturbances. Never include assembly in tick time.
 int main(int argc, char** argv) try {

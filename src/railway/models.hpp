@@ -2,7 +2,7 @@
 #include "railway/stock.hpp"
 #include "render/fbx_model.hpp"
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 // The directional atlas bakes this same FBX stock in a neutral pose.
 inline fbx::Triangles portrait(const Prototype& d,const fbx::Model& model,float scale) {
     auto mesh=model.require("Body");

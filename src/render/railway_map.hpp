@@ -3,7 +3,7 @@
 #include <utility>
 #include "ui/map_weather.hpp"
 
-namespace inventory {
+namespace SimulatorSandbox::inventory {
 // Pick the symbols on the last printed sheet. A train can move between
 // the press and release, and the paper itself moves in the wind.
 class RailwayMap {

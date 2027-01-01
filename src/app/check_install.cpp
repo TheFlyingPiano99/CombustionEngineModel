@@ -5,7 +5,9 @@
 #include "character/character_model.hpp"
 #include "railway/models.hpp"
 
-void engine_paths::checkResources() {
+namespace SimulatorSandbox {
+
+void paths::checkResources() {
     static constexpr const char* files[] = {
 #include "runtime_files.inc"
     };
@@ -26,3 +28,5 @@ void engine_paths::checkResources() {
         }
     }
 }
+
+} // namespace SimulatorSandbox

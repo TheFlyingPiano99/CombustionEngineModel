@@ -4,7 +4,7 @@
 #include <cmath>
 #include <string_view>
 
-namespace workshop_ui {
+namespace SimulatorSandbox::workshop_ui {
     namespace {
         thread_local Canvas* canvas = nullptr;
         thread_local Input* input = nullptr;

@@ -16,14 +16,14 @@ Vector3 sprig(float angle,float radius,float height) {
 struct TrunkRing { Vector3 centre; float radius; };
 void trunk(Mesh& mesh,float aspect,float pitch,float phase,std::initializer_list<TrunkRing> sections) {
     constexpr int sides=10;
-    std::array<EngineSceneVertex,sides+1> previous;
+    std::array<SceneVertex,sides+1> previous;
     float v=phase;
     for(auto it=sections.begin();it!=sections.end();++it) {
         const auto& a=it==sections.begin()?*it:it[-1];
         const auto& b=it+1==sections.end()?*it:it[1];
         const auto axis=Vector3Subtract(b.centre,a.centre);
         v+=barkLength(Vector3Subtract(it->centre,a.centre),aspect)/pitch;
-        std::array<EngineSceneVertex,sides+1> rim;
+        std::array<SceneVertex,sides+1> rim;
         for(int j=0;j<sides;++j) {
             const auto spoke=sprig(tau*j/sides,1,0);
             auto normal=spoke;
@@ -47,7 +47,7 @@ void trunk(Mesh& mesh,float aspect,float pitch,float phase,std::initializer_list
 
 struct TreeAsset {
     Mesh mesh;
-    std::vector<EngineScene::Leaf> leaves;
+    std::vector<Scene::Leaf> leaves;
 };
 void growTree(TreeAsset& tree,int asset) {
     auto& mesh=tree.mesh;
@@ -100,7 +100,7 @@ void growTree(TreeAsset& tree,int asset) {
                 Vector3Add(Vector3Scale(frame.seam,std::cos(angle)),Vector3Scale(tangent,std::sin(angle)));
             const auto n=Vector3Normalize(Vector3Add(Vector3Scale(spoke,length+inset),Vector3Scale(d,base-tip)));
             const float u=frame.u+float(i)/sides;
-            return std::array<EngineSceneVertex,2>{{
+            return std::array<SceneVertex,2>{{
                 {Vector3Add(start,Vector3Scale(spoke,base)),n,{u,v0,std::min(1.f,base*70),woodTag}},
                 {Vector3Add(b,Vector3Scale(spoke,tip)),n,{u,frame.v,std::min(1.f,tip*70),woodTag}}}};
         };
@@ -127,7 +127,7 @@ void growTree(TreeAsset& tree,int asset) {
         const auto axis=Vector3Scale(Vector3Normalize(heading),size.x/inkLength);
         const auto wide=Vector3Scale(Vector3Normalize(Vector3CrossProduct(axis,Vector3CrossProduct(across,axis))),
                                      .5f*size.y/inkWidth);
-        EngineScene::Leaf leaf{stem,axis,{wide.x,wide.y,wide.z,tint*(.85f+.30f*noise(key+6))}};
+        Scene::Leaf leaf{stem,axis,{wide.x,wide.y,wide.z,tint*(.85f+.30f*noise(key+6))}};
         const auto fits=[&] {
             for(float x:{-1.f,1.f}) for(float y:{0.f,1.f}) {
                 const auto p=leaf.corner(x,y,captureHeight_m(species));

@@ -2,6 +2,8 @@
 #include "world/map_tile.hpp"
 #include "world/route_curve.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 inline mvt::Path tilePath(TileKey key,std::span<const PlanSample> plan) {
     constexpr double scale=1<<(elevationZoom-generalZoom);
@@ -29,3 +31,5 @@ inline void projectTileCurve(TileKey key,mvt::Path& path,bool rail) {
     if(way.points.size()>2) path=tilePath(key,planCurve(way,LocalFrame(tileCenter(key))));
 }
 }
+
+} // namespace SimulatorSandbox

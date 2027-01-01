@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace scripture {
 
 struct Edition { const char* code; const char* title; int rows; };
@@ -117,3 +119,5 @@ private:
     int entries() const;
 };
 } // namespace scripture
+
+} // namespace SimulatorSandbox

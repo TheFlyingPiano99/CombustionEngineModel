@@ -4,6 +4,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace workshop_ui {
 struct Glyph {
     int width{}, height{}, left{}, top{}, advance{};
@@ -29,3 +31,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

@@ -6,7 +6,7 @@
 #include <optional>
 #include <thread>
 
-namespace workshop_radio {
+namespace SimulatorSandbox::workshop_radio {
     class RadioStream {
     public:
         using Fetch = std::function<bool(const std::string&, const Download&)>;

@@ -5,6 +5,8 @@
 #include <future>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 namespace engine_document {
 namespace {
     // Steam Runtime 4 supplies SDL3 and D-Bus but no Zenity or KDialog.
@@ -48,7 +50,7 @@ bool retrySimulation(const char* message) {
 Selection chooseFile(bool save) {
     using namespace std::chrono_literals;
     DialogSession session;
-    const auto directory = engine_paths::data() / "saves";
+    const auto directory = paths::data() / "saves";
     std::filesystem::create_directories(directory);
     const auto initial = save ? directory / "engine.xml" : directory;
     const SDL_DialogFileFilter filter{"Engine configuration", "xml"};
@@ -68,3 +70,5 @@ Selection chooseFile(bool save) {
     return file;
 }
 }
+
+} // namespace SimulatorSandbox

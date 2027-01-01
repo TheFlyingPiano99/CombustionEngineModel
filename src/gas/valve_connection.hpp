@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include "gas/gas_connection.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     Cam-driven poppet valve that sets the flow area of a gas connection from the crankshaft angle.
 
@@ -114,3 +116,5 @@ private:
     bool initialized = false;
     GasConnection<T>* gasConnection = nullptr;
 };
+
+} // namespace SimulatorSandbox

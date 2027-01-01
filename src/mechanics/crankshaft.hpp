@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+namespace SimulatorSandbox {
 
 template<class T>
 class Crankshaft : public MechanicalComponent<T> {
@@ -173,3 +174,5 @@ private:
     T momentOfInertia_kgm2 = T(1);
     T frictionCoefficient_Nms = T(0);
 };
+
+} // namespace SimulatorSandbox

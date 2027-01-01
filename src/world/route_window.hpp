@@ -2,6 +2,8 @@
 #include "world/route_spans.hpp"
 #include <set>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 
 // Use the nearest edge and guard the horizontal view cone by the
@@ -88,3 +90,5 @@ struct Window {
     }
 };
 }
+
+} // namespace SimulatorSandbox

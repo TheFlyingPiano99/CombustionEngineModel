@@ -7,8 +7,8 @@
 #include <cstring>
 #include <vector>
 
-namespace trains {
-using Batch=std::vector<EngineSceneVertex>;
+namespace SimulatorSandbox::trains {
+using Batch=std::vector<SceneVertex>;
 struct Region {
     size_t offset;
     uint32_t count;
@@ -54,7 +54,7 @@ public:
         mapped={};
         transfer=nullptr;
     }
-    std::shared_ptr<const Slice> put(std::span<const EngineSceneVertex> vertices,
+    std::shared_ptr<const Slice> put(std::span<const SceneVertex> vertices,
                                      std::shared_ptr<const Batch> fixed={}) {
         auto fail=[&]()->std::shared_ptr<const Slice>{++dropped;return {};};
         size_t moving=0;
@@ -64,7 +64,7 @@ public:
         std::array<Transfer::Range,2> changes{};
         size_t dirty=0;
         if(fixed && !fixed->empty()) {
-            auto size=fixed->size()*sizeof(EngineSceneVertex);
+            auto size=fixed->size()*sizeof(SceneVertex);
             if(size>stationBytes) return fail();
             // The immutable CPU batch identity is also the cache key.
             size_t index=resident.size();

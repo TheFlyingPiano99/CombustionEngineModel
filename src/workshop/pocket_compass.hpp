@@ -5,6 +5,8 @@
 #include <numbers>
 #include "ui/primitives.hpp"
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 
 // Heading is clockwise from world +Y. Needle error is measured in the
@@ -96,3 +98,5 @@ private:
 };
 
 } // namespace workshop
+
+} // namespace SimulatorSandbox

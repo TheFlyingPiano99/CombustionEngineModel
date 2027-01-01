@@ -2,6 +2,8 @@
 #include "render/inventory.hpp"
 #include "ui/bible.hpp"
 
+namespace SimulatorSandbox {
+
 namespace inventory {
 
 // The hinge is the book's origin. Positive z faces the reader. A spread
@@ -59,3 +61,5 @@ struct BookMesh {
     }
 };
 } // namespace inventory
+
+} // namespace SimulatorSandbox

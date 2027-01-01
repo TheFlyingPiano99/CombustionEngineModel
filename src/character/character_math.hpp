@@ -1,6 +1,8 @@
 #pragma once
 #include "common/linearalgebra.hpp"
 
+namespace SimulatorSandbox {
+
 // Keep the rig's public names bound to the shared types and operations.
 namespace character {
     using linearalgebra::Vec3;
@@ -20,3 +22,5 @@ namespace character {
     using linearalgebra::fromTo;
     using linearalgebra::slerp;
 }
+
+} // namespace SimulatorSandbox

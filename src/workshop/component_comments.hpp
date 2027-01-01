@@ -3,7 +3,7 @@
 #include "workshop/dialogue.hpp"
 #include <format>
 
-namespace workshop {
+namespace SimulatorSandbox::workshop {
     // Identify hardware by its simulation role, never by a drawing label, an
     // engine preset or the order in which the designer added the parts.
     template<class T>

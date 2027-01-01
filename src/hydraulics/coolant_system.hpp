@@ -14,6 +14,8 @@
 #include "mechanics/mechanical_component.hpp"
 #include "gas/pipe_component.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     Liquid cooling loop: water-glycol in the cylinder jackets, a crank-driven pump, manual radiator valves and a
     radiator in the propeller slipstream.
@@ -276,3 +278,5 @@ private:
     T meanOilHeat_W = T(0);
     T meanRadiatorHeat_W = T(0);
 };
+
+} // namespace SimulatorSandbox

@@ -1,5 +1,7 @@
 #pragma once
 
+namespace SimulatorSandbox {
+
 namespace terrain {
 // A fixed ground lattice. The frame-rate controller only moves object
 // mesh/card transitions; it never resizes the terrain or its atlas.
@@ -15,3 +17,5 @@ struct Lod {
     static constexpr Band regional(float radius) { return {.8f*radius,radius}; }
 };
 }
+
+} // namespace SimulatorSandbox

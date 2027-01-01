@@ -5,8 +5,10 @@
 #include <string>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace fbx {
-using Triangles = std::vector<EngineSceneVertex>;
+using Triangles = std::vector<SceneVertex>;
 using Parts = std::map<std::string,Triangles,std::less<>>;
 
 struct Model {
@@ -20,3 +22,5 @@ Model load(const std::filesystem::path& path);
 std::filesystem::path assetPath(std::string_view name);
 const Model& asset(std::string_view name);
 }
+
+} // namespace SimulatorSandbox

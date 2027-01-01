@@ -15,6 +15,7 @@ layout(push_constant) uniform Camera {
     vec4 eye;
 } camera;
 #define MAPPED_WATER
+#define SCENE_DEPTH_BANDS
 #include "lighting.glsl"
 layout(location = 0) out vec4 pixel;
 layout(set=0,binding=3) uniform sampler2DArray plantAtlas;
@@ -279,7 +280,8 @@ vec3 transportation(uint start, vec2 p, vec2 rise, float equator, vec3 base, flo
     float nearestCurve=1e6;
     bool railCurve=false;
     bool meshRoads=distance(worldPosition,lighting.roadPatch.xyz)<lighting.roadPatch.w;
-    int owner=uploadedRoute();
+    // Far terrain has no mesh owner, even inside the upload disk.
+    int owner=farScenePass() ? 0 : uploadedRoute();
     bool cellMesh=owner<0;
     bool uncovered=owner==0 && lighting.roadPatch.w==0.;
     uint crossingRoad=0u;
@@ -814,12 +816,9 @@ vec3 bladeColor(float t,float seed) {
     return plantColor(32)*(light+vec3(.30,.10,-.09)*(seed-.5))*(1.-.17*lighting.wetness.y);
 }
 
-// Compare against the eight directional canopy depth captures.
-
-// Compare the reconstructed point to the light-facing projection, even
-// outside the last shadow cascade. Each model has its own rotated sun.
+// Only near cards sample the light-facing canopy depth capture.
 float canopyVisibility(int asset,vec3 point,vec2 extent,float yaw,float lod) {
-    if(lighting.source.z<=0.) return 1.;
+    if(lighting.source.z<=0. || farScenePass()) return 1.;
     vec2 axis=lighting.source.xy;
     float heading=dot(axis,axis)>.0000001 ? atan(axis.x,-axis.y) : 0.;
     float sector=mod(floor((heading-yaw)*1.273239545+.5),8.);

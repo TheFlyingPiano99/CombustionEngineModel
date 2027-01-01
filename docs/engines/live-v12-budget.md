@@ -76,8 +76,8 @@ cmake --build build/stable --config Release --target ALL_BUILD stand_cost --para
 ctest --test-dir build/stable -C Release --output-on-failure
 ./build/stable/Release/stand_cost.exe engines
 ./build/stable/Release/engine_replay_tests.exe engines --stock-qualification
-./build/stable/Release/engine_scene_tests.exe engines --predictive-petrol
-./build/stable/Release/engine_scene_tests.exe engines --predictive-road-fixed
+./build/stable/Release/scene_tests.exe engines --predictive-petrol
+./build/stable/Release/scene_tests.exe engines --predictive-road-fixed
 ./tests/Measure-EngineCost.ps1 -Interactive -CompareFull -Build build/stable
 ./tests/Measure-EngineCost.ps1 -Interactive -CompareFull -FixedLive -Build build/stable
 ./tests/Measure-EngineCost.ps1 -Interactive -CompareFull -FixedLive -FixedTickUs 250 -Build build/stable

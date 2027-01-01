@@ -10,7 +10,7 @@
 #include <curl/curl.h>
 #endif
 
-namespace workshop_radio {
+namespace SimulatorSandbox::workshop_radio {
     // The station directory is community maintained. Accept only direct TLS
     // audio URLs, with normal certificate checks, no credentials or cookies.
     bool download(const std::string& url, const Download& sink) {

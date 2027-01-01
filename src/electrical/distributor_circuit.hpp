@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 // One distributor's terminals in firing sequence. Cylinder numbers are stable
 // identifiers, not offsets in the drawing (deletion may change those).
 struct DistributorCircuit {
@@ -42,3 +44,5 @@ struct DistributorCircuit {
         }
     }
 };
+
+} // namespace SimulatorSandbox

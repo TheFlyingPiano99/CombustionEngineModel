@@ -5,6 +5,8 @@
 #include <numbers>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 /*
     Sound of a gear-driven centrifugal supercharger, synthesized at the audio output rate from the impeller speed,
     the work the impellers do on the charge and the power lost in the slipping drive clutch.
@@ -179,3 +181,5 @@ private:
     double rushNormalization = 0, grindNormalization = 0;
     std::uint64_t noiseState = 0x9E3779B97F4A7C15ULL;
 };
+
+} // namespace SimulatorSandbox

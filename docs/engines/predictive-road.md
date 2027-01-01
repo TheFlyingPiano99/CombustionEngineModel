@@ -138,8 +138,8 @@ hidden Vulkan diagnostic separately from other tests and builds.
 
 ```powershell
 tests/Test-EngineCandidate.ps1
-cmake --build build --config Release --target engine_scene_tests engine_replay_tests PassingThrough
-build/Release/engine_scene_tests.exe engines --predictive-road
+cmake --build build --config Release --target scene_tests engine_replay_tests PassingThrough
+build/Release/scene_tests.exe engines --predictive-road
 ctest --test-dir build -C Release --output-on-failure
 & "build/Release/PassingThrough.exe" --engine-road-predictive > build/road-world.csv
 tests/Measure-EngineBaseline.ps1 -Path build/road-world.csv -PredictiveRoad

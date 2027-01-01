@@ -22,7 +22,7 @@ foreach ($stand in $stands) {
     if ($stand.solver -ne 'predictive') { throw "Unexpected solver for $($stand.drawing)" }
 }
 $rows[0] | Write-Host
-& (Join-Path $Build 'engine_scene_tests.exe') "$PSScriptRoot/../engines" --predictive-road | Out-Host
+& (Join-Path $Build 'scene_tests.exe') "$PSScriptRoot/../engines" --predictive-road | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Driving, towing or recovery failed' }
 $measure = Join-Path $PSScriptRoot 'Measure-EngineBaseline.ps1'
 if ($Recovery) {

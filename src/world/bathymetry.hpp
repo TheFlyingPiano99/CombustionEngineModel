@@ -2,6 +2,8 @@
 #include "world/map_tile.hpp"
 #include <cctype>
 
+namespace SimulatorSandbox {
+
 namespace world {
 // The high zoom Terrarium imagery flattens stretches of ocean to zero.
 // Request the coarser bathymetric product separately from ground heights.
@@ -170,3 +172,5 @@ inline float fordDepth(const DepthWindow& depths,const MapWindow& maps,TileKey k
     return std::max(.01f,std::lerp(std::min(ramp,bed),bed,t*t*(3-2*t)));
 }
 } // namespace world
+
+} // namespace SimulatorSandbox

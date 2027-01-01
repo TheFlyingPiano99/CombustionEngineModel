@@ -2,6 +2,8 @@
 #include "render/road_plan.hpp"
 #include <span>
 
+namespace SimulatorSandbox {
+
 namespace roads {
 // Subtract actual deck intervals from the source ways, not from a set
 // of road samples at an unrelated pitch. Ring planes are shared by both
@@ -73,3 +75,5 @@ struct DeckIndex {
     }
 };
 } // namespace roads
+
+} // namespace SimulatorSandbox

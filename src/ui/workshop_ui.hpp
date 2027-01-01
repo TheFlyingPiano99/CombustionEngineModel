@@ -7,6 +7,8 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
+namespace SimulatorSandbox {
+
 enum { MOUSE_CURSOR_DEFAULT, MOUSE_CURSOR_POINTING_HAND, MOUSE_CURSOR_RESIZE_ALL };
 
 namespace workshop_ui {
@@ -92,3 +94,5 @@ namespace workshop_ui {
     float textWidth(const char* text, float size);
     void text(const char* text, Vector2 position, float size, Color color);
 }
+
+} // namespace SimulatorSandbox

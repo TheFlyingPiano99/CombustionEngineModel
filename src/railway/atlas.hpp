@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 // Local metres in the same revision as the operational snapshot.
 struct Atlas {
     struct Stop { Vector3 position; std::string name; };

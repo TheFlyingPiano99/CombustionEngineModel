@@ -2,6 +2,8 @@
 #include "render/bridge_surface.hpp"
 #include "render/railway.hpp"
 
+namespace SimulatorSandbox {
+
 // ENU metres throughout, until the final vertex upload.
 namespace roads {
 using railway::direction;
@@ -447,3 +449,5 @@ struct Plan {
     }
 };
 } // namespace roads
+
+} // namespace SimulatorSandbox

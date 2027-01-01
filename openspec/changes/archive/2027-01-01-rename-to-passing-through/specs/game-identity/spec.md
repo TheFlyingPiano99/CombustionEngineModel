@@ -18,12 +18,20 @@ The game SHALL identify itself as `Passing Through` in window titles, applicatio
 - **THEN** the dialog caption reads `Passing Through`
 
 ### Requirement: Build and launch identity
-The project and build target SHALL use `PassingThrough` and the game executable SHALL use the base name `PassingThrough`.
+The CMake project SHALL use `SimulatorSandbox`. The game build target SHALL use `PassingThrough` and the game executable SHALL use the base name `PassingThrough`.
 
 #### Scenario: Launch a clean build
 - **WHEN** a developer builds the game and follows the release or route preview instructions
 - **THEN** the corresponding launcher and test scripts locate the renamed executable, including any documented preview version suffix
 - **AND** process checks detect a running game
+
+### Requirement: Simulator identity
+First-party C++ types and subsystem namespaces SHALL belong to `SimulatorSandbox`. The shared scene and view SHALL use names independent of the simulated combustion engine.
+
+#### Scenario: Compile a scene consumer
+- **WHEN** a developer includes the scene and Vulkan view headers
+- **THEN** the public types include `SimulatorSandbox::Scene` and `SimulatorSandbox::VulkanView`
+- **AND** Vulkan identifies the engine as `SimulatorSandbox` and the application as `Passing Through`
 
 ### Requirement: Project references
 Project documentation and shipped model creator metadata SHALL use `Passing Through`. HTTP product tokens SHALL use `PassingThrough`.

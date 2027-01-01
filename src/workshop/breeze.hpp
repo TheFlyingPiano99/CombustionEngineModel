@@ -1,6 +1,8 @@
 #pragma once
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 // Horizontal air velocity in m/s. Both solvers and the canal use simulation
 // time, so the slow variations are independent of frame rate and pause.
@@ -20,3 +22,5 @@ struct Breeze {
     float speedSquared() const { return x*x + y*y; }
 };
 }
+
+} // namespace SimulatorSandbox

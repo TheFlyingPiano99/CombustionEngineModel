@@ -177,9 +177,9 @@ Run each benchmark separately. The rendered commands require Vulkan.
 
 ```powershell
 tests/Test-EngineCandidate.ps1
-cmake --build build --config Release --target engine_scene_tests engine_replay_tests PassingThrough
-build/Release/engine_scene_tests.exe engines --predictive-road-fixed
-build/Release/engine_scene_tests.exe engines --predictive-road
+cmake --build build --config Release --target scene_tests engine_replay_tests PassingThrough
+build/Release/scene_tests.exe engines --predictive-road-fixed
+build/Release/scene_tests.exe engines --predictive-road
 build/Release/engine_replay_tests.exe engines --mesh-budget
 & "build/Release/PassingThrough.exe" --engine-road-predictive > build/tick-world.csv
 tests/Measure-EngineBaseline.ps1 -Path build/tick-world.csv -PredictiveRoad

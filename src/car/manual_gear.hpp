@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 
+namespace SimulatorSandbox {
+
 struct ManualGear {
     // Reverse, neutral, four original gears (direct fourth), then
     // progressively closer overdrives for cruising on the road.
@@ -12,3 +14,5 @@ struct ManualGear {
     float clutchEngagement=0;
     float ratio(bool low) const { return speeds[currentGear+1]*(low?1.87f:1.f); }
 };
+
+} // namespace SimulatorSandbox

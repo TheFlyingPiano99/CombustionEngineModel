@@ -5,6 +5,8 @@
 #include <mutex>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace vehicle_audio {
 // The engine owner publishes signed outlet flow, never a synthesizer or
 // a reference to a live solver. A cold start creates a new feed.
@@ -66,3 +68,5 @@ private:
     unsigned end{},size{},dropped{};
 };
 }
+
+} // namespace SimulatorSandbox

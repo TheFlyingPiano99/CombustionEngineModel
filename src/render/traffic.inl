@@ -1,4 +1,4 @@
-std::shared_ptr<const traffic::Scenery> EngineScene::buildTrafficScenery(std::span<const Instance> forest) const {
+std::shared_ptr<const traffic::Scenery> Scene::buildTrafficScenery(std::span<const Instance> forest) const {
     constexpr float u=unitsPerMeter;
     std::vector<traffic::Barrier> nearby;
     nearby.reserve(std::min<size_t>(houses.size()+towers.size()+forest.size(),131072));
@@ -20,7 +20,7 @@ std::shared_ptr<const traffic::Scenery> EngineScene::buildTrafficScenery(std::sp
     return std::make_shared<traffic::Scenery>(std::move(nearby));
 }
 
-void EngineScene::updateRoadTraffic(float seconds) {
+void Scene::updateRoadTraffic(float seconds) {
     constexpr float u=unitsPerMeter;
     if(!(seconds>0)) return;
     const auto& roads=trafficNetwork();
@@ -75,7 +75,7 @@ void EngineScene::updateRoadTraffic(float seconds) {
 
 // Bake each coach and a single outward-facing wheel once, not once per
 // car per frame. The road version omits subpixel trim and interior hardware.
-const EngineScene::TrafficModels& EngineScene::trafficCarModels() {
+const Scene::TrafficModels& Scene::trafficCarModels() {
     static const auto assets=[] {
         TrafficModels result;
         auto jig=std::make_unique<Car>();
@@ -98,7 +98,7 @@ const EngineScene::TrafficModels& EngineScene::trafficCarModels() {
     return assets;
 }
 
-EngineScene::TrafficDraw EngineScene::trafficDraw(const traffic::Pose& car,Vector3 eye,Vector3 forward,
+Scene::TrafficDraw Scene::trafficDraw(const traffic::Pose& car,Vector3 eye,Vector3 forward,
                                                   float coneCos,const std::array<float,4>& stroke) {
     const auto& c=car.spec();
     const auto origin=meters(car.p.x,car.p.y,car.z);
@@ -130,7 +130,7 @@ EngineScene::TrafficDraw EngineScene::trafficDraw(const traffic::Pose& car,Vecto
     return draw;
 }
 
-void EngineScene::Lighting::addTraffic(const traffic::Pose& car,Vector3 eye) {
+void Scene::Lighting::addTraffic(const traffic::Pose& car,Vector3 eye) {
     if(!car.lights && !car.braking) return;
     const auto pos=meters(car.p.x,car.p.y,car.z);
     constexpr float range=trafficDistance_m*unitsPerMeter;
@@ -144,7 +144,7 @@ void EngineScene::Lighting::addTraffic(const traffic::Pose& car,Vector3 eye) {
     addVehicle(carLights(pos,attitude,bulbs,0.f));
 }
 
-void EngineScene::buildTraffic() {
+void Scene::buildTraffic() {
 #if ENGINE_RAILWAY
     static_assert(stakeCard-tankCard+1==std::size(trains::fleet));
     for(int k=tankCard;k<=stakeCard;++k) if(!captures[k-hangarCard]) {
@@ -199,7 +199,7 @@ void EngineScene::buildTraffic() {
     }
 }
 
-void EngineScene::selectTrafficCards(Vector3 eye,float reach) {
+void Scene::selectTrafficCards(Vector3 eye,float reach) {
     for(int k=tankCard;k<=stakeCard;++k) batches[k].clear();
     if(!planetOverview) for(auto& car:trainCards) {
         const auto& src=captures[tankCard+car.type-hangarCard];

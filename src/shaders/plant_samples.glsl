@@ -1,4 +1,4 @@
-// Match EngineScene::PlantAtlas. Each bank holds three data planes.
+// Match Scene::PlantAtlas. Each bank holds three data planes.
 const int plantAssets=64+4;
 const int fullLayers=32;
 const int buildingStart=plantAssets*17;

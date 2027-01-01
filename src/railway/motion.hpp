@@ -4,7 +4,7 @@
 #include <cmath>
 #include <numbers>
 
-namespace trains::t93 {
+namespace SimulatorSandbox::trains::t93 {
 // +X is forward. Each pin starts on local +X in its own outward-facing wheel.
 struct Motion {
     double angle,dx,dz;

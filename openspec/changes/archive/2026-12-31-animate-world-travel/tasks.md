@@ -3,13 +3,13 @@
 ## 1. Geodesic flight model
 
 - [x] 1.1 Pin GeographicLib's standalone C geodesic source and checksum for 3D and test targets in CMake. Include the license notice and verify a clean configure and cached rebuild.
-- [x] 1.2 Add a deterministic double-precision route sampler under `src/world`. Test reference distances, intermediate points and bearings for local, date-line, polar, antipodal and coincident routes in `engine_scene_tests`.
+- [x] 1.2 Add a deterministic double-precision route sampler under `src/world`. Test reference distances, intermediate points and bearings for local, date-line, polar, antipodal and coincident routes in `scene_tests`.
 - [x] 1.3 Add the turn, distance-based duration, eased motion, peak and high-start descent from the design. Test the timing table, stationary turn, shortest yaw, zero endpoint speeds and equal-time poses at 30, 60 and 144 FPS including a delayed frame.
 
 ## 2. Camera and scene integration
 
-- [x] 2.1 Capture the displayed pose in `VulkanEngineView` and convert local, remote and miniature globe views into flight starts. Test round trips for each view, including nonzero terrain datum and orbital height.
-- [x] 2.2 Drive `EngineScene` from geographic samples with safe rebasing. Distinguish frame changes from destructive resets in `main.cpp`. Test a single step spanning several frames of reference, a return near home and a switch back to manual control without losing geographic tiles or orientation.
+- [x] 2.1 Capture the displayed pose in `VulkanView` and convert local, remote and miniature globe views into flight starts. Test round trips for each view, including nonzero terrain datum and orbital height.
+- [x] 2.2 Drive `Scene` from geographic samples with safe rebasing. Distinguish frame changes from destructive resets in `main.cpp`. Test a single step spanning several frames of reference, a return near home and a switch back to manual control without losing geographic tiles or orientation.
 - [x] 2.3 Integrate travel time, tangent orientation, velocity, listener and observer updates. Test pause and resume, manual movement, look, camera exit, orbit, vehicle selection and replacement with no stale velocity or pending arrival.
 - [x] 2.4 Resolve the vertical path against the local land or water surface. Test high ground, deep water, delayed refinement and player takeover, checking the 1 m position and clearance tolerances with resolved terrain.
 - [x] 2.5 Ease the outdoor arrival view to 10 degrees below horizontal. Cover short, long, orbital and vertical approaches and check for a pitch jump on the last frame.
@@ -32,12 +32,12 @@
 
 ## 5. End-to-end verification
 
-- [x] 5.1 Run the configured build and `ctest --test-dir build --output-on-failure -R '^(engine_scene|workshop_ui|terrain_cache)$'`. Record results and investigate regressions.
+- [x] 5.1 Run the configured build and `ctest --test-dir build --output-on-failure -R '^(scene|workshop_ui|terrain_cache)$'`. Record results and investigate regressions.
 - [x] 5.2 Exercise a nearby search, Budapest to Singapore, a return to the departure area and a globe departure. Record durations, peak heights, final clearances, frame times, audio continuity and cache reuse. Repeat with slow terrain and a cancelled hangar approach to verify responsive controls and no delayed transfer.
 
 ## Verification
 
-The Linux Vulkan application built successfully. All three requested CTest suites passed in 527.76 s. The focused route tests can also be run with `./build/engine_scene_tests engines --world-travel`.
+The Linux Vulkan application built successfully. All three requested CTest suites passed in 527.76 s. The focused route tests can also be run with `./build/scene_tests engines --world-travel`.
 
 The following results use simulated time at 60 Hz with a 550 m surface. Peak heights are absolute. The return flight allowed one second of stationary correction for late terrain.
 

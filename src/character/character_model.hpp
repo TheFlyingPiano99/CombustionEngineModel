@@ -6,6 +6,8 @@
 #include <vector>
 #include "character/character_math.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     A VRM avatar read from its binary glTF (.vrm/.glb): skeleton, skinned meshes flattened into one vertex
     and index array, morph targets, MToon materials with their encoded images, and the VRM extensions the rig
@@ -117,3 +119,5 @@ namespace character {
         }
     };
 }
+
+} // namespace SimulatorSandbox

@@ -4,6 +4,8 @@
 #include <array>
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 
 // A double-sided leaf. Local x is distance from the binding, y points up,
@@ -127,3 +129,5 @@ private:
     }
 };
 } // namespace workshop
+
+} // namespace SimulatorSandbox

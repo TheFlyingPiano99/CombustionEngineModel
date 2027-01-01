@@ -5,7 +5,7 @@
 #include "common/geometry.hpp"
 #include "workshop/test_stand.hpp"
 
-namespace sun_shadow {
+namespace SimulatorSandbox::sun_shadow {
     // The local lights retain the original square. All cascades together
     // add one strip (8 MiB at D32), independent of the streamed world.
     constexpr uint32_t atlasWidth = 2048;

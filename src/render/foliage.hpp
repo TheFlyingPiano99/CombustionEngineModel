@@ -2,6 +2,8 @@
 #include "world/planet_world.hpp"
 #include "common/geometry.hpp"
 
+namespace SimulatorSandbox {
+
 namespace foliage {
 // Stable indices for the mesh batches, cutout atlas and shader palettes.
 enum Species { oak,birch,maple,spruce,fir,larch,cedar,juniper,cypress,stonePine,olive,
@@ -231,3 +233,5 @@ inline Palette palette(const Climate& c,double unixSeconds) {
     return out;
 }
 } // namespace foliage
+
+} // namespace SimulatorSandbox

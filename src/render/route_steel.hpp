@@ -1,7 +1,7 @@
 #pragma once
 #include "world/route_points.hpp"
 
-namespace route_draw {
+namespace SimulatorSandbox::route_draw {
 using namespace world::routes;
 constexpr double gauge=trackGauge,headWidth=railHeadWidth,pitch=.65,sleeperHeight=.075;
 enum class Kind { timber,clip,web,steel,foundation,girder,pier,guard };

@@ -1,5 +1,7 @@
 #pragma once
 
+namespace SimulatorSandbox {
+
 // Scales of the engine-dependent instruments, so each engine's normal range fills the dials.
 struct EngineGaugeRanges {
     float tachometerMaximum_rpm = 5500;
@@ -14,3 +16,5 @@ struct EngineGaugeRanges {
     float fuelFlowStep_kg_h = 10;
     float governorMaximum_rpm = 5000;            // crankshaft setpoint stop, independent of the red arc
 };
+
+} // namespace SimulatorSandbox

@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdint>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 // Session values use the units shown in F8. Convert percentages and full
 // rectangle height only when handing them to the owning operation.
@@ -74,3 +76,5 @@ struct StageChanges {
     void record(Stage stage,bool reused) const {record(stage,stage,reused);}
 };
 }
+
+} // namespace SimulatorSandbox

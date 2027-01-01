@@ -8,6 +8,7 @@
 #include <type_traits>
 #include "common/constants.hpp"
 
+namespace SimulatorSandbox {
 
 template<class T>
 class GasConnection;
@@ -685,4 +686,4 @@ private:
     }
 };
 
-
+} // namespace SimulatorSandbox

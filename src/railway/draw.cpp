@@ -7,7 +7,7 @@
 #include "ui/typeface.hpp"
 #include <fstream>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 namespace {
 constexpr float scale=test_stand::unitsPerMeter;
 Vector3 vector(Vec v) {return {float(v.x),float(v.y),float(v.z)};}
@@ -49,7 +49,7 @@ Frame carBody(const Train& t,size_t i,Frame body) {
     return body;
 }
 struct Painter {
-    std::vector<EngineSceneVertex>& out;
+    std::vector<SceneVertex>& out;
     void part(const fbx::Model& model,std::string_view tag,const Frame& f,double stretch=1) {
         for(auto v:model.require(tag)) {
             const auto p=v.position,n=v.normal;
@@ -86,7 +86,7 @@ struct Painter {
     }
     void sign(const Frame& f,const std::string& name) {
         static const auto font=[]{
-            std::ifstream file(engine_paths::resources()/"assets/map/NotoSans-SemiBold.ttf",std::ios::binary);
+            std::ifstream file(paths::resources()/"assets/map/NotoSans-SemiBold.ttf",std::ios::binary);
             std::vector<unsigned char> data(std::istreambuf_iterator<char>(file),{});
             return workshop_ui::Typeface(data,24);
         }();
@@ -207,7 +207,7 @@ struct Painter {
                 if(d.count==4)
                     used+=2*(4*asset.require("Rod").size()+8*asset.require("Valve").size()+
                             asset.require("Piston").size()+asset.require("Crosshead").size());
-                if(used>Upload::stride/sizeof(EngineSceneVertex)) {
+                if(used>Upload::stride/sizeof(SceneVertex)) {
                     close=std::nextafter(distance,-1.);
                     break;
                 }
@@ -366,7 +366,7 @@ std::shared_ptr<Simulation::Visual> Simulation::draw(const Input& in) {
                     size_t start=batch->size();
                     auto site=builder.station(t,in,s,name);
                     // Admit complete stations only.
-                    if(batch->size()*sizeof(EngineSceneVertex)>Upload::stationBytes) {
+                    if(batch->size()*sizeof(SceneVertex)>Upload::stationBytes) {
                         batch->resize(start);
                         break;
                     }

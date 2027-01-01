@@ -1,4 +1,4 @@
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
 #include "render/contracts.hpp"
 #include "delivery/publication.hpp"
 #include "route_fixture.hpp"
@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <iostream>
 #include <fstream>
+
+using namespace SimulatorSandbox;
 
 using namespace delivery;
 static void check(bool result,std::source_location where=std::source_location::current()) {
@@ -38,10 +40,10 @@ static void cacheDistrict(Planning& plan) {
 int main(int argc,char** argv) try {
     const fs::path directory=argv[1];
     const auto path=fs::temp_directory_path()/("pt-trip-"+std::to_string(std::random_device{}()))/"state.json";
-    auto scene=std::make_unique<EngineScene>();
+    auto scene=std::make_unique<Scene>();
     auto& e=*scene;
     e.deliveries=std::make_shared<Store>(path);
-    e.catalogue=std::make_shared<Catalogue>(engine_paths::resources()/"assets/delivery/catalogue.xml");
+    e.catalogue=std::make_shared<Catalogue>(paths::resources()/"assets/delivery/catalogue.xml");
     auto roads=std::make_shared<traffic::Roads>();
     roads->exits.resize(4);
     roads->add({0,1,{{{0,0}},{{500,0}}}});
@@ -251,7 +253,7 @@ int main(int argc,char** argv) try {
     check(length(e.crates.at(crate).relative.p-localLoad)<.01f);
     t.body.z-=.25f;
     e.stepCargo(.005f);
-    std::vector<EngineSceneVertex> vertices;
+    std::vector<SceneVertex> vertices;
     e.drawCargo(vertices);
     check(vertices.size()>100);
     auto old=read(path);

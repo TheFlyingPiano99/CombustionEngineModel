@@ -4,6 +4,8 @@
 #include <map>
 #include <set>
 
+namespace SimulatorSandbox {
+
 namespace route_draw {
 struct Rim {
     Vec a,b;
@@ -254,3 +256,5 @@ inline void railings(Structures& body,std::span<const Curve> curves) {
     }
 }
 }
+
+} // namespace SimulatorSandbox

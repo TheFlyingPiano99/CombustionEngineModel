@@ -9,7 +9,7 @@
 #include <utility>
 #include <cmath>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 // One owner advances the railway clock. Coalesce obsolete camera samples
 // without dropping elapsed time. The renderer never owns a simulation lock.
 template<class Simulation> class Worker {

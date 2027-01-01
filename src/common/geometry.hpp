@@ -5,6 +5,8 @@
 #include <cmath>
 #include <numbers>
 
+namespace SimulatorSandbox {
+
 inline constexpr float PI = std::numbers::pi_v<float>;
 inline constexpr float DEG2RAD = PI / 180.f, RAD2DEG = 180.f / PI;
 
@@ -189,3 +191,5 @@ inline Quaternion QuaternionFromMatrix(Matrix m) {
     default: return {k*(m.m6-m.m9),k*(m.m8-m.m2),k*(m.m1-m.m4),v};
     }
 }
+
+} // namespace SimulatorSandbox

@@ -2,6 +2,8 @@
 #include "render/route_capture.hpp"
 #include "render/route_product.hpp"
 
+namespace SimulatorSandbox {
+
 namespace route_draw {
 // A frame takes one reference for all its consumers. The upload owner
 // keeps its source alive until the exact same object is ready to draw.
@@ -58,3 +60,5 @@ private:
     Revision active;
 };
 }
+
+} // namespace SimulatorSandbox

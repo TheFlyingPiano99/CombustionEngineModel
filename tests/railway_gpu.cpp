@@ -7,6 +7,8 @@
 #include <functional>
 #include <iostream>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace trains;
 using Clock=std::chrono::steady_clock;
@@ -63,7 +65,7 @@ struct Probe {
         auto vs=shader("railway_probe.vert.spv"),fs=shader("railway_probe.frag.spv");
         vk::PipelineShaderStageCreateInfo stages[]={
             {{},vk::ShaderStageFlagBits::eVertex,*vs,"main"},{{},vk::ShaderStageFlagBits::eFragment,*fs,"main"}};
-        vk::VertexInputBindingDescription binding(0,sizeof(EngineSceneVertex),vk::VertexInputRate::eVertex);
+        vk::VertexInputBindingDescription binding(0,sizeof(SceneVertex),vk::VertexInputRate::eVertex);
         vk::VertexInputAttributeDescription position(0,0,vk::Format::eR32G32B32Sfloat,0);
         vk::PipelineVertexInputStateCreateInfo inputs({},1,&binding,1,&position);
         vk::PipelineInputAssemblyStateCreateInfo assembly({},vk::PrimitiveTopology::eTriangleList);
@@ -334,7 +336,7 @@ int main(int argc,char** argv) try {
                 Probe probe(adapter,*device,graphics,validate);
                 check(!previous || previous->generation!=buffers.upload->generation,"device reused generation");
                 if(retired) {
-                    EngineSceneVertex vertex{};
+                    SceneVertex vertex{};
                     check(!retired->put(std::span(&vertex,1)),"retired mapping accepted an upload");
                 }
                 retired=buffers.upload;

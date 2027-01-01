@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 // Column vectors, column-major matrices, and (x, y, z, w) quaternions.
 // A product A * B applies B first, then A.
 namespace common::linearalgebra {
@@ -162,3 +164,5 @@ namespace common::linearalgebra {
 }
 
 namespace linearalgebra = common::linearalgebra;
+
+} // namespace SimulatorSandbox

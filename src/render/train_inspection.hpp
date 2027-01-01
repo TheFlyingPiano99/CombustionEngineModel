@@ -3,7 +3,7 @@
 #include "render/camera_motion.hpp"
 #include "workshop/scene_units.hpp"
 
-namespace workshop {
+namespace SimulatorSandbox::workshop {
 // A detached observer consumes only immutable positions. Keep the same
 // three-quarter view of the engine when the service backs out of a station.
 class TrainInspection {

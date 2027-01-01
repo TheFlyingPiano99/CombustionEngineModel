@@ -2,7 +2,7 @@
 #include "railway/motion.hpp"
 #include "common/paths.hpp"
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 namespace {
 double project(const Path& path,const Gate& gate) {
     double best=36,station=-1;
@@ -357,7 +357,7 @@ std::shared_ptr<Simulation::Safety> Simulation::advance(const Input& in,unsigned
             }
             world::LocalFrame frame(in.origin);
             if(!train && in.network) {
-                auto schedule=Service::load(engine_paths::resources()/"assets/railway"/
+                auto schedule=Service::load(paths::resources()/"assets/railway"/
                     (in.liveOnly?"live.xml":"services.xml"));
                 pending=schedule.live?"Waiting for connected station platforms":"Waiting for a railway long enough for the train";
                 auto acceptable=[&](const Path& route) {

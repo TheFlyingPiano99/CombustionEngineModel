@@ -61,10 +61,10 @@ cmake --build build/stable --config Release --target ALL_BUILD --parallel 3
 ctest --test-dir build/stable -C Release --output-on-failure --parallel 3
 ./tests/Test-LiveRoad.ps1 -Build ./build/stable/Release
 ./build/stable/Release/engine_replay_tests.exe engines --mounted
-./build/stable/Release/engine_scene_tests.exe engines --predictive-petrol
-./build/stable/Release/engine_scene_tests.exe engines --predictive-road
-./build/stable/Release/engine_scene_tests.exe engines --predictive-road-fixed
-./build/stable/Release/engine_scene_tests.exe engines --transmission
+./build/stable/Release/scene_tests.exe engines --predictive-petrol
+./build/stable/Release/scene_tests.exe engines --predictive-road
+./build/stable/Release/scene_tests.exe engines --predictive-road-fixed
+./build/stable/Release/scene_tests.exe engines --transmission
 ./build/stable/Release/boat_tests.exe engines/canal-launch.xml
 & "./build/stable/Release/PassingThrough.exe" --engine-road-live --visible-benchmark --benchmark-audio --debug-fps > build/stable/installations.csv 2> build/stable/installations.err
 ./tests/Measure-EngineBaseline.ps1 build/stable/installations.csv -LiveEntry -PredictiveRoad -PredictiveStand
@@ -78,7 +78,7 @@ The Release candidate has SHA-256 `EA90CD5F1960AAA0FA2601DED075051019943F289CDB1
 
 The regular executable in `build/Release` matches the tested Build Tools binary in `build/stable/Release` and uses shaders and avatar assets from `build/stable`. The previous executable is backed up as `build/Release/PassingThrough-before-predictive-only-B77307D8.exe`. The installed hidden Vulkan check reported a cold predictive T4 with 72 cells and 14 predictive stand drawings.
 
-All 11 Release CTest cases passed in three groups. The nine core cases were `fuel_composition`, `engine_document`, `workshop_ui`, `forward_plus`, `radio_stream`, `terrain_cache`, `bible`, `live_continuity` and `engine_replay`. The two remaining cases, `boat` and `engine_scene`, passed separately. The scene test includes the second boat spawn, workshop transfers and garage reselection. It previously stopped on garage placement and later on a coasting shaft. The final run restored placement on the bay floor and used the same low-speed integration rule before and after the driver boards.
+All 11 Release CTest cases passed in three groups. The nine core cases were `fuel_composition`, `engine_document`, `workshop_ui`, `forward_plus`, `radio_stream`, `terrain_cache`, `bible`, `live_continuity` and `engine_replay`. The two remaining cases, `boat` and `scene`, passed separately. The scene test includes the second boat spawn, workshop transfers and garage reselection. It previously stopped on garage placement and later on a coasting shaft. The final run restored placement on the bay floor and used the same low-speed integration rule before and after the driver boards.
 
 | Check | Result |
 | --- | --- |

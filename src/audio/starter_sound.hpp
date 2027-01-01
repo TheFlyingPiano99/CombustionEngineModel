@@ -5,6 +5,8 @@
 #include <numbers>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 /*
     Sound of an inertia starter, synthesized at the audio output rate from the flywheel speed and the clutch state.
 
@@ -243,3 +245,5 @@ private:
     double hissNormalization = 0, grindNormalization = 0, knockNormalization = 0;
     std::uint64_t noiseState = 0xD1B54A32D192ED03ULL;
 };
+
+} // namespace SimulatorSandbox

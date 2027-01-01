@@ -1,5 +1,7 @@
 #pragma once
-#include "engine/engine_scene_state.hpp"
+#include "engine/scene_state.hpp"
+
+namespace SimulatorSandbox {
 
 // The hydraulic/gas graph already generates elbow centrelines. Terminate
 // the two adjoining meshes *inside their sockets*, instead of drawing two
@@ -37,7 +39,7 @@ inline void seat(PipeRoute<float>& pipe,const PipeRoute<float>& elbow) {
 }
 
 inline void seatAll(std::vector<PipeRoute<float>>& pipes,std::optional<FuelSupplyRoutes<float>>& fuel,
-                    const EngineSceneState<float>& state) {
+                    const SceneState<float>& state) {
     if (!state.pipeFittings) return;
     for (const auto& joint : *state.pipeFittings) {
         if (joint.route.role==PipeRole::fuelSupply && fuel) {
@@ -48,3 +50,5 @@ inline void seatAll(std::vector<PipeRoute<float>>& pipes,std::optional<FuelSuppl
     }
 }
 }
+
+} // namespace SimulatorSandbox

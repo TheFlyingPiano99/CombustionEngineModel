@@ -2,7 +2,7 @@
 #include <array>
 #include <string_view>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 enum class Type { tank, coach, covered, open, stake };
 struct Prototype {
     std::string_view model;

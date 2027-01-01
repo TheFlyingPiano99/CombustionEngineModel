@@ -2,6 +2,8 @@
 #include "engine/fired_cycle.hpp"
 #include "engine/thermal_circuit.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A single rotating group. The gear ratio is crank speed / output speed.
 // Driving torque acts on the crank, positive output torque loads the hub.
@@ -523,3 +525,5 @@ private:
     }
 };
 }
+
+} // namespace SimulatorSandbox

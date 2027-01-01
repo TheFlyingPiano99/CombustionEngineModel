@@ -8,6 +8,8 @@
 #include "world/route_parameters.hpp"
 #include <stdexcept>
 
+using namespace SimulatorSandbox;
+
 namespace {
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);

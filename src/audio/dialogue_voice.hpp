@@ -4,6 +4,8 @@
 #include <cmath>
 #include <numbers>
 
+namespace SimulatorSandbox {
+
 // Short voiced syllables, not sampled speech. Letter groups select a vowel
 // colour; a falling pitch contour and a soft envelope keep the notes distinct.
 class DialogueVoice {
@@ -39,3 +41,5 @@ private:
     std::uint32_t serial = 0;
     float interval, phase = 0, pitch = 0, bright = 0, round = 0, remaining = 0, duration = 0;
 };
+
+} // namespace SimulatorSandbox

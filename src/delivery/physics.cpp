@@ -2,6 +2,8 @@
 #include "car/truck_structure.hpp"
 #include "workshop/launch_hull.hpp"
 
+namespace SimulatorSandbox {
+
 namespace delivery {
 using namespace linearalgebra;
 
@@ -170,3 +172,5 @@ void Body::advance(float dt,const Surface& ground,std::span<Deck> decks) {
     for(auto& deck:decks) if(support==deck.id) relative=deck.frame.local(motion);
 }
 }
+
+} // namespace SimulatorSandbox

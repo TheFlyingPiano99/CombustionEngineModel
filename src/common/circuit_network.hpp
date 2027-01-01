@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 template<class T>
 struct CircuitBranch {
     std::size_t from, to;
@@ -197,3 +199,5 @@ CircuitSolution<T> solveCircuitNetwork(std::size_t nodeCount, const std::vector<
     result.bridges = std::move(bridge);
     return result;
 }
+
+} // namespace SimulatorSandbox

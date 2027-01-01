@@ -4,6 +4,8 @@
 #include "world/weather_service.hpp"
 #include <future>
 
+namespace SimulatorSandbox {
+
 namespace navigation {
 
 // Keep wind in east/north components all the way through interpolation.
@@ -83,3 +85,5 @@ private:
     void update(const world::chart::View& view);
 };
 }
+
+} // namespace SimulatorSandbox
