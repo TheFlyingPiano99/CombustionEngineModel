@@ -2,9 +2,9 @@
 
 ## Context
 
-`GUI::readWorkshopMenus` already distinguishes a confirmed place, a workshop index change and a return to the current hangar. Today `VulkanEngineView::flyTo` assigns a new eye at 120 local metres and a fixed northward heading. In `src/app/main.cpp`, the hangar branch separately swaps stands, vehicles, airflow, audio and editor state. The same loop invalidates terrain deliveries on travel input.
+`GUI::readWorkshopMenus` already distinguishes a confirmed place, a workshop index change and a return to the current hangar. Today `VulkanView::flyTo` assigns a new eye at 120 local metres and a fixed northward heading. In `src/app/main.cpp`, the hangar branch separately swaps stands, vehicles, airflow, audio and editor state. The same loop invalidates terrain deliveries on travel input.
 
-`EngineScene::locationAt` reconstructs horizontal position and sets height to zero. The renderer tracks local Z and `terrainDatum_m()` separately. `changeFlightFrame` retains geographic data across ordinary rebases, while `setFlightOrigin` clears the scene's geographic windows and datum. These distinctions determine how to move the eye and when to reset deliveries.
+`Scene::locationAt` reconstructs horizontal position and sets height to zero. The renderer tracks local Z and `terrainDatum_m()` separately. `changeFlightFrame` retains geographic data across ordinary rebases, while `setFlightOrigin` clears the scene's geographic windows and datum. These distinctions determine how to move the eye and when to reset deliveries.
 
 ## Goals / Non-Goals
 
