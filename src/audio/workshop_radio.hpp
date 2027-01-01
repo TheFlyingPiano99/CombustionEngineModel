@@ -12,7 +12,7 @@
 #include <memory>
 #include <string>
 
-namespace workshop_radio {
+namespace SimulatorSandbox::workshop_radio {
     // More efficient cabinet (+8 dB). Round off only close-range peaks,
     // linking the two ears to retain the spatial cues and leave mix headroom.
     inline spatial::Stereo cabinet(spatial::Stereo ears) {

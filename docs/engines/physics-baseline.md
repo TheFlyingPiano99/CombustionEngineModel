@@ -20,7 +20,7 @@ does **not** mean real time was met.
 
 The [driver](../../src/app/main.cpp) spins the stock V12 to 1,200 rpm with the
 propeller attached, magnetos and fuel pump on, throttle 0.75, mixture 0.8 and
-radiator open. The [road script](../../src/render/vulkan_engine_view.cpp) takes
+radiator open. The [road script](../../src/render/vulkan_view.cpp) takes
 the first truck at 20 s, cranks until 22 s, shifts to first and releases the
 parking brake at 23 s, applies 0.75 throttle until 42 s, then brakes. The
 stand continues operating. The host sleeps for 150 ms after the first frame

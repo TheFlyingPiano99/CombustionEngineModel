@@ -3,6 +3,8 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 
+namespace SimulatorSandbox {
+
 namespace world {
 bool DepthTile::readLakes(std::string_view input) {
     // The feature service may reorder fields, return null depth, or return
@@ -340,3 +342,5 @@ Vector2 waterCurrent(const MapWindow& maps,const DepthWindow& depths,Geodetic si
     return {axis.x*velocity,axis.y*velocity};
 }
 } // namespace world
+
+} // namespace SimulatorSandbox

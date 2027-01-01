@@ -111,7 +111,7 @@ void vehicleParts(Parts& parts,const Car& t) {
 
 void trafficParts(Parts& parts,Car* jig,bool light) {
     const auto& c=jig->spec();
-    EngineScene::TrafficModel out;
+    Scene::TrafficModel out;
     if(light) {
         Passenger road(c,true);
         out.body=std::move(road.body);

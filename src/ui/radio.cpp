@@ -3,6 +3,8 @@
 #include "audio/radio_stations.hpp"
 #include <cstdio>
 
+namespace SimulatorSandbox {
+
 namespace ui {
 namespace {
 using namespace workshop_ui;
@@ -116,3 +118,5 @@ void Radio::draw(const workshop_radio::Tuner& tuner, bool on, float supply, floa
     });
 }
 }
+
+} // namespace SimulatorSandbox

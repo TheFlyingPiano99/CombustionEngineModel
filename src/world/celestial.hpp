@@ -2,7 +2,7 @@
 #include "world/world_clock.hpp"
 #include <array>
 
-namespace world {
+namespace SimulatorSandbox::world {
     using Axis3 = std::array<double,3>;
     struct CelestialSky {
         SolarPosition sun;

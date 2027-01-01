@@ -2,6 +2,8 @@
 #include <cmath>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 // A knuckle on the master rod follows its swing, not the crank's rotation.
 // Coordinates in strokes, in the slave bore's frame. Derivatives are with
 // respect to crank angle, used for both gas torque and reciprocating inertia.
@@ -25,3 +27,5 @@ struct ArticulatedRod {
         return {x,z,z+q,u-f*dh-dq,v-f*ddh+(dx*dx-x*x+dq*dq)/q};
     }
 };
+
+} // namespace SimulatorSandbox

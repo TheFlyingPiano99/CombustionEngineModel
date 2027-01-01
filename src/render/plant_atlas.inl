@@ -2,8 +2,8 @@
 // The two rings look down by 0 and 45 degrees; the pole looks straight
 // down with model +Y up, independent of the camera's compass bearing.
 namespace {
-using Atlas=EngineScene::PlantAtlas;
-using Texel=EngineScene::CardPixel;
+using Atlas=Scene::PlantAtlas;
+using Texel=Scene::CardPixel;
 static_assert(sizeof(Texel)==4 && (1<<(Atlas::levels-1))==Atlas::side);
 
 #include "leaf_art.inl"
@@ -20,7 +20,7 @@ std::vector<PlantVertex> plantGeometry(const Mesh& mesh,int asset,float span) {
     std::vector<PlantVertex> out;
     if(asset<foliage::assets) {
         const float radius=foliage::forms[foliage::speciesOf(asset)].width;
-        const auto blades=EngineScene::leafLayout(asset);
+        const auto blades=Scene::leafLayout(asset);
         const float height=foliage::captureHeight_m(foliage::speciesOf(asset));
         out.reserve(mesh.size()+3*blades.size());
         for(const auto& v:mesh) {
@@ -213,7 +213,7 @@ void plantMips(Texel* src,bool packed) {
 // A small orthographic render target per z13 tile, never a second set of
 // instances. Reuse the pole-view projection and detailed source geometry
 // from the live atlas; leave incident light to the terrain shader.
-world::RoofData EngineScene::bakeRoofs(const world::SkylineTile& tile) {
+world::RoofData Scene::bakeRoofs(const world::SkylineTile& tile) {
     const auto parent=tile.key();
     if(!parent) return {};
     constexpr int n=Atlas::side/2,stride=Atlas::side*Atlas::planes;
@@ -283,7 +283,7 @@ world::RoofData EngineScene::bakeRoofs(const world::SkylineTile& tile) {
     return result;
 }
 
-EngineScene::PlantAtlas EngineScene::foliageAtlas(const std::array<Mesh,lodCount>& models,float lightUp,const CardSources& objects) {
+Scene::PlantAtlas Scene::foliageAtlas(const std::array<Mesh,lodCount>& models,float lightUp,const CardSources& objects) {
     PlantAtlas result;
     result.lightUp=std::clamp(lightUp,0.f,1.f);
     result.pixels.resize(Atlas::layers*Atlas::layerPixels);

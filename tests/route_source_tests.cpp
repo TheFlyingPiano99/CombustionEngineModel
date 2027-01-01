@@ -6,6 +6,8 @@
 #include <iostream>
 #include <stdexcept>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace world;
 using namespace world::routes;

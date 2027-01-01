@@ -3,6 +3,8 @@
 #include "audio/stand_exhaust_loop.hpp"
 #include "audio/vehicle_exhaust.hpp"
 
+namespace SimulatorSandbox {
+
 namespace vehicle_audio {
 // One spatial exhaust source on the existing vehicle/ambience mixer.
 // Workshop filters, propagation, compressor and stereo limiter run here,
@@ -89,3 +91,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

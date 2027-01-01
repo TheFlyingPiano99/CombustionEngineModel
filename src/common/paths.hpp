@@ -1,7 +1,7 @@
 #pragma once
 #include <filesystem>
 
-namespace engine_paths {
+namespace SimulatorSandbox::paths {
     const std::filesystem::path& resources();
     void checkResources();
     std::filesystem::path data();

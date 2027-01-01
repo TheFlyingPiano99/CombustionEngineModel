@@ -1,7 +1,7 @@
 // A 4x4 coverage lattice spans a whole instance, including its edges.
 // Each sample stores two bits of density and one of woodland tint. Two
 // 24-bit integers fit exactly in the existing pair of instance floats.
-void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm) {
+void Scene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bool warm) {
     using Tile=world::MapTile;
     if(terrainVertices().empty() || !meshOrigin || meshOrigin->zoom!=world::StreamPolicy{}.localZoom || planetOverview ||
        std::ranges::none_of(mapWindow,[](const auto& t){return bool(t);})) return;
@@ -125,15 +125,14 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
             xs[i]=terrainIndex((cx+i-radius)*step-gridCenter.x);
             ys[i]=terrainIndex((cy+i-radius)*step-gridCenter.y);
         }
-        for(int j=0;j<=2*radius;++j) {
-            if(warm && terrainCancel.stop_requested()) { masks.clear(); return; }
-            if(ys[j]<0 || ys[j+1]>=terrainCells) continue;
+        const auto row=[&](int j,int left,int right) {
+            if(ys[j]<0 || ys[j+1]>=terrainCells) return;
             const int y=cy+j-radius,my=y-int(cache.origin.y)+cacheSide/2;
-            if(my<0 || my>=cacheSide) continue;
+            if(my<0 || my>=cacheSide) return;
             const float py=y*step,dy=py+.5f*step-eye.y;
             // Clip the whole row before reading coverage masks or sampling
             // triangle heights. Retain the same guard as the exact 3D test.
-            int begin=0,end=2*radius;
+            int begin=left,end=right;
             const float slack=(2*metres+.06f*reach)*u;
             for(int k=0;k<planeCount;++k) {
                 const auto p=horizontalPlanes[k];
@@ -198,11 +197,39 @@ void EngineScene::selectGrass(Vector3 eye,const std::array<Vector4,4>& planes,bo
                                  distance<400 || !uniform ? grassTuft : grassCard;
                 batches[model].push_back(patch);
             }
+        };
+        // Claim blocks nearest the live preload eye while warming. Emit
+        // visible rows in grid order to keep instance offsets repeatable.
+        if(!warm) {
+            for(int j=0;j<=2*radius;++j) row(j,0,2*radius);
+            continue;
         }
+        using namespace world::routes;
+        constexpr int strip=32;
+        const int strips=2*radius/strip+1;
+        const auto centre=[&](size_t i) {
+            return XY{(cx-radius+int(i%strips)*strip+strip/2)*metres,
+                      (cy-radius+int(i/strips)*strip+strip/2)*metres};
+        };
+        RouteScheduler jobs(strips*strips,{{eye.x/u,eye.y/u},sceneryFocus.get(),terrainCancel,false,{},{},
+            [&](size_t i,const DispatchView& view){return view.visible(centre(i),.707107*strip*metres);}});
+        const auto rank=[&](size_t i,XY p) {
+            const auto c=centre(i);
+            return RoutePriority{tileDistance(p.x,p.y,c.x-strip*metres/2,c.y-strip*metres/2,strip*metres)};
+        };
+        while(auto i=jobs.claim(rank)) {
+            const int first=int(*i/strips)*strip,left=int(*i%strips)*strip;
+            for(int j=first;j<first+strip && j<=2*radius;++j) {
+                if(terrainCancel.stop_requested()) break;
+                row(j,left,std::min(left+strip-1,2*radius));
+            }
+            jobs.finish(*i);
+        }
+        if(terrainCancel.stop_requested()) { masks.clear(); return; }
     }
 }
 
-void EngineScene::grassModels(std::array<Mesh,lodCount>& models) {
+void Scene::grassModels(std::array<Mesh,lodCount>& models) {
     // Stratify the full population into the same 4 x 4 regions used
     // by the cards. Width is in metres, not a distance-dependent scale.
     auto& blades=models[grassClose];
@@ -212,7 +239,7 @@ void EngineScene::grassModels(std::array<Mesh,lodCount>& models) {
         const float y=((i/4)%4+float(bits>>16)/65536.f)/4;
         const float seed=float(world::mixBits(bits)&65535)/65536.f;
         const auto v=[&](float side,float z) {
-            return EngineSceneVertex{{x,y,z},{side,.032f,seed},{0,0,0,-12}};
+            return SceneVertex{{x,y,z},{side,.032f,seed},{0,0,0,-12}};
         };
         smoothQuad(blades,v(-1,0),v(1,0),v(.65f,.52f),v(-.65f,.52f));
         blades.insert(blades.end(),{v(-.65f,.52f),v(.65f,.52f),v(0,1)});
@@ -222,7 +249,7 @@ void EngineScene::grassModels(std::array<Mesh,lodCount>& models) {
             // The shader scatters each tuft independently within its stratum.
             const float seed=float(world::mixBits(y*count+x+173u)&65535)/65536.f;
             const auto v=[&](float side,float z) {
-                return EngineSceneVertex{{(x+.5f)/count,(y+.5f)/count,z},{side,span/count,seed},
+                return SceneVertex{{(x+.5f)/count,(y+.5f)/count,z},{side,span/count,seed},
                                          {float(foliage::assets+model-grassTuft),span,0,-13}};
             };
             smoothQuad(models[model],v(-1,0),v(1,0),v(1,1),v(-1,1));

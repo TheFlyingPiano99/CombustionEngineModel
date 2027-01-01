@@ -5,6 +5,8 @@
 #include "render/road_paint.hpp"
 #include <stop_token>
 
+namespace SimulatorSandbox {
+
 namespace route_draw {
 // A worker builds these alongside the packed wearing surface. All indices
 // refer to the same local solve, including route IDs in the inspection data.
@@ -59,3 +61,5 @@ std::shared_ptr<Product> prepare(const Drawing<Vertex>& drawing,const pavement::
     return product;
 }
 }
+
+} // namespace SimulatorSandbox

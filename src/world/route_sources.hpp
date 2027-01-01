@@ -2,6 +2,8 @@
 #include "world/planet_world.hpp"
 #include <span>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 enum class Mode { road, rail };
 constexpr int elevationZoom=StreamPolicy{}.localZoom;
@@ -68,3 +70,5 @@ struct Network {
 std::vector<TileKey> requests(std::span<const Area> areas,Limits limits);
 Network collect(std::span<const Area> areas,Limits limits,std::span<const Input> inputs);
 }
+
+} // namespace SimulatorSandbox

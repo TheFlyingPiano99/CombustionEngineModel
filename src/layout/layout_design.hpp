@@ -5,6 +5,8 @@
 #include <vector>
 #include "layout/engine_layout.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     Designing an engine: the shell is grown to enclose whatever the interior needs. The interior is the moving
     gear - the crank's sweep with its rods and counterweights, the pistons in their liners, the camshafts, the
@@ -203,3 +205,5 @@ std::size_t encloseInterior(EngineLayout<T>& layout) {
 }
 
 }   // namespace layout_design
+
+} // namespace SimulatorSandbox

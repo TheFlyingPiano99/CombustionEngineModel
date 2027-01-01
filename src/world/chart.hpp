@@ -1,6 +1,8 @@
 #pragma once
 #include "world/map_tile.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::chart {
 // Mercator coordinates in fractions of a world, never in global float pixels.
 struct Point { double x=0,y=0; };
@@ -167,3 +169,5 @@ inline Data decode(std::string_view bytes) {
     } catch (const std::exception&) { return {}; }
 }
 } // namespace world::chart
+
+} // namespace SimulatorSandbox

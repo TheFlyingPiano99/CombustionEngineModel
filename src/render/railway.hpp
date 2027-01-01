@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 // Metres in the terrain's ENU frame. Gauge is measured between the
 // running faces, not the centres of the heads.
 namespace railway {
@@ -228,3 +230,5 @@ struct Network {
     }
 };
 }
+
+} // namespace SimulatorSandbox

@@ -1,6 +1,8 @@
 #pragma once
 #include "common/geometry.hpp"
 
+namespace SimulatorSandbox {
+
 struct Rectangle { float x, y, width, height; };
 struct Color { unsigned char r, g, b, a; };
 inline constexpr Color WHITE{255,255,255,255}, BLACK{0,0,0,255}, GRAY{130,130,130,255}, RED{230,41,55,255};
@@ -29,3 +31,5 @@ constexpr Rectangle GetCollisionRec(Rectangle a, Rectangle b) {
     const float x = std::max(a.x,b.x), y = std::max(a.y,b.y);
     return {x,y,std::min(a.x+a.width,b.x+b.width)-x,std::min(a.y+a.height,b.y+b.height)-y};
 }
+
+} // namespace SimulatorSandbox

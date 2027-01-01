@@ -2,6 +2,8 @@
 #include "common/linearalgebra.hpp"
 #include "layout/layout_mass.hpp"
 
+namespace SimulatorSandbox {
+
 // Vehicle-local metres (+X forward, +Y left, +Z up). Reuse the engine
 // layout accumulator: add() takes centroidal moments, but stores moments
 // about the assembly origin. Only centre them when attaching or solving.
@@ -108,3 +110,5 @@ struct Tank {
     }
 };
 }
+
+} // namespace SimulatorSandbox

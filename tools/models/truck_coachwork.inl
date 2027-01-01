@@ -15,7 +15,7 @@ struct Coachwork {
                Matrix turn=MatrixIdentity()) {
         constexpr int count=20;
         const auto point=[&](Vector3 p){return Vector3Add(origin,Vector3Transform(p,turn));};
-        std::array<EngineSceneVertex,count> lower{},upper{};
+        std::array<SceneVertex,count> lower{},upper{};
         for(auto it=sections.begin();it!=sections.end();++it) {
             const auto& a=it==sections.begin() ? *it : it[-1];
             const auto& b=it+1==sections.end() ? *it : it[1];
@@ -56,7 +56,7 @@ struct Coachwork {
             {.11f,.661f},{.18f,.646f},{.215f,.608f},{.215f,.57f},
             {.186f,.57f},{.16f,.604f},{.09f,.622f},{-.155f,.622f}};
         constexpr int n=int(std::size(folds));
-        std::array<EngineSceneVertex,n> prev{},ring{};
+        std::array<SceneVertex,n> prev{},ring{};
         for(int i=0;i<=24;++i) {
             const float a=-1.24f+i*2.39f/24;
             const float c=std::cos(a),s=std::sin(a);

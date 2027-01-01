@@ -4,6 +4,8 @@
 #include <numbers>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 template<class T>
 class Crankshaft;
 
@@ -149,3 +151,5 @@ private:
     Crankshaft<T>* crankshaft = nullptr;
     bool isEnabled = true;
 };
+
+} // namespace SimulatorSandbox

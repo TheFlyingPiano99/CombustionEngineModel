@@ -1,6 +1,8 @@
 #pragma once
 #include "engine_comparison.hpp"
 
+namespace SimulatorSandbox {
+
 // Operating settings only. Measured outputs are kept outside the simulator.
 namespace naca {
 constexpr double kelvin(double f) { return (f-32)*5/9+273.15; }
@@ -135,3 +137,5 @@ inline void report(std::ostream& out, const std::filesystem::path& dir) {
     for (double gpm : {189.,151.}) replay(out,dir,gpm);
 }
 }
+
+} // namespace SimulatorSandbox

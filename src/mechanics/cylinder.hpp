@@ -6,6 +6,8 @@
 #include "mechanics/mechanical_component.hpp"
 #include "gas/pipe_component.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     Piston and cylinder. The gas above the piston lives in the combustion chamber pipe component; an
     optional crankcase pipe component sits below the piston (crankcase-scavenged two-stroke engines).
@@ -115,3 +117,5 @@ private:
     T pistonMass_kg = T(0);
     unsigned number = 0;
 };
+
+} // namespace SimulatorSandbox

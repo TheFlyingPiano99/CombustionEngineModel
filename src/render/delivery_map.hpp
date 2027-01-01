@@ -3,6 +3,8 @@
 #include "delivery/client.hpp"
 #include "ui/workshop_ui.hpp"
 
+namespace SimulatorSandbox {
+
 namespace inventory {
 inline void deliveryMap(const world::chart::View& view,const delivery::State& state,
                         const std::vector<world::Geodetic>& route,delivery::Id carrier) {
@@ -44,3 +46,5 @@ inline void deliveryMap(const world::chart::View& view,const delivery::State& st
     endScissor();
 }
 }
+
+} // namespace SimulatorSandbox

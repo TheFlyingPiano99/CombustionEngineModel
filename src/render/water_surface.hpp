@@ -5,6 +5,8 @@
 #include <queue>
 #include <tuple>
 
+namespace SimulatorSandbox {
+
 namespace terrain {
 // A water constraint lives on each shared terrain corner, not in the
 // material shader. The solve uses metres on all three axes.
@@ -523,3 +525,5 @@ private:
     }
 };
 }
+
+} // namespace SimulatorSandbox

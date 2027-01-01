@@ -4,6 +4,8 @@
 #include <intrin.h>
 #endif
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 template<class T> struct GasCell;
 
@@ -84,3 +86,5 @@ public:
 };
 }
 }
+
+} // namespace SimulatorSandbox

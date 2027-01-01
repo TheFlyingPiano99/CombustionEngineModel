@@ -9,7 +9,11 @@
 #include "car/presentation_worker.hpp"
 #include "car/traffic.hpp"
 #include "app/workshop_session.hpp"
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
+#include "render/vulkan_view.hpp"
+#include "common/game_identity.hpp"
+#include <string_view>
+#include <type_traits>
 #include "render/forward_plus.hpp"
 #include "render/bridge_sweep.hpp"
 #include "render/road_decks.hpp"
@@ -26,6 +30,13 @@
 #include <fstream>
 #include <map>
 #include <tuple>
+
+static_assert(std::string_view(SimulatorSandbox::game::title) == "Passing Through");
+static_assert(std::string_view(SimulatorSandbox::game::simulatorName) == "SimulatorSandbox");
+static_assert(std::is_constructible_v<SimulatorSandbox::Scene>);
+static_assert(std::is_constructible_v<SimulatorSandbox::VulkanView>);
+
+using namespace SimulatorSandbox;
 
 namespace {
     constexpr float u = test_stand::unitsPerMeter;
@@ -158,7 +169,7 @@ namespace {
 
     void checkTrafficRendering() {
         checkTrafficObstacles();
-        using Scene=EngineScene;
+        using Scene=Scene;
         const auto& models=Scene::trafficCarModels();
         require(&models==&Scene::trafficCarModels(),"Reuse the same immutable fleet geometry across frames");
         size_t full=0,light=0;
@@ -229,14 +240,14 @@ namespace {
             simulation.drive(std::move(route),{});
         }
         auto cars=simulation.advance(input);
-        std::vector<EngineScene::TrafficDraw> draws;
+        std::vector<Scene::TrafficDraw> draws;
         draws.reserve(cars.size());
         const auto start=std::chrono::steady_clock::now();
         for(int n=0;n<steps;++n) {
             cars=simulation.advance(input);
             draws.clear();
             for(const auto& car:cars)
-                draws.push_back(EngineScene::trafficDraw(car,Vector3Scale(input.eye,u),input.forward,input.coneCos));
+                draws.push_back(Scene::trafficDraw(car,Vector3Scale(input.eye,u),input.forward,input.coneCos));
         }
         const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         std::cout<<"Dense traffic: "<<cars.size()<<" cars, "<<ms/steps<<" ms per simulation tick + transforms\n";
@@ -248,7 +259,7 @@ namespace {
         const auto visible=std::ranges::count_if(draws,[](const auto& draw){return draw.visible;});
         require(visible>150 && visible<450,"Cull off-camera traffic while retaining a dense visible queue");
 
-        EngineScene::Lighting lighting;
+        Scene::Lighting lighting;
         std::vector<forward_plus::Light> sources;
         forward_plus::collect(sources,lighting,u);
         require(sources.empty() && forward_plus::Grid(1920,1080,0).bytes()==0,
@@ -534,7 +545,7 @@ namespace {
         plan.add({0,55},{0,-55},4);
         plan.add({-34,-40},{-34,-.16f},3.5f);
         plan.add({18,-40},{18,40},3,1);
-        roads::Mesh<EngineSceneVertex> mesh;
+        roads::Mesh<SceneVertex> mesh;
         mesh.patch={0,0,0,100*u};
         mesh.layout(plan,{},100,dry);
         require(mesh.joints.size()==2 && mesh.lines.size()==7,"Split at a T and X, not at a seam or overpass");
@@ -580,7 +591,7 @@ namespace {
         // longitudinal cap must not affect the independent bank limit.
         Plan incline;
         incline.add({-30,0},{30,0},4);
-        roads::Mesh<EngineSceneVertex> slope;
+        roads::Mesh<SceneVertex> slope;
         slope.layout(incline,{},80,dry);
         const auto hillside=[](Vector2 p){return .32f*p.x+.4f*p.y;};
         const auto checkSlope=[&](float expected) {
@@ -603,7 +614,7 @@ namespace {
         approach.ports={bridge.a.reverse(),bridge.b};
         spans.add(approach,{-45,.25f},{45,.25f},3,0,false,false,false);
         spans.add(approach,{0,-30},{0,30},3,0,false,false,false);
-        roads::Mesh<EngineSceneVertex> crossing;
+        roads::Mesh<SceneVertex> crossing;
         crossing.patch={0,0,0,80*u};
         crossing.layout(approach,{},80,dry);
         crossing.grade([](Vector2){return 0.f;},u);
@@ -618,7 +629,7 @@ namespace {
         boundary.add({5,0},{-25,0},4,std::numeric_limits<int>::max());
         boundary.add({5,0},{30,1},4);
         boundary.add({-12,-20},{-12,20},3);
-        roads::Mesh<EngineSceneVertex> tagged;
+        roads::Mesh<SceneVertex> tagged;
         tagged.layout(boundary,{},60,dry);
         require(tagged.lines.size()==2 && tagged.joints.empty(),
                 "A bridge tag ending midway down a road is not two capped roads or a junction below");
@@ -635,7 +646,7 @@ namespace {
         dual.add(divided,{57,9.3f},{-32,9.3f},5.5f,0,false,false,false);
         dual.add(divided,{-32,-9.2f},{57,-9.2f},5.5f,0,false,false,false);
         dual.add(divided,{-15,30},{-15,-30},4,0,false,false,false);
-        roads::Mesh<EngineSceneVertex> approaches;
+        roads::Mesh<SceneVertex> approaches;
         approaches.patch={0,0,0,100*u};
         approaches.layout(divided,{},100,dry);
         approaches.grade([](Vector2){return 0.f;},u);
@@ -660,7 +671,7 @@ namespace {
             if(!clipped) fork.add({0,0},throat,5.5f);
             fork.add(throat,{180,0},5.5f);
             fork.add({180,-34},clipped ? Vector2{0,-1.4f} : throat,5.5f);
-            roads::Mesh<EngineSceneVertex> forkMesh;
+            roads::Mesh<SceneVertex> forkMesh;
             forkMesh.patch={0,0,0,200*u};
             forkMesh.layout(fork,{},200,dry);
             forkMesh.grade([](Vector2){return 0.f;},u);
@@ -687,7 +698,7 @@ namespace {
                 merge.add({-60,0},{180,0},5.5f);
                 merge.add({180,18},{15,1.5f},2.5f);
             }
-            roads::Mesh<EngineSceneVertex> road;
+            roads::Mesh<SceneVertex> road;
             road.patch={0,0,0,200*u};
             road.layout(merge,{},200,dry);
             road.grade([](Vector2){return 0.f;},u);
@@ -712,7 +723,7 @@ namespace {
         Plan gradual;
         gradual.add({-70,0},{350,0},5.5f);
         gradual.add({0,0},{350,17.5f},5.5f);
-        roads::Mesh<EngineSceneVertex> taper;
+        roads::Mesh<SceneVertex> taper;
         taper.layout(gradual,{},400,dry);
         const auto trunk=std::ranges::find_if(taper.lines,[&](const auto& l) {
             return l.end>=0 && taper.joints[l.end].fork;
@@ -734,7 +745,7 @@ namespace {
         loopRamp.add({0,0},{9,2},3);
         loopRamp.add({9,2},{40,26},3);
         loopRamp.add({-10,0},{-40,-18},3);
-        roads::Mesh<EngineSceneVertex> compact;
+        roads::Mesh<SceneVertex> compact;
         compact.patch={0,0,0,100*u};
         compact.layout(loopRamp,{},100,dry);
         compact.grade([](Vector2){return 0.f;},u);
@@ -800,7 +811,7 @@ namespace {
         Plan tee;
         tee.ports.push_back({{0,0},{1,0},.48f,3.5f,-.05f});
         tee.add({8,-35},{8,35},3);
-        roads::Mesh<EngineSceneVertex> entrance;
+        roads::Mesh<SceneVertex> entrance;
         entrance.patch={0,0,0,65*u};
         entrance.layout(tee,{},65,dry);
         entrance.grade([](Vector2){return 0.f;},u);
@@ -813,7 +824,7 @@ namespace {
         Plan bend;
         bend.add({-45,0},{0,0},4);
         bend.add({0,45},{0,0},4);
-        roads::Mesh<EngineSceneVertex> curved;
+        roads::Mesh<SceneVertex> curved;
         curved.patch={0,0,0,40*u};
         curved.layout(bend,{},60,dry);
         curved.grade([](Vector2){return 0.f;},u);
@@ -839,7 +850,7 @@ namespace {
         circle.add({32,32},{32,0},3,0,true);
         circle.add({32,32},{0,32},3,0,true);
         circle.add({0,32},{0,0},3,0,true);
-        roads::Mesh<EngineSceneVertex> loop;
+        roads::Mesh<SceneVertex> loop;
         loop.patch={0,0,0,80*u};
         loop.layout(circle,{},80,dry);
         loop.grade([](Vector2 p){return -.04f*p.x+.08f*p.y;},u);
@@ -852,7 +863,7 @@ namespace {
         repeated.add({-20,0},{20,0},4);
         repeated.add({20,0},{0,0},4);
         repeated.add({0,0},{-20,0},4);
-        roads::Mesh<EngineSceneVertex> crest;
+        roads::Mesh<SceneVertex> crest;
         crest.patch={0,0,0,50*u};
         crest.layout(repeated,{},50,dry);
         require(crest.lines.size()==1 && crest.joints.empty() && crest.lines[0].rings.size()==21,
@@ -866,7 +877,7 @@ namespace {
         stagger.add({0,0},{34,0},5.5f);
         stagger.add({-2,-30},{-2,0},3.5f);
         stagger.add({2,0},{2,30},3.5f);
-        roads::Mesh<EngineSceneVertex> merged;
+        roads::Mesh<SceneVertex> merged;
         merged.patch={0,0,0,100*u};
         merged.layout(stagger,{},100,dry);
         require(merged.joints.size()==1 && merged.lines.size()==4 && merged.joints[0].arms.size()==4 &&
@@ -895,7 +906,7 @@ namespace {
         gaps.add({20,4},{20,35},4,1); // different layer
         gaps.add({-42,-23},{-27,-23},3);
         gaps.add({-12,-23},{-23,-23},3);
-        roads::Mesh<EngineSceneVertex> welded;
+        roads::Mesh<SceneVertex> welded;
         welded.patch={0,0,0,100*u};
         welded.layout(gaps,{},100,dry);
         welded.grade([](Vector2 p){return p.y*.06f;},u);
@@ -910,7 +921,7 @@ namespace {
 
     void checkBridgeSweeps() {
         using namespace bridge_layout;
-        using Item=EngineScene::Instance;
+        using Item=Scene::Instance;
         const auto road=[](Vector2 a,Vector2 b,float w=10,float z=8,bool arm=false) {
             return Panel{w,false,1,false,a,b,z,z,0,false,arm};
         };
@@ -1632,7 +1643,7 @@ namespace {
 
     // Look for a continuous shaft wall in the opaque hub geometry. The case,
     // a cap at either end or the X-ray selection highlight must not count.
-    bool hasShaft(const EngineScene& scene, const ShaftLayout<float>& shaft) {
+    bool hasShaft(const Scene& scene, const ShaftLayout<float>& shaft) {
         const auto& mesh = scene.getPropellerVertices();
         const float start = std::min(shaft.from_m[0], shaft.to_m[0]);
         const float end = std::max(shaft.from_m[0], shaft.to_m[0]);
@@ -1930,7 +1941,7 @@ static void checkRoadTransmission(const std::filesystem::path& directory) {
 int main(int argc, char** argv) try {
     checkWorldTravel();
     {
-        auto travel=std::make_unique<EngineScene>();
+        auto travel=std::make_unique<Scene>();
         const auto home=travel->getGlobalLocation();
         const auto epoch=travel->deliveryGeneration();
         const auto key=world::tileFor(home,15);
@@ -2189,7 +2200,22 @@ int main(int argc, char** argv) try {
         require(starter.live(.05f)<.012f && starter.skipped_s>skippedBefore,
                 "Persistent overload must exhaust the bounded spare time and shed demand");
     }
+    for(size_t kind=0;kind<Scene::lodCount;++kind) {
+        using E=Scene;
+        const bool billboard=kind==E::houseCard || kind==E::towerCard || kind==E::treeCard ||
+            kind==E::crossingCard || kind==E::signCard || kind==E::hangarCard || kind==E::truckCard ||
+            kind==E::boatCard || kind==E::sevenCard || kind==E::balillaCard || kind==E::saloonCard ||
+            kind==E::grassTuft || kind==E::grassCard || kind==E::grassFarEdge || kind==E::grassFar;
+        require(E::farBillboard(kind)==billboard,"Only billboard batches may enter the far colour pass");
+    }
     for(auto band:{scene_depth::floating,scene_depth::fixed}) {
+        view_settings::Scenery ranges;
+        ranges.quality=performance::AdaptiveRange::maxScale;
+        ranges.treeMesh_m=ranges.minimumMesh_m=5000;
+        ranges.limitMeshes(band.split_m);
+        require(ranges.buildingTransition()<band.split_m && ranges.treeTransition()<band.split_m &&
+                ranges.grassTransition()<band.split_m && ranges.treeReach()==ranges.trees_m &&
+                ranges.buildingReach()==ranges.buildings_m,"Cap mesh detail without shortening billboard visibility");
         float previous=0;
         for(float altitude:{0.f,300.f,1000.f,8500.f,14000.f,22000.f,45000.f,80000.f,18000000.f}) {
             const auto v=scene_depth::flight(band,altitude,40000,.07f);
@@ -2246,7 +2272,7 @@ int main(int argc, char** argv) try {
         roof->buildings.push_back({.02f,.02f,.2f,.08f,.6f,12});
         world::SkylineTile original;
         original.children[3]=roof;
-        const auto image=EngineScene::bakeRoofs(original);
+        const auto image=Scene::bakeRoofs(original);
         require(image && (image->texels[32*64+32]>>24)>0 && image->texels.front()==0,
                 "Downsampled top views cover only the rotated roof footprint");
     }
@@ -3512,7 +3538,7 @@ int main(int argc, char** argv) try {
     pipe_mesh::seat(b,elbow);
     require(a.path_m.back()[0]>.08f && a.path_m.back()[0]<.09f &&
             b.path_m.front()[1]>.01f && b.path_m.front()[1]<.02f,"Elbow must replace both square ends");
-    auto scene = std::make_unique<EngineScene>();
+    auto scene = std::make_unique<Scene>();
     scene->boat.install(std::filesystem::path(argv[1]) / "canal-launch.xml");
     scene->truck.install(std::filesystem::path(argv[1])/Car::stockDrawing);
     {
@@ -3832,11 +3858,36 @@ int main(int argc, char** argv) try {
         std::cout << name << std::endl;
         const auto doc = engine_document::load<float>(std::filesystem::path(argv[1]) / (std::string(name) + ".xml"));
         auto engine = doc.assemble(doc.design);
-        auto state = engine.getEngineSceneState(doc.exhaustPipes, doc.tailpipes, true);
+        auto state = engine.getSceneState(doc.exhaustPipes, doc.tailpipes, true);
+        if(name=="v8") {
+            auto view=std::make_unique<Scene>();
+            view->boat.install(std::filesystem::path(argv[1])/"canal-launch.xml");
+            view->truck.install(std::filesystem::path(argv[1])/Car::stockDrawing);
+            view->build(state);
+            const auto pose=view->getCharacterVertices();
+            const auto lampEnd=view->getShadowCasterStart(),engineEnd=view->boatCasterStart();
+            Scene::WorkshopDraw draw;
+            view->build(state,nullptr,0,false,nullptr,&draw);
+            if(draw.skin.valid()) draw.skin.get();
+            require(std::ranges::equal(pose,view->getCharacterVertices(),[](const auto& a,const auto& b) {
+                return Vector3Distance(a.position,b.position)<1.e-5f && Vector3Distance(a.normal,b.normal)<1.e-5f;
+            }),"Deferred character upload must use the current workshop pose");
+            require(lampEnd>0 && lampEnd<engineEnd && lampEnd==view->getShadowCasterStart() &&
+                    engineEnd==view->boatCasterStart() && engineEnd<=view->vehicleCasterStart() &&
+                    view->vehicleCasterStart()<view->vehicleCasterEnd() && view->vehicleCasterEnd()<=draw.buildingFirst,
+                    "The live draw must preserve lamp, engine, vehicle and building order");
+            size_t excluded=0,retained=0;
+            view->vehicleCasters([&](auto,float){++excluded;return false;},[&](size_t first,size_t count) {
+                require(first>=engineEnd && first+count<=view->vehicleCasterEnd(),
+                        "A culled vehicle left a caster span outside the vehicle mesh");
+                retained+=count;
+            });
+            require(excluded && retained<view->vehicleCasterEnd()-engineEnd,"Culling must remove vehicle triangles");
+        }
         if(name=="v8" && std::filesystem::exists("landing-13-4529-2866.bin")) {
             std::ofstream out("landing-results.log");
             for(const auto site:{world::Geodetic{47.43025,19.04186,0},world::Geodetic{47.46807,19.07263,0}}) {
-                auto sample=std::make_unique<EngineScene>();
+                auto sample=std::make_unique<Scene>();
                 sample->setFlightOrigin(site);
                 sample->setObserver({});
                 world::MapWindow maps{};
@@ -3870,7 +3921,7 @@ int main(int argc, char** argv) try {
         require(shaft != layout.shafts.end(), "Missing stock output shaft");
         checkStand(layout, name == "continental-r975-c4");
         if(name=="v12") {
-            auto view=std::make_unique<EngineScene>();
+            auto view=std::make_unique<Scene>();
             auto sample=state;
             const auto glowingVertices=[&] {
                 const auto& mesh=view->build(sample);
@@ -3889,7 +3940,7 @@ int main(int argc, char** argv) try {
         }
         if(name=="v8") {
             {
-                auto all=std::make_unique<EngineScene>();
+                auto all=std::make_unique<Scene>();
                 const auto dir=std::filesystem::path(argv[1]);
                 const auto launch=dir/"canal-launch.xml";
                 all->truck.install(dir/Car::stockDrawing);
@@ -3904,7 +3955,7 @@ int main(int argc, char** argv) try {
                     require(all->spawnInHangar({model,7,5},dir) && all->truck.roadDrive() &&
                             all->truck.livery.model==model,"Predictive garage reselection");
             }
-            auto bay=std::make_unique<EngineScene>();
+            auto bay=std::make_unique<Scene>();
             const auto directory=std::filesystem::path(argv[1]);
             bay->truck.install(directory/Car::stockDrawing);
             const auto original=bay->truck.roadDrive();
@@ -3930,7 +3981,7 @@ int main(int argc, char** argv) try {
                 require(finish(7)>160 && finish(5)>160,"Both vehicle paint channels reach the coachwork mesh");
                 const auto origin=Vector3Add(bay->truckPosition(),{0,3*u,.65f*u});
                 require(bay->pickTruckTarget(origin,{0,-1,0}).has_value(),"Click a parked civilian car");
-                bay->takeControl(EngineScene::FlightTarget::truck,bay->selectedVehicle());
+                bay->takeControl(Scene::FlightTarget::truck,bay->selectedVehicle());
                 require(bay->winchTargets().empty(),"No civilian winch even when piloting");
                 bay->parkTruck();
             }
@@ -3943,9 +3994,9 @@ int main(int argc, char** argv) try {
                     "A car outside the bay survives spawning a truck");
             require(bay->spawnInHangar({garage::Model::seven,2,1},directory) && bay->vehicleCount()==2,
                     "Reuse occupied nonzero bay slots too");
-            bay->takeControl(EngineScene::FlightTarget::truck,bay->selectedVehicle());
+            bay->takeControl(Scene::FlightTarget::truck,bay->selectedVehicle());
             bay->parkTruck();
-            bay->takeControl(EngineScene::FlightTarget::truck,bay->selectedVehicle());
+            bay->takeControl(Scene::FlightTarget::truck,bay->selectedVehicle());
             require(bay->truck.livery.model==garage::Model::seven,"Return to the car in the bay, not the original slot");
         }
 
@@ -3986,7 +4037,7 @@ int main(int argc, char** argv) try {
                         "A click on the parked truck should hit its cab");
                 require(pick({0,.6f,1.8f}), "Clicking the striped canopy should board the launch");
                 require(!pick({0,-1.45f,1.6f}), "Empty space above the stern must not board the launch");
-                using Target=EngineScene::FlightTarget;
+                using Target=Scene::FlightTarget;
                 const auto clickAbove=[&](Vector3 point,Target expected) {
                     const auto above=Vector3Add(point,{0,0,(expected==Target::truck ? 4.f : 30.f)*u});
                     const auto hit=scene->pickFlightTarget(above,{0,0,-1});
@@ -4077,7 +4128,7 @@ int main(int argc, char** argv) try {
                         scene->truckSurface(Car::homeX,Car::homeY).paved,
                         "A driving truck cannot be boarded again and should start on the firm hangar floor");
                 auto& truck=scene->truck;
-                const auto truckBeams=[&]() -> std::span<const EngineScene::ShadowBeam> {
+                const auto truckBeams=[&]() -> std::span<const Scene::ShadowBeam> {
                     for(const auto& rig:scene->getLighting().vehicles)
                         if(!rig.lantern) return {rig.faces.data(),rig.count};
                     return {};
@@ -4148,7 +4199,7 @@ int main(int argc, char** argv) try {
                         "Stop and reverse pairs should load the bus and dim the other lamps");
                 const auto checkLantern=[&] {
                     const auto& rigs=scene->getLighting().vehicles;
-                    const auto lantern=std::ranges::find(rigs,true,&EngineScene::VehicleLights::lantern);
+                    const auto lantern=std::ranges::find(rigs,true,&Scene::VehicleLights::lantern);
                     require(lantern!=rigs.end() && lantern->count==6 && scene->boatCasterStart()<scene->vehicleCasterStart(),
                             "A nearby launch needs shadow casters and an independent lantern");
                     const auto centre=Vector3Add(scene->boatPosition(),Vector3Transform(
@@ -4189,7 +4240,7 @@ int main(int argc, char** argv) try {
                     const auto& source=scene->getLighting().vehicles;
                     require(source.size()==2 && source[0].lantern && !source[1].lantern,
                             "The nearby launch and truck both cast shadows");
-                    EngineScene::Lighting mixed;
+                    Scene::Lighting mixed;
                     mixed.addVehicle({});
                     require(mixed.vehicleLayerCount()==0,"No shadow layers for unpowered vehicles");
                     for(int i=0;i<3;++i) mixed.addVehicle(source[0]);
@@ -4365,7 +4416,7 @@ int main(int argc, char** argv) try {
                 scene->truck.park();
                 scene->build(state);
                 scene->selectScenery(eye,{});
-                require(scene->instances()[EngineScene::detailedHouse].empty() &&
+                require(scene->instances()[Scene::detailedHouse].empty() &&
                         scene->getGlassVertexStart()==scene->getSortedGlassStart() &&
                         !scene->rainSurfaceAt(40,0).water,
                         "No artificial wharf or canal while waiting for the map");
@@ -4378,49 +4429,49 @@ int main(int argc, char** argv) try {
                 require(scene->getLighting().vehicles.empty(),"Cull distant vehicle shadow passes");
                 scene->selectScenery(above,{});
                 const auto& distant=scene->instances();
-                require(distant[EngineScene::houseCard].empty() && distant[EngineScene::detailedHouse].empty() &&
-                        distant[EngineScene::hangarCard].size()==1 && distant[EngineScene::truckCard].size()==1 &&
-                        distant[EngineScene::boatCard].size()==1 && scene->getMeshVertexCount()==0 &&
+                require(distant[Scene::houseCard].empty() && distant[Scene::detailedHouse].empty() &&
+                        distant[Scene::hangarCard].size()==1 && distant[Scene::truckCard].size()==1 &&
+                        distant[Scene::boatCard].size()==1 && scene->getMeshVertexCount()==0 &&
                         scene->getPropellerVertices().empty(),"Switch directly from three actual meshes to unique cards");
-                require(distant[EngineScene::boatCard].front().sizeTint.z>0 &&
-                        distant[EngineScene::truckCard].front().sizeTint.z==0,"Per-instance lamp power on cards");
-                for(const auto card:{EngineScene::truckCard,EngineScene::boatCard}) {
-                    const auto& source=scene->cardSources()[card-EngineScene::hangarCard];
+                require(distant[Scene::boatCard].front().sizeTint.z>0 &&
+                        distant[Scene::truckCard].front().sizeTint.z==0,"Per-instance lamp power on cards");
+                for(const auto card:{Scene::truckCard,Scene::boatCard}) {
+                    const auto& source=scene->cardSources()[card-Scene::hangarCard];
                     require(source && std::ranges::any_of(source->mesh,[](const auto& v){return v.material.w==-18;}),
                             "Each vehicle atlas source includes lamp glass even when captured unlit");
                 }
                 scene->boat.lantern=false;
                 scene->truck.bulbs.front().light=.7f;
                 scene->selectScenery(above,{});
-                require(distant[EngineScene::boatCard].front().sizeTint.z==0 &&
-                        distant[EngineScene::truckCard].front().sizeTint.z==.7f,
+                require(distant[Scene::boatCard].front().sizeTint.z==0 &&
+                        distant[Scene::truckCard].front().sizeTint.z==.7f,
                         "Card lamps update even when the camera and atlas stay still");
                 scene->truck.bulbs.front().light=0;
                 scene->boat.lantern=true;
-                const float parked=distant[EngineScene::truckCard].front().positionAngle.x;
+                const float parked=distant[Scene::truckCard].front().positionAngle.x;
                 scene->truck.x+=4;
                 scene->selectScenery(above,{});
-                require(std::abs(distant[EngineScene::truckCard].front().positionAngle.x-parked-4*u)<.01f,
+                require(std::abs(distant[Scene::truckCard].front().positionAngle.x-parked-4*u)<.01f,
                         "A moving truck card updates without moving the observer");
                 scene->truck.x-=4;
                 scene->selectScenery(above,{});
                 const auto hit=scene->pickFlightTarget(above,{0,0,-1});
-                require(hit && hit->target==EngineScene::FlightTarget::hangar,"The baked hall is still clickable");
+                require(hit && hit->target==Scene::FlightTarget::hangar,"The baked hall is still clickable");
                 view_settings::Scenery lodBudget;
                 lodBudget.quality=.5f;
                 scene->setObjectRanges(lodBudget);
                 scene->selectScenery({lodBudget.buildingReach()*u+u,0,0},lodBudget);
-                require(distant[EngineScene::hangarCard].empty(),"Configured building cutoff includes the hangar");
+                require(distant[Scene::hangarCard].empty(),"Configured building cutoff includes the hangar");
                 scene->selectScenery({lodBudget.buildingReach()*u-u,0,0},lodBudget);
-                require(distant[EngineScene::hangarCard].size()==1,"Retain the hall to the building range");
+                require(distant[Scene::hangarCard].size()==1,"Retain the hall to the building range");
                 scene->setObserver({0,0,540*u});
                 scene->build(state);
                 scene->selectScenery({0,0,540*u},lodBudget);
-                require(distant[EngineScene::hangarCard].size()==1,"Mesh transition follows the building budget");
+                require(distant[Scene::hangarCard].size()==1,"Mesh transition follows the building budget");
                 scene->setObjectRanges({});
                 scene->build(state);
                 scene->selectScenery({0,0,540*u},{});
-                require(distant[EngineScene::hangarCard].empty() && scene->workshopDetailed() &&
+                require(distant[Scene::hangarCard].empty() && scene->workshopDetailed() &&
                         scene->getMeshVertexCount()<nearCount,"Keep the real shell below the normal mesh transition");
                 scene->setObserver({});
                 scene->build(state);
@@ -4592,7 +4643,7 @@ int main(int argc, char** argv) try {
                     hull.x=x; hull.y=y; hull.heading=heading;
                 }
                 {
-                    auto port=std::make_unique<EngineScene>();
+                    auto port=std::make_unique<Scene>();
                     const auto drawing=std::filesystem::path(argv[1])/"canal-launch.xml";
                     port->boat.install(drawing);
                     port->truck.install(drawing.parent_path()/"danube-t4.xml");
@@ -4713,7 +4764,7 @@ int main(int argc, char** argv) try {
                         port->build(state);
                         port->selectScenery(farEye,{});
                         port->advanceUncontrolled(.1f);
-                        require(!port->launchVisible() && port->instances()[EngineScene::boatCard].size()==1 &&
+                        require(!port->launchVisible() && port->instances()[Scene::boatCard].size()==1 &&
                                 b.rig.anchor.line.paid==anchor.line.paid && berth.line.paid==mooring.line.paid,
                                 "The boat billboard suspends both lines without winding them in");
                         // Evict the local relief, then publish a different elevation
@@ -4790,7 +4841,7 @@ int main(int argc, char** argv) try {
                     port->setObserver({0,0,900*u});
                     port->build(state);
                     port->selectScenery({0,0,900*u},{});
-                    const auto& cards=port->instances()[EngineScene::boatCard];
+                    const auto& cards=port->instances()[Scene::boatCard];
                     require(cards.size()==2 && cards.front().sizeTint.z>0 && cards.back().sizeTint.z==0,
                             "Boats sharing an atlas retain independent lanterns");
                     port->takeControl(Target::boat,1);
@@ -4945,7 +4996,7 @@ int main(int argc, char** argv) try {
                     scene->build(state);
                     scene->selectScenery({},{});
                     bool brushed=false;
-                    for(int i=EngineScene::solidTree;i<=EngineScene::treeCard && !brushed;++i) {
+                    for(int i=Scene::solidTree;i<=Scene::treeCard && !brushed;++i) {
                         for(const auto& tree:scene->instances()[i]) {
                             const auto species=foliage::speciesOf(int(tree.sizeTint.w));
                             if(species!=foliage::willow && species!=foliage::alder) continue;
@@ -5263,10 +5314,10 @@ int main(int argc, char** argv) try {
                         scene->build(state);
                         scene->selectScenery({flight.x,flight.y,h(0,0)*u},{});
                         const auto& draws=scene->instances();
-                        const auto& bases=draws[EngineScene::buildingBase];
+                        const auto& bases=draws[Scene::buildingBase];
                         require(bases.size()==1,"A hillside house needs one instanced basement");
                         const auto p=bases.front().positionAngle,s=bases.front().sizeTint;
-                        const auto& houses=draws[EngineScene::detailedHouse+architecture::roofIndex(s.w)];
+                        const auto& houses=draws[Scene::detailedHouse+architecture::roofIndex(s.w)];
                         require(houses.size()==1 && Vector4Equals(houses.front().positionAngle,p) &&
                                 houses.front().sizeTint.x==s.x && houses.front().sizeTint.y==s.y &&
                                 s.z>houses.front().sizeTint.z*.2f,"Basement follows the footprint, not a fraction of roof height");
@@ -5276,8 +5327,8 @@ int main(int argc, char** argv) try {
                             require(p.z-s.z<scene->terrainHeightAt(corner),"Even the lowest rotated corner must be supported");
                         }
                         scene->selectScenery({p.x+1005*u,p.y,p.z},{});
-                        require(bases.empty() && draws[EngineScene::houseCard].size()==1 &&
-                                draws[EngineScene::houseCard].front().positionAngle.z==p.z,
+                        require(bases.empty() && draws[Scene::houseCard].size()==1 &&
+                                draws[Scene::houseCard].front().positionAngle.z==p.z,
                                 "The skyline starts at the threshold and drops the entire basement draw");
                     }
                     for(int kind=0;kind<3;++kind) {
@@ -5404,8 +5455,8 @@ int main(int argc, char** argv) try {
                     Vector3 eye{flight.x,flight.y,scene->terrainHeightAt(flight)+u};
                     const auto& grass=scene->instances();
                     scene->selectScenery(eye,{});
-                    const auto& close=grass[EngineScene::grassClose];
-                    require(!close.empty() && grass[EngineScene::grassCard].empty(),
+                    const auto& close=grass[Scene::grassClose];
+                    require(!close.empty() && grass[Scene::grassCard].empty(),
                             "A mapped meadow needs blade patches rather than close billboards");
                     const auto patch=close.front();
                     require((patch.positionAngle.z>0 || patch.positionAngle.w>0) &&
@@ -5428,37 +5479,37 @@ int main(int argc, char** argv) try {
                     eye.x=flight.x+90*u;
                     scene->selectScenery(eye,{});
                     const auto population=close.size();
-                    require(population && grass[EngineScene::grassTuft].empty(),"Keep full ribbons at 90 m");
+                    require(population && grass[Scene::grassTuft].empty(),"Keep full ribbons at 90 m");
                     eye.x=flight.x+190*u;
                     scene->selectScenery(eye,{});
-                    require(close.size()==population && grass[EngineScene::grassTuft].empty(),
+                    require(close.size()==population && grass[Scene::grassTuft].empty(),
                             "Keep the same full ribbon patches right up to the card band");
                     view_settings::Scenery reduced;
                     reduced.quality=.2f;
                     const Vector3 overhead{flight.x,flight.y,eye.z+205*u};
                     scene->selectScenery(overhead,reduced);
-                    require(close.empty() && !grass[EngineScene::grassTuft].empty(),
+                    require(close.empty() && !grass[Scene::grassTuft].empty(),
                             "Under load, the meadow switches to tufts just beyond 200 m");
                     scene->selectScenery({flight.x,flight.y,eye.z+190*u},reduced);
                     require(!close.empty(),"Keep mesh blades inside the 200 m grass floor");
                     eye.x=flight.x+400*u;
                     scene->selectScenery(eye,{});
-                    require(!grass[EngineScene::grassCard].empty() &&
+                    require(!grass[Scene::grassCard].empty() &&
                             close.empty(),"Only grouped grass cards beyond the mesh band");
                     for(float range:{1100.f,2900.f,5900.f}) {
                         eye.x=flight.x+range*u;
                         scene->selectScenery(eye,{});
-                        require(grass[EngineScene::grassCard].empty() && grass[EngineScene::grassTuft].empty() &&
-                                !grass[EngineScene::grassFarEdge].empty(),"A small meadow needs outer cards up to 6 km");
+                        require(grass[Scene::grassCard].empty() && grass[Scene::grassTuft].empty() &&
+                                !grass[Scene::grassFarEdge].empty(),"A small meadow needs outer cards up to 6 km");
                     }
                     eye.x=flight.x+6100*u;
                     scene->selectScenery(eye,{});
-                    require(grass[EngineScene::grassFarEdge].empty() && grass[EngineScene::grassFar].empty(),
+                    require(grass[Scene::grassFarEdge].empty() && grass[Scene::grassFar].empty(),
                             "Do not submit grass beyond the six kilometre range");
                     eye.x=flight.x;
                     eye.z+=400*u;
                     scene->selectScenery(eye,{});
-                    require(!grass[EngineScene::grassCard].empty() && close.empty(),
+                    require(!grass[Scene::grassCard].empty() && close.empty(),
                             "Flying directly above a meadow must use camera distance, not just ground range");
                     auto bare=std::make_shared<world::MapTile>();
                     bare->key=meadow->key;
@@ -5466,7 +5517,7 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow(field);
                     scene->build(state);
                     scene->selectScenery(eye,{});
-                    require(grass[EngineScene::grassCard].empty(),"Replacing land cover must invalidate grass masks");
+                    require(grass[Scene::grassCard].empty(),"Replacing land cover must invalidate grass masks");
                     scene->setMapWindow(maps);
                     scene->build(state);
                     eye.z=scene->terrainHeightAt(flight)+u;
@@ -5475,7 +5526,7 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow({});
                     scene->build(state);
                     scene->selectScenery(eye,{});
-                    for(int i=EngineScene::grassClose;i<=EngineScene::grassFar;++i)
+                    for(int i=Scene::grassClose;i<=Scene::grassFar;++i)
                         require(grass[i].empty(),"Do not retain grass from evicted tiles");
                 }
                 const auto [firstShadow,countShadow]=scene->shadowTerrain(flight.y,sun_shadow::levels.front().radius);
@@ -5488,29 +5539,49 @@ int main(int argc, char** argv) try {
                 scene->selectScenery(flight,{});
                 const auto& batches=scene->instances();
                 const auto nearTrees=[&] {
-                    std::vector<EngineScene::Instance> result;
-                    for(int i=EngineScene::solidTree;i<EngineScene::treeCard;++i)
+                    std::vector<Scene::Instance> result;
+                    for(int i=Scene::solidTree;i<Scene::treeCard;++i)
                         for(auto item:batches[i]) {
-                            require(int(item.sizeTint.w)==i-EngineScene::solidTree,"Tree must use its selected model");
+                            require(int(item.sizeTint.w)==i-Scene::solidTree,"Tree must use its selected model");
                             result.push_back(item);
                         }
                     return result;
                 };
                 const auto housesAt=[&](int lod) {
-                    std::vector<EngineScene::Instance> result;
+                    std::vector<Scene::Instance> result;
                     for(int i=0;i<architecture::roofCount;++i) for(auto item:batches[lod+i]) {
                         require(architecture::roofIndex(item.sizeTint.w)==i,"House must use its selected roof mesh");
                         result.push_back(item);
                     }
                     return result;
                 };
-                require(scene->terrainVertices().size()==grid && housesAt(EngineScene::detailedHouse).size()==1 &&
+                require(scene->terrainVertices().size()==grid && housesAt(Scene::detailedHouse).size()==1 &&
                         nearTrees().size()==4,"A 4x4 woodland patch should have four detailed trees");
+                {
+                    std::thread::id buildings,vegetation;
+                    const auto identify=[&] { scene->prepareScenery(
+                        [&]{buildings=std::this_thread::get_id();},
+                        [&]{vegetation=std::this_thread::get_id();}); };
+                    identify();
+                    const auto walls=buildings,plants=vegetation;
+                    require(walls!=plants && walls!=std::this_thread::get_id() && plants!=std::this_thread::get_id(),
+                            "Building and vegetation work have dedicated threads");
+                    bool caught=false,finished=false;
+                    try {
+                        scene->prepareScenery([]{throw std::runtime_error("placement");},[&]{
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                            finished=true;
+                        });
+                    } catch(const std::runtime_error&) { caught=true; }
+                    require(caught && finished,"Drain the other scenery lane before unwinding borrowed data");
+                    identify();
+                    require(buildings==walls && vegetation==plants,"Reuse both scenery workers after failure");
+                }
                 const auto closeTrees=nearTrees();
-                const auto nearHome=housesAt(EngineScene::detailedHouse).front();
+                const auto nearHome=housesAt(Scene::detailedHouse).front();
                 const auto house=nearHome.positionAngle;
                 const auto homeCards=[&] {
-                    return std::ranges::count_if(batches[EngineScene::houseCard],[&](const auto& card) {
+                    return std::ranges::count_if(batches[Scene::houseCard],[&](const auto& card) {
                         return card.positionAngle.x==house.x && card.positionAngle.y==house.y &&
                                Vector4Equals(card.sizeTint,nearHome.sizeTint);
                     });
@@ -5519,17 +5590,29 @@ int main(int argc, char** argv) try {
                     scene->selectScenery({house.x+distance*u,house.y,house.z},{});
                 };
                 viewHouse(445);
-                require(housesAt(EngineScene::detailedHouse).size()==1,"Keep detailed houses to 450 m");
+                require(housesAt(Scene::detailedHouse).size()==1,"Keep detailed houses to 450 m");
                 viewHouse(455);
-                require(housesAt(EngineScene::detailedHouse).size()==1 && batches[EngineScene::treeCard].size()==4 &&
+                require(housesAt(Scene::detailedHouse).size()==1 && batches[Scene::treeCard].size()==4 &&
                         nearTrees().empty(),"Distant trees must be billboards only");
+                {
+                    view_settings::Scenery shortView;
+                    shortView.treeMesh_m=1000;
+                    shortView.limitMeshes(scene_depth::fixed.split_m);
+                    scene->selectScenery({house.x+455*u,house.y,house.z},shortView);
+                    require(homeCards()==1 && housesAt(Scene::detailedHouse).empty() &&
+                            nearTrees().empty() && batches[Scene::treeCard].size()==4,
+                            "Switch houses and trees to cards before the short depth split");
+                    viewHouse(455);
+                    require(homeCards()==0 && housesAt(Scene::detailedHouse).size()==1,
+                            "Restore mesh selection after a split change with the same eye");
+                }
                 viewHouse(795);
-                require(housesAt(EngineScene::detailedHouse).size()==1 &&
-                        housesAt(EngineScene::detailedHouse).front().sizeTint.w==nearHome.sizeTint.w,
+                require(housesAt(Scene::detailedHouse).size()==1 &&
+                        housesAt(Scene::detailedHouse).front().sizeTint.w==nearHome.sizeTint.w,
                         "Keep shaped roofs and room identity to 800 m");
                 viewHouse(805);
-                require(housesAt(EngineScene::detailedHouse).size()==1 &&
-                        housesAt(EngineScene::detailedHouse).front().sizeTint.w==nearHome.sizeTint.w,
+                require(housesAt(Scene::detailedHouse).size()==1 &&
+                        housesAt(Scene::detailedHouse).front().sizeTint.w==nearHome.sizeTint.w,
                         "Far buildings should keep their style on the full mesh");
                 const auto faceHouse=[&](float distance,float direction) {
                     Vector3 eye{house.x+distance*u,house.y,house.z};
@@ -5542,12 +5625,18 @@ int main(int argc, char** argv) try {
                 faceHouse(5500,-1);
                 require(homeCards()==1,"Turning back restores visible buildings");
                 faceHouse(400,1);
-                require(housesAt(EngineScene::detailedHouse).size()==1,"Retain off-screen sun casters");
+                require(housesAt(Scene::detailedHouse).size()==1,"Retain off-screen sun casters");
+                for(int metres=984;metres<=1016;metres+=3) {
+                    viewHouse(float(metres));
+                    require(homeCards()==(metres>=1000) &&
+                            housesAt(Scene::detailedHouse).size()==size_t(metres<1000),
+                            "Incremental travel must stop reusing the mesh across the card boundary");
+                }
                 viewHouse(995);
-                require(housesAt(EngineScene::detailedHouse).size()==1 && homeCards()==0,
+                require(housesAt(Scene::detailedHouse).size()==1 && homeCards()==0,
                         "Keep full geometry up to the skyline transition");
                 viewHouse(1005);
-                require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==1,
+                require(housesAt(Scene::detailedHouse).empty() && homeCards()==1,
                         "A skyline card replaces the mesh without losing dimensions or facade identity");
                 view_settings::Scenery reduced;
                 reduced.quality=.2f;
@@ -5555,20 +5644,20 @@ int main(int argc, char** argv) try {
                     scene->selectScenery({house.x,house.y,house.z+distance*u},reduced);
                 };
                 adaptiveHouse(245);
-                require(housesAt(EngineScene::detailedHouse).size()==1 && homeCards()==0,"Mesh up to adaptive floor");
+                require(housesAt(Scene::detailedHouse).size()==1 && homeCards()==0,"Mesh up to adaptive floor");
                 adaptiveHouse(255);
-                require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==1,"Only a card above adaptive floor");
+                require(housesAt(Scene::detailedHouse).empty() && homeCards()==1,"Only a card above adaptive floor");
                 adaptiveHouse(5770);
-                require(housesAt(EngineScene::detailedHouse).empty() && homeCards()==1,
+                require(housesAt(Scene::detailedHouse).empty() && homeCards()==1,
                         "A low FPS target keeps distant footprints as billboards");
                 adaptiveHouse(28795);
                 require(homeCards()==1,"The skyline keeps its configured reach even at minimum quality");
                 viewHouse(28795);
-                require(batches[EngineScene::houseCard].size()==1,"Keep the skyline to 28800 m by default");
+                require(batches[Scene::houseCard].size()==1,"Keep the skyline to 28800 m by default");
                 viewHouse(28805);
-                require(batches[EngineScene::houseCard].empty(),"Cull buildings beyond the new default");
+                require(batches[Scene::houseCard].empty(),"Cull buildings beyond the new default");
                 viewHouse(9500);
-                const auto& cards=batches[EngineScene::treeCard];
+                const auto& cards=batches[Scene::treeCard];
                 require(cards.size()==closeTrees.size() && nearTrees().empty() &&
                         scene->shadowCardCount()==0,"Keep all distant trees as instanced cards without shadow meshes");
                 for(std::size_t k=0;k<cards.size();++k) {
@@ -5602,11 +5691,11 @@ int main(int argc, char** argv) try {
                     const auto attachedCount=[&] {
                         size_t n=0;
                         for(int id=0;id<foliage::assets;++id)
-                            n+=batches[EngineScene::solidTree+id].size()*EngineScene::leafLayout(id).size();
+                            n+=batches[Scene::solidTree+id].size()*Scene::leafLayout(id).size();
                         return n;
                     };
                     const auto attached=attachedCount();
-                    require(attached>500 && batches[EngineScene::leafQuad].empty(),
+                    require(attached>500 && batches[Scene::leafQuad].empty(),
                             "Close trees reference shared leaf instances, not a second near-only canopy");
                     auto parked=std::move(scene->truck);
                     auto& t=scene->truck;
@@ -5674,26 +5763,26 @@ int main(int argc, char** argv) try {
                 scene->selectScenery(flight,{0,0,0});
                 require(std::ranges::all_of(batches,empty),"Zero range hides all scenery");
                 checkBridgeSweeps();
-                const auto models=EngineScene::sceneryModels();
+                const auto models=Scene::sceneryModels();
                 // Bridges have no second static strip or billboard mesh.
-                for(int i=EngineScene::bridgeDeck;i<=EngineScene::trackCrossing;++i)
+                for(int i=Scene::bridgeDeck;i<=Scene::trackCrossing;++i)
                     require(models[i].empty(),"No legacy route geometry in the scenery upload");
-                require(models[EngineScene::grassClose].size()==3200*9 &&
-                        models[EngineScene::grassClose].front().normal.y>=.03f &&
-                        models[EngineScene::grassTuft].size()==16*6 && models[EngineScene::grassCard].size()==4*6 &&
-                        models[EngineScene::grassFarEdge].size()==16*6 && models[EngineScene::grassFar].size()==4*6 &&
-                        models[EngineScene::grassFar].front().material.y==20,
+                require(models[Scene::grassClose].size()==3200*9 &&
+                        models[Scene::grassClose].front().normal.y>=.03f &&
+                        models[Scene::grassTuft].size()==16*6 && models[Scene::grassCard].size()==4*6 &&
+                        models[Scene::grassFarEdge].size()==16*6 && models[Scene::grassFar].size()==4*6 &&
+                        models[Scene::grassFar].front().material.y==20,
                         "Keep 3200 wide blades per patch or their equivalent in dense cards");
-                for(int i=EngineScene::grassClose;i<EngineScene::grassCard;++i)
+                for(int i=Scene::grassClose;i<Scene::grassCard;++i)
                     require(models[i].size()>models[i+1].size(),"Grass LOD must reduce vertex work");
-                require(!models[EngineScene::shadowTree].empty() &&
-                        models[EngineScene::shadowTree].size()*10<models[EngineScene::solidTree].size(),
+                require(!models[Scene::shadowTree].empty() &&
+                        models[Scene::shadowTree].size()*10<models[Scene::solidTree].size(),
                         "Distant shadow trees must use a cheap volumetric proxy");
-                require(models[EngineScene::treeCard].size()==6,"A tree card needs just two triangles");
-                require(models[EngineScene::houseCard].size()==6 && models[EngineScene::towerCard].size()==6,
+                require(models[Scene::treeCard].size()==6,"A tree card needs just two triangles");
+                require(models[Scene::houseCard].size()==6 && models[Scene::towerCard].size()==6,
                         "Both skyline models need just two triangles");
                 for(int species=0;species<foliage::assets;++species) {
-                    const auto& tree=models[EngineScene::solidTree+species];
+                    const auto& tree=models[Scene::solidTree+species];
                     // Check each side-to-side and cap seam of the central
                     // stem, not just nearby endpoints of independent tubes.
                     std::map<std::array<float,6>,int> edges;
@@ -5746,7 +5835,7 @@ int main(int argc, char** argv) try {
                             "Every trunk edge must belong to exactly two triangles");
                     require(wraps>=3 && outward>10 && descending>10,"Bark wraps stems and follows branches and roots");
                     require(downhill>=24 && tree.size()<=13000,"Descending roots within the wood budget");
-                    const auto layout=EngineScene::leafLayout(species);
+                    const auto layout=Scene::leafLayout(species);
                     const auto kind=foliage::speciesOf(species);
                     const float radius=1.1f*foliage::forms[kind].width;
                     const auto limits=foliage::leafRanges[kind];
@@ -5768,15 +5857,15 @@ int main(int argc, char** argv) try {
                         }
                     }
                 }
-                EngineScene::IndexedScenery indexed;
-                for(int i=0;i<EngineScene::lodCount;++i) {
+                Scene::IndexedScenery indexed;
+                for(int i=0;i<Scene::lodCount;++i) {
                     const auto first=indexed.indices.size(),base=indexed.vertices.size();
                     indexed.append(models[i]);
                     require(indexed.indices.size()-first==models[i].size(),"Keep all scenery triangles");
-                    if(i==EngineScene::treeCard || i==EngineScene::houseCard || i==EngineScene::towerCard ||
-                       i>=EngineScene::grassTuft)
+                    if(i==Scene::treeCard || i==Scene::houseCard || i==Scene::towerCard ||
+                       i>=Scene::grassTuft)
                         require(indexed.vertices.size()-base==models[i].size()/6*4,"Only four transforms per card");
-                    if(i==EngineScene::grassClose)
+                    if(i==Scene::grassClose)
                         require(indexed.vertices.size()-base==models[i].size()/9*5,"Share the articulated ribbon joints");
                     for(size_t j=0;j<models[i].size();++j) {
                         const auto& original=models[i][j];
@@ -5786,7 +5875,7 @@ int main(int argc, char** argv) try {
                                 "Indexing must preserve all vertex attributes and winding");
                     }
                 }
-                for(int i=EngineScene::detailedHouse;i<EngineScene::detailedTower;++i) {
+                for(int i=Scene::detailedHouse;i<Scene::detailedTower;++i) {
                     int walls=0;
                     float peak=0;
                     for(auto v:models[i]) {
@@ -5802,12 +5891,12 @@ int main(int argc, char** argv) try {
                             "Four lit walls and a roof that reaches mapped height at every LOD");
                 }
                 {
-                    const auto& base=models[EngineScene::buildingBase];
+                    const auto& base=models[Scene::buildingBase];
                     require(base.size()==24,"A basement has four walls and no overlapping cap");
                     for(const auto& v:base)
                         require((v.position.z==0 || v.position.z==-1) && v.normal.z==0 &&
                                 Vector3DotProduct(v.position,v.normal)>.99f,"Outward basement sides end at grade");
-                    const auto lod=EngineScene::detailedTower;
+                    const auto lod=Scene::detailedTower;
                     int windows=0;
                     float roof=0;
                     for(const auto& v:models[lod]) {
@@ -5823,8 +5912,8 @@ int main(int argc, char** argv) try {
                     }
                     require(roof==1 && windows>=24,"Tower keeps the full height and four lit facades");
                 }
-                using Atlas=EngineScene::PlantAtlas;
-                const auto atlas=EngineScene::foliageAtlas(models,.36f,scene->cardSources());
+                using Atlas=Scene::PlantAtlas;
+                const auto atlas=Scene::foliageAtlas(models,.36f,scene->cardSources());
                 require(atlas.pixels.size()==Atlas::layerPixels*Atlas::layers && Atlas::views==17 &&
                         Atlas::bearings==8 && Atlas::assets==68 && Atlas::buildings==6 && Atlas::layers<=256 &&
                         Atlas::interval==std::chrono::minutes(5),"Two rings plus a pole per asset, refreshed off-thread");
@@ -5835,9 +5924,9 @@ int main(int argc, char** argv) try {
                         Atlas::trafficView({-.01f,-1,0},0)==0 &&
                         Atlas::trafficView({0,0,1},2)==Atlas::trafficViews-1,
                         "A single car view in model space, including the wrap seam and pole");
-                for(int i=0;i<EngineScene::trafficDesigns;++i) {
-                    const auto& src=scene->cardSources()[EngineScene::sevenCard-EngineScene::hangarCard+i];
-                    const auto& body=EngineScene::trafficCarModels()[i].body;
+                for(int i=0;i<Scene::trafficDesigns;++i) {
+                    const auto& src=scene->cardSources()[Scene::sevenCard-Scene::hangarCard+i];
+                    const auto& body=Scene::trafficCarModels()[i].body;
                     require(src && !src->mesh.empty(),"Traffic billboard has a captured model");
                     // Undo the atlas crop. The front and rear of the shared
                     // coachwork must be in the same frame as the mesh.
@@ -5902,8 +5991,8 @@ int main(int argc, char** argv) try {
                         opaque+=p[y*n*Atlas::planes+x].a!=0;
                     require(opaque>20,"Each object has genuine ground, elevated and overhead captures");
                 }
-                require(models[EngineScene::crossingGate].size()>300 &&
-                        models[EngineScene::crossingCard].size()==12,"Two quads replace each articulated gate");
+                require(models[Scene::crossingGate].size()>300 &&
+                        models[Scene::crossingCard].size()==12,"Two quads replace each articulated gate");
                 for(int view=0;view<Atlas::views;++view) {
                     const int frame=Atlas::crossingStart+view;
                     seen[frame]=true;
@@ -6004,7 +6093,7 @@ int main(int argc, char** argv) try {
                     require(last[0].a && last[tree?4:2].a,
                             "Coverage must survive down to the last view and shadow mip");
                 }
-                const auto overhead=EngineScene::foliageAtlas(models,1.f);
+                const auto overhead=Scene::foliageAtlas(models,1.f);
                 int changedDepth=0;
                 for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
                     const int k=y*n*Atlas::planes+x;
@@ -6021,7 +6110,7 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow({},parts);
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                require(housesAt(EngineScene::detailedHouse).size()==1,
+                require(housesAt(Scene::detailedHouse).size()==1,
                         "A nearby detail tile can render before its shoreline arrives");
                 scene->setMapWindow(maps);
                 scene->build(state);
@@ -6029,8 +6118,8 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow(maps,parts);
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                const auto raised=housesAt(EngineScene::detailedHouse);
-                require(batches[EngineScene::buildingBase].empty(),"Do not fill the space below raised building parts");
+                const auto raised=housesAt(Scene::detailedHouse);
+                require(batches[Scene::buildingBase].empty(),"Do not fill the space below raised building parts");
                 require(before==scene->terrainRevision() && raised.size()==1 && raised.front().sizeTint.w<0 &&
                         std::abs(raised.front().sizeTint.z-40*u)<.01f,
                         "Detailed parts replace parent buildings without rebuilding terrain");
@@ -6042,7 +6131,7 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow(maps,parts);
                     scene->build(state);
                     scene->selectScenery(flight,reduced);
-                    const auto hall=housesAt(EngineScene::detailedHouse).at(0);
+                    const auto hall=housesAt(Scene::detailedHouse).at(0);
                     const auto p=hall.positionAngle,s=hall.sizeTint;
                     const Vector3 center{p.x,p.y,p.z+.5f*s.z};
                     const auto inspect=[&](float distance) {
@@ -6050,11 +6139,11 @@ int main(int argc, char** argv) try {
                     };
                     require(s.x>130*u,"Warehouse must extend well into the adaptive billboard band");
                     inspect(255*u);
-                    require(housesAt(EngineScene::detailedHouse).size()==1 && batches[EngineScene::houseCard].empty(),
+                    require(housesAt(Scene::detailedHouse).size()==1 && batches[Scene::houseCard].empty(),
                             "An end-on warehouse still close to the eye needs its solid footprint");
                     inspect(2.2f*s.x);
-                    require(housesAt(EngineScene::detailedHouse).empty() && batches[EngineScene::houseCard].size()==1 &&
-                            batches[EngineScene::buildingBase].empty(),"Return to just one quad once the footprint fits");
+                    require(housesAt(Scene::detailedHouse).empty() && batches[Scene::houseCard].size()==1 &&
+                            batches[Scene::buildingBase].empty(),"Return to just one quad once the footprint fits");
                 }
                 auto high=std::make_shared<world::MapTile>(*detail);
                 high->buildings.front().height=365;
@@ -6062,32 +6151,39 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow(maps,parts);
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                require(housesAt(EngineScene::detailedHouse).empty() && batches[EngineScene::detailedTower].size()==1 &&
-                        batches[EngineScene::buildingBase].empty() &&
-                        std::abs(batches[EngineScene::detailedTower].front().sizeTint.z-360*u)<.01f,
+                require(housesAt(Scene::detailedHouse).empty() && batches[Scene::detailedTower].size()==1 &&
+                        batches[Scene::buildingBase].empty() &&
+                        std::abs(batches[Scene::detailedTower].front().sizeTint.z-360*u)<.01f,
                         "A raised tower replaces the parent without a basement spanning its open ground floor");
-                const auto foot=batches[EngineScene::detailedTower].front().positionAngle;
+                const auto foot=batches[Scene::detailedTower].front().positionAngle;
                 const Vector3 crown{foot.x,foot.y,foot.z+360*u};
                 scene->selectScenery(crown,{});
-                require(batches[EngineScene::detailedTower].size()==1,"Close to a tower top still needs full detail");
+                require(batches[Scene::detailedTower].size()==1,"Close to a tower top still needs full detail");
+                {
+                    view_settings::Scenery shortView;
+                    shortView.limitMeshes(scene_depth::fixed.split_m);
+                    scene->selectScenery(Vector3Add(crown,{250*u,0,0}),shortView);
+                    require(batches[Scene::detailedTower].empty() && batches[Scene::towerCard].size()==1,
+                            "Use a card when a tall tower can cross the split despite a close roof");
+                }
                 scene->selectScenery(Vector3Add(crown,{445*u,0,0}),{});
-                require(batches[EngineScene::detailedTower].size()==1,"Tower detail should match houses");
+                require(batches[Scene::detailedTower].size()==1,"Tower detail should match houses");
                 scene->selectScenery(Vector3Add(crown,{795*u,0,0}),{});
-                require(batches[EngineScene::detailedTower].size()==1,"Full tower at 795 m");
+                require(batches[Scene::detailedTower].size()==1,"Full tower at 795 m");
                 scene->selectScenery(Vector3Add(crown,{995*u,0,0}),{});
-                require(batches[EngineScene::detailedTower].size()==1,"Full tower until billboard switch");
+                require(batches[Scene::detailedTower].size()==1,"Full tower until billboard switch");
                 scene->selectScenery(Vector3Add(crown,{1005*u,0,0}),{});
-                require(batches[EngineScene::detailedTower].empty() && batches[EngineScene::towerCard].size()==1,
+                require(batches[Scene::detailedTower].empty() && batches[Scene::towerCard].size()==1,
                         "Only one tower card immediately past the mesh transition");
                 scene->selectScenery(Vector3Add(crown,{28795*u,0,0}),{});
-                require(batches[EngineScene::towerCard].size()==1 && batches[EngineScene::detailedTower].empty(),
+                require(batches[Scene::towerCard].size()==1 && batches[Scene::detailedTower].empty(),
                         "Skyscraper skyline uses cards rather than submitting both models");
                 scene->selectScenery(Vector3Add(crown,{28805*u,0,0}),{});
-                require(batches[EngineScene::towerCard].empty(),"Cull towers beyond 28800 m by default");
+                require(batches[Scene::towerCard].empty(),"Cull towers beyond 28800 m by default");
                 scene->setMapWindow(maps,{});
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                require(batches[EngineScene::detailedTower].empty() && housesAt(EngineScene::detailedHouse).size()==1,
+                require(batches[Scene::detailedTower].empty() && housesAt(Scene::detailedHouse).size()==1,
                         "Only the temporary parent footprint remains when detail is unavailable");
                 {
                     auto tileWithGaps=std::make_shared<world::MapTile>();
@@ -6160,11 +6256,11 @@ int main(int argc, char** argv) try {
                     scene->build(state);
                     const Vector3 centre{float(center.east_m)*u,float(center.north_m)*u,0};
                     scene->selectScenery(centre,{});
-                    const auto& posts=batches[EngineScene::signPost];
+                    const auto& posts=batches[Scene::signPost];
                     require(!posts.empty(),"Place near signs on the verge");
                     bool entry=false,exit=false;
                     scene->selectScenery(Vector3Add(centre,{0,0,700*u}),{});
-                    for(const auto& item:batches[EngineScene::signCard]) {
+                    for(const auto& item:batches[Scene::signCard]) {
                         int kind=int(std::bit_cast<unsigned>(item.sizeTint.x)>>24)-1;
                         if(kind!=Sign::enter && kind!=Sign::exit) continue;
                         require((std::bit_cast<unsigned>(item.sizeTint.x)&63)==26,"Keep the settlement initial on the billboard");
@@ -6201,14 +6297,14 @@ int main(int argc, char** argv) try {
                     const auto& sites=scene->levelCrossings();
                     require(sites.size()==2 && sites[0].id!=sites[1].id &&
                             Vector2Distance(sites[0].centre,sites[1].centre)<.1f &&
-                            batches[EngineScene::crossingGate].size()==4 &&
-                            batches[EngineScene::trackCrossing].empty(),
+                            batches[Scene::crossingGate].size()==4 &&
+                            batches[Scene::trackCrossing].empty(),
                             "Both streets at a seam node need gates without separate infill geometry");
                     both[Tile::slot(west->key)].reset();
                     scene->setMapWindow(both);
                     scene->build(state);
                     scene->selectScenery(eye,{});
-                    require(sites.empty() && batches[EngineScene::trackCrossing].empty(),
+                    require(sites.empty() && batches[Scene::trackCrossing].empty(),
                             "Unload inferred seam crossings with the neighbouring road");
                     // Opposite digitisation and one packed sample of seam
                     // disagreement must not place a second set of gates.
@@ -6239,8 +6335,8 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow(maps);
                     scene->build(state);
                     scene->selectScenery(eye,{});
-                    require(batches[EngineScene::trackCrossing].empty() &&
-                            batches[EngineScene::trackBed].empty(),"No separate crossing panel above a resolved junction");
+                    require(batches[Scene::trackCrossing].empty() &&
+                            batches[Scene::trackBed].empty(),"No separate crossing panel above a resolved junction");
                 }
                 {
                     auto level=std::make_shared<world::MapTile>();
@@ -6267,19 +6363,24 @@ int main(int argc, char** argv) try {
                     scene->setObserver(eye);
                     scene->build(state);
                     scene->selectScenery(eye,{});
-                    require(!scene->publishedRoutes() && batches[EngineScene::trackCrossing].empty() &&
-                            batches[EngineScene::trackBed].empty(),"Gate selection must not synthesize a second rail surface");
+                    require(!scene->publishedRoutes() && batches[Scene::trackCrossing].empty() &&
+                            batches[Scene::trackBed].empty(),"Gate selection must not synthesize a second rail surface");
                     scene->selectScenery(Vector3Add(eye,{995*u,0,0}),{});
-                    require(batches[EngineScene::crossingGate].size()==2 && batches[EngineScene::crossingCard].empty(),
+                    require(batches[Scene::crossingGate].size()==2 && batches[Scene::crossingCard].empty(),
                             "Both approaches have gate meshes within 1 km");
+                    view_settings::Scenery shortRange;
+                    shortRange.limitMeshes(scene_depth::fixed.split_m);
+                    scene->selectScenery(Vector3Add(eye,{995*u,0,0}),shortRange);
+                    require(batches[Scene::crossingCard].size()==2 && batches[Scene::crossingGate].empty(),
+                            "The fixed depth split forces crossing cards even without camera motion");
                     scene->selectScenery(Vector3Add(eye,{1005*u,0,0}),{});
-                    require(batches[EngineScene::crossingCard].size()==2 && batches[EngineScene::crossingGate].empty(),
+                    require(batches[Scene::crossingCard].size()==2 && batches[Scene::crossingGate].empty(),
                             "Switch both gates to billboards beyond 1 km");
                     require(scene->setCrossingClosed(site.id,true),"A dispatcher must be able to request closure");
                     scene->build(state,nullptr,6.f);
                     scene->selectScenery(eye,{});
                     require(scene->crossingState(site.id).closed() &&
-                            std::abs(batches[EngineScene::crossingGate].front().sizeTint.w)<.16f,
+                            std::abs(batches[Scene::crossingGate].front().sizeTint.w)<.16f,
                             "Both the controller and the visible boom must close");
                     auto& car=scene->truck;
                     const auto drive=[&] {
@@ -6322,15 +6423,15 @@ int main(int argc, char** argv) try {
                 // markings and wheel cases use real curves in route_ground and route_release.
                 require(!scene->publishedRoutes() && !scene->roadPaint()[world::MapTile::slot(crossing->key)],
                         "A pending crossing must not erase the terrain strokes");
-                for(int i=EngineScene::bridgeDeck;i<=EngineScene::trackCrossing;++i)
+                for(int i=Scene::bridgeDeck;i<=Scene::trackCrossing;++i)
                     require(batches[i].empty(),"A mapped crossing cannot supply an independent transport surface");
                 scene->setMapWindow({});
                 scene->build(state);
                 scene->selectScenery(flight,{});
-                for(int i=0;i<EngineScene::lodCount;++i) {
-                    if(i>=EngineScene::hangarCard && i<=EngineScene::boatCard)
+                for(int i=0;i<Scene::lodCount;++i) {
+                    if(i>=Scene::hangarCard && i<=Scene::boatCard)
                         require(batches[i].size()==1,"Each local object retains its own billboard after tile eviction");
-                    else if(i>=EngineScene::sevenCard && i<=EngineScene::saloonCard)
+                    else if(i>=Scene::sevenCard && i<=Scene::saloonCard)
                         require(batches[i].size()<=scene->roadTraffic().size(),"Moving residents are not tile scenery");
                     else require(batches[i].empty(),"Eviction must unload the scenery");
                 }
@@ -6428,7 +6529,7 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow({},{},{},skyline);
                     scene->build(state);
                     scene->selectScenery({0,0,level},{});
-                    const auto& cards=scene->instances()[EngineScene::houseCard];
+                    const auto& cards=scene->instances()[Scene::houseCard];
                     require(cards.size()==farTile->buildings.size() &&
                             std::abs(cards.front().positionAngle.z-level-40*u)<.1f*u,
                             "Show terrain-anchored parent billboards while original footprints load");
@@ -6579,7 +6680,7 @@ int main(int argc, char** argv) try {
                     scene->setMapWindow(lots,fullFootprints(*lot));
                         scene->build(state);
                         scene->selectScenery({},{});
-                        const auto& bases=scene->instances()[EngineScene::buildingBase];
+                        const auto& bases=scene->instances()[Scene::buildingBase];
                         require(bases.size()==1 && bases.front().positionAngle.z-bases.front().sizeTint.z<
                                 (65-scene->terrainDatum_m())*u,"A hollow between corners must reach the native DEM minimum");
                         scene->setMapWindow({});
@@ -6795,7 +6896,7 @@ int main(int argc, char** argv) try {
                         const auto fine=scene->nativeVertices();
                         const auto triangles=scene->terrainIndices();
                         int full=0,partial=0,coarseWet=0;
-                        const auto check=[&](const EngineSceneVertex& v) {
+                        const auto check=[&](const SceneVertex& v) {
                             const float r=Vector3Distance(eye,v.position)/u;
                             if(r>=1000) {
                                 require(!v.shoreCorner() && v.bedOffset()==0 && v.shoreDetail()==0,
@@ -6886,7 +6987,7 @@ int main(int argc, char** argv) try {
                         const auto samples=[&] {
                             std::vector<float> result;
                             const auto vertices=native ? scene->nativeVertices() :
-                                std::span<const EngineSceneVertex>(scene->terrainVertices());
+                                std::span<const SceneVertex>(scene->terrainVertices());
                             for(const auto& v:vertices) {
                                 if(std::abs(v.position.x)>20*u || std::abs(v.position.y/u-edgeY)>.1f) continue;
                                 result.insert(result.end(),{v.position.z,v.normal.x,v.normal.y,v.normal.z});
@@ -6978,11 +7079,11 @@ int main(int argc, char** argv) try {
                 scene->setFlightOrigin(target);
                 const auto remote=planner.streamTiles(target,0);
                 {
-                    auto yard=std::make_unique<EngineScene>();
+                    auto yard=std::make_unique<Scene>();
                     const auto drawing=std::filesystem::path(argv[1])/"danube-t4.xml";
                     yard->truck.install(drawing);
                     const auto* stock=yard->truck.engine.get();
-                    using Target=EngineScene::FlightTarget;
+                    using Target=Scene::FlightTarget;
                     const auto site=world::tileCenter(remote.front());
                     const auto maps=[&](bool wet) {
                         auto tile=std::make_shared<world::MapTile>();
@@ -7100,7 +7201,7 @@ int main(int argc, char** argv) try {
                     yard->build(state);
                     yard->selectScenery(high,{});
                     const auto card=yard->pickFlightTarget(high,{0,0,-1});
-                    require(yard->instances()[EngineScene::truckCard].size()==2 &&
+                    require(yard->instances()[Scene::truckCard].size()==2 &&
                             card && card->truckId==hit->truckId,"Each remote truck card retains its picking identity");
                     yard->setFlightOrigin(std::nullopt);
                     require(!yard->truckInFrame(),"Detached driver is not at the same XY in another frame");
@@ -7308,9 +7409,11 @@ int main(int argc, char** argv) try {
                         std::abs(scene->terrainHeightAt({})-base)<.02f*u,
                         "Publish a completed native terrain job after a teleport");
                 scene->selectScenery({0,0,base+u},{});
-                require(!scene->instances()[EngineScene::grassClose].empty(),
+                require(!scene->instances()[Scene::grassClose].empty(),
                         "Publish only the destination terrain and its prepared grass masks");
                 const auto groundRevision=scene->terrainRevision();
+                const auto plantsRevision=scene->vegetationRevision();
+                const auto homesRevision=scene->buildingRevision();
                 auto closeTile=std::make_shared<world::MapTile>();
                 closeTile->key=world::tileFor(target,14);
                 closeTile->buildings.push_back({.5f,.5f,.01f,.005f,0,12});
@@ -7319,7 +7422,7 @@ int main(int argc, char** argv) try {
                 scene->setMapWindow(window,closeWindow);
                 const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(10);
                 const auto hasHouse=[&] {
-                    for(int i=EngineScene::detailedHouse;i<=EngineScene::houseCard;++i)
+                    for(int i=Scene::detailedHouse;i<=Scene::houseCard;++i)
                         if(!scene->instances()[i].empty()) return true;
                     return false;
                 };
@@ -7329,9 +7432,11 @@ int main(int argc, char** argv) try {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 } while(!hasHouse() && std::chrono::steady_clock::now()<timeout);
                 require(hasHouse(),"Publish late buildings on the scenery worker");
+                require(scene->buildingRevision()>homesRevision && scene->vegetationRevision()==plantsRevision,
+                        "A skyline delivery should repack only the changed scenery layer");
                 require(scene->terrainRevision()==groundRevision && !scene->terrainIndices().empty(),
                         "Late buildings must not replace native terrain");
-                require(!scene->instances()[EngineScene::grassClose].empty(),"Keep grass when adding buildings");
+                require(!scene->instances()[Scene::grassClose].empty(),"Keep grass when adding buildings");
                 {
                     // Submit identical decoded geometry, then queue a real
                     // removal behind it. Only the removal needs an upload.
@@ -7413,7 +7518,7 @@ int main(int argc, char** argv) try {
                     } while(eye.x>100*u && std::chrono::steady_clock::now()<limit);
                     scene->selectScenery(eye,{});
                     require(std::abs(eye.x-2*u)<.02f*u && world::bearingTo(scene->locationAt(eye),intended).distance_m<.02 &&
-                            !scene->nativeVertices().empty() && !scene->instances()[EngineScene::grassClose].empty() &&
+                            !scene->nativeVertices().empty() && !scene->instances()[Scene::grassClose].empty() &&
                             std::abs(scene->terrainHeightAt(eye)-base)<.02f*u,
                             "Publish reprojected grass and native ground together at the current eye");
                     scene->setObserver({});
@@ -7452,7 +7557,7 @@ int main(int argc, char** argv) try {
                     scene->selectScenery(eye,{});
                     require(scene->terrainTileCount()==0 && scene->terrainVertices().empty() &&
                             scene->nativeVertices().empty() && !hasHouse() &&
-                            scene->instances()[EngineScene::grassClose].empty(),
+                            scene->instances()[Scene::grassClose].empty(),
                             "Immediately retire unreachable geometry and foliage on a large jump");
                     scene->setTerrainLod(0);
                 }
@@ -7478,8 +7583,8 @@ int main(int argc, char** argv) try {
                     scene->selectScenery(above,{});
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 } while(!hasHouse() && std::chrono::steady_clock::now()<untilPort);
-                require(batches[EngineScene::houseCard].size()==1 && batches[EngineScene::hangarCard].size()==1 &&
-                        std::abs(batches[EngineScene::houseCard].front().positionAngle.x)>50*u,
+                require(batches[Scene::houseCard].size()==1 && batches[Scene::hangarCard].size()==1 &&
+                        std::abs(batches[Scene::houseCard].front().positionAngle.x)>50*u,
                         "Worker retains the neighbouring house, never a generic copy of the hangar");
                 scene->setObserver({});
                 scene->setFlightOrigin(std::nullopt);

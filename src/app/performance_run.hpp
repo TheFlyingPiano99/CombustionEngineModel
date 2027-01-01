@@ -3,7 +3,7 @@
 #include "engine/combustion_engine.hpp"
 #include "layout/gauge_ranges.hpp"
 
-namespace performance {
+namespace SimulatorSandbox::performance {
     // Operate the installed engine (including its edited plumbing, governor,
     // electrical supply and live CFD coupling), not a parallel surrogate.
     class Run {

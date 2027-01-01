@@ -117,7 +117,7 @@ The boat plume now has its own lifecycle and rendering pass: outlet density come
 ## 005 · Assistant · response · 2026-12-22T10:59:37.002Z
 
 ```text
-Implemented boat exhaust smoke in [engine_scene.cpp](../src/render/engine_scene.cpp) and [engine_scene.hpp](../src/render/engine_scene.hpp).
+Implemented boat exhaust smoke in [scene.cpp](../src/render/scene.cpp) and [scene.hpp](../src/render/scene.hpp).
 
 - Reuses the workshop’s smoke-tube rendering style.
 - Uses canal wind and boat forward/lateral velocity for advection.
@@ -128,7 +128,7 @@ Implemented boat exhaust smoke in [engine_scene.cpp](../src/render/engine_scene.
 Validation passed:
 
 - `boat` test
-- `engine_scene` test
+- `scene` test
 - C++ diagnostics: no errors found
 ```
 
@@ -165,11 +165,11 @@ The problem was that boat smoke was tied to the workshop simulation clock, while
 
 Updated:
 
-- [engine_scene.cpp:2336](../src/render/engine_scene.cpp:2336)
-- [engine_scene.cpp:3477](../src/render/engine_scene.cpp:3477)
-- [engine_scene.cpp:3594](../src/render/engine_scene.cpp:3594)
+- [scene.cpp:2336](../src/render/scene.cpp:2336)
+- [scene.cpp:3477](../src/render/scene.cpp:3477)
+- [scene.cpp:3594](../src/render/scene.cpp:3594)
 
-Build and both `boat` and `engine_scene` tests pass. Restart the application to load the rebuilt scene code.
+Build and both `boat` and `scene` tests pass. Restart the application to load the rebuilt scene code.
 ```
 
 ## 011 · User 3 · 2026-12-22T11:21:36.680Z
@@ -207,7 +207,7 @@ This is a substantial world-scale expansion. I’ll first map the existing scene
 ## 013 · Assistant · progress · 2026-12-22T11:22:32.077Z
 
 ```text
-The existing app is built around a local hangar coordinate frame and a simulated engine clock—see [engine_scene.cpp](../src/render/engine_scene.cpp) and the existing Budapest radio default in [radio_stations.hpp](../src/audio/radio_stations.hpp). A whole-planet implementation requires a staged renderer/data architecture, especially for external map/DEM licensing, tile caching, and runtime network behavior.
+The existing app is built around a local hangar coordinate frame and a simulated engine clock—see [scene.cpp](../src/render/scene.cpp) and the existing Budapest radio default in [radio_stations.hpp](../src/audio/radio_stations.hpp). A whole-planet implementation requires a staged renderer/data architecture, especially for external map/DEM licensing, tile caching, and runtime network behavior.
 
 Before I start changing the project, I need two decisions that materially affect the design.
 ```
@@ -340,7 +340,7 @@ Implemented and verified:
 - Tile LOD/streaming planner and procedural land/vegetation seed framework.
 - Boat smoke remains aft-directed and advected using wind minus boat velocity.
 
-Relevant files: [planet_world.hpp](../src/world/planet_world.hpp), [global_coordinates.hpp](../src/world/global_coordinates.hpp), [world_clock.hpp](../src/world/world_clock.hpp), [engine_scene.cpp](../src/render/engine_scene.cpp), and [gui.cpp](../src/ui/gui.cpp).
+Relevant files: [planet_world.hpp](../src/world/planet_world.hpp), [global_coordinates.hpp](../src/world/global_coordinates.hpp), [world_clock.hpp](../src/world/world_clock.hpp), [scene.cpp](../src/render/scene.cpp), and [gui.cpp](../src/ui/gui.cpp).
 
 Build and all six CTest suites pass. Restart [PassingThrough.exe](../build/Release/Passing%20Through.exe) to see the WORLD menu.
 
@@ -433,7 +433,7 @@ Implemented:
 
 - Background weather worker using real-time Open-Meteo data with 10-minute refresh and 60-second interpolation: [weather_service.hpp](../src/world/weather_service.hpp)
 - Temperature, humidity, pressure, wind, cloud cover, precipitation, and snowfall integration.
-- Wind-driven rain/snow particles and GPU-rasterized voxel cloud volume: [engine_scene.cpp](../src/render/engine_scene.cpp)
+- Wind-driven rain/snow particles and GPU-rasterized voxel cloud volume: [scene.cpp](../src/render/scene.cpp)
 - Separate ground and hangar-roof rain audio layers: [engine_audio_synthesis.hpp](../src/audio/engine_audio_synthesis.hpp)
 - Weather display in the Planet/Workshop menu: [gui.cpp](../src/ui/gui.cpp)
 - Background, bounded OpenStreetMap tile streaming: [planet_world.hpp](../src/world/planet_world.hpp)
@@ -446,7 +446,7 @@ Validation completed:
 - Application build passed.
 - All 6 CTest tests passed.
 - No Problems-panel diagnostics.
-- Weather parsing and meteorological wind-direction conversion are covered by [engine_scene_tests.cpp](../tests/engine_scene_tests.cpp).
+- Weather parsing and meteorological wind-direction conversion are covered by [scene_tests.cpp](../tests/scene_tests.cpp).
 
 The tile system now fetches asynchronously and bounds its cache; terrain/elevation decoding into rendered planet geometry remains a separate next step.
 ```
@@ -514,12 +514,12 @@ Implemented global terrain streaming and planet-scale LOD.
 
 - AWS Terrarium elevation tile streaming with RGB-to-metre decoding: [planet_world.hpp](../src/world/planet_world.hpp)
 - Background bounded tile cache with loading, unloading, and delivery reset.
-- Local terrain mesh generation in the WGS-84 tangent frame with adaptive LOD: [engine_scene.cpp](../src/render/engine_scene.cpp)
+- Local terrain mesh generation in the WGS-84 tangent frame with adaptive LOD: [scene.cpp](../src/render/scene.cpp)
 - Whole-planet globe mode using streamed zoom-3 elevation coverage.
 - `G` hotkey and Planet/Workshop menu toggle for planet view.
-- Camera zoom transitions between workshop, regional terrain, and globe scale: [vulkan_engine_view.cpp](../src/render/vulkan_engine_view.cpp)
+- Camera zoom transitions between workshop, regional terrain, and globe scale: [vulkan_view.cpp](../src/render/vulkan_view.cpp)
 - At most two decoded terrain tiles processed per frame to avoid render stalls: [main.cpp](../src/app/main.cpp)
-- Tests for Terrarium decoding and complete 64-tile global coverage: [engine_scene_tests.cpp](../tests/engine_scene_tests.cpp)
+- Tests for Terrarium decoding and complete 64-tile global coverage: [scene_tests.cpp](../tests/scene_tests.cpp)
 
 Terrarium tiles use the documented RGB elevation encoding from [AWS Terrain Tiles](https://builder.aws.com/content/3KXNRgty67OBCbbPgNp0q9bdo8I/3d-terrain-mapping-and-multi-hazard-simulation-using-aws-terrain-tiles). Standard OSM raster tiles are not bulk-prefetched because of the [OSM tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
 
@@ -574,12 +574,12 @@ The focused scene test passes, and VS Code reports no diagnostics in either modi
 Implemented the atmosphere and day/night sky rendering.
 
 - Added per-pixel procedural Rayleigh and Mie scattering, twilight glow, sun halo, and nighttime stars in [motion_blur.frag](../src/shaders/motion_blur.frag:103).
-- Connected the fullscreen sky pass to the live solar lighting data in [vulkan_engine_view.cpp](../src/render/vulkan_engine_view.cpp:1548).
-- Reduced nighttime ambient/scattering illumination in [engine_scene.cpp](../src/render/engine_scene.cpp:4749).
+- Connected the fullscreen sky pass to the live solar lighting data in [vulkan_view.cpp](../src/render/vulkan_view.cpp:1548).
+- Reduced nighttime ambient/scattering illumination in [scene.cpp](../src/render/scene.cpp:4749).
 
 Validation:
 - Vulkan shader and executable build succeeded.
-- `engine_scene` test passed.
+- `scene` test passed.
 - No VS Code diagnostics found.
 
 ```
@@ -637,7 +637,7 @@ Implemented:
 - Old tile payloads, queued requests, and stale in-flight results are discarded.
 - Distant areas downgrade to a single coarse LOD tile.
 - Terrain meshes are cached instead of rebuilt every frame.
-- Terrain is aligned to the hangar yard and flattened/blended around the apron so the building is not underground in [engine_scene.cpp](../src/render/engine_scene.cpp:2829).
+- Terrain is aligned to the hangar yard and flattened/blended around the apron so the building is not underground in [scene.cpp](../src/render/scene.cpp:2829).
 - Budapest location moved to Csepel Freeport on the Danube in [planet_world.hpp](../src/world/planet_world.hpp:37).
 
 Validation:
@@ -723,14 +723,14 @@ The affected tests pass and the editor reports no diagnostics. I’m making one 
 Implemented and verified:
 
 - Boat clicking now boards correctly; streamed terrain no longer blocks boat selection in [fishing_boat.inl](../src/render/fishing_boat.inl:31).
-- Added toggleable free camera in [vulkan_engine_view.cpp](../src/render/vulkan_engine_view.cpp:526):
+- Added toggleable free camera in [vulkan_view.cpp](../src/render/vulkan_view.cpp:526):
   - `C` toggle
   - `WASD` movement
   - `Q/E` vertical movement
   - Right mouse drag to look
   - `Shift` boost, `Ctrl` slow
   - Mouse wheel adjusts speed
-  - Prevented from going underground using streamed terrain height in [engine_scene.cpp](../src/render/engine_scene.cpp:3993)
+  - Prevented from going underground using streamed terrain height in [scene.cpp](../src/render/scene.cpp:3993)
 - Weather now displays fetching/offline/retrying status and retries failed requests every 30 seconds in [weather_service.hpp](../src/world/weather_service.hpp:147).
 - Hardened HTTPS fetching with proxy fallback/direct TLS retry in [radio_http.cpp](../src/audio/radio_http.cpp:48).
 - Verified Open-Meteo responds with HTTP 200.
@@ -3566,7 +3566,7 @@ Yes. **Building billboards already use Vulkan instanced rendering.** I verified 
 - Each instance selects its appropriate atlas views based on building design, orientation and camera position.
 - Building dimensions, colours, windows and nighttime illumination remain instance-specific.
 
-The implementation is in [vulkan_engine_view.cpp](../src/render/vulkan_engine_view.cpp:3076), [plant_atlas.inl](../src/render/plant_atlas.inl:206) and [engine_scene.frag](../src/shaders/engine_scene.frag:436).
+The implementation is in [vulkan_view.cpp](../src/render/vulkan_view.cpp:3076), [plant_atlas.inl](../src/render/plant_atlas.inl:206) and [scene.frag](../src/shaders/scene.frag:436).
 
 There is no individual draw call or separate texture allocation per building. The requested optimization is already in place.
 ```
@@ -6799,7 +6799,7 @@ The test now shows dark space between lights, and nearby windows and daylight co
 ## 782 · Assistant · response · 2026-12-25T20:44:50.209Z
 
 ```text
-Fixed the nighttime building lighting in [engine_scene.frag](../src/shaders/engine_scene.frag:471).
+Fixed the nighttime building lighting in [scene.frag](../src/shaders/scene.frag:471).
 
 The distance-based shader was spreading window illumination across entire walls, especially on glass-fronted buildings.
 

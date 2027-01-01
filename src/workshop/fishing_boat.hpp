@@ -1,5 +1,5 @@
 #pragma once
-#include "engine/engine_scene_state.hpp"
+#include "engine/scene_state.hpp"
 #include "workshop/canal_water.hpp"
 #include "workshop/water_splash.hpp"
 #include "workshop/launch_hull.hpp"
@@ -12,6 +12,8 @@
 #include <memory>
 #include <vector>
 #include "mechanics/propeller.hpp"
+
+namespace SimulatorSandbox {
 
 namespace engine_document { template<class T> struct BasicDocument; }
 namespace vehicle_audio { class Feed; }
@@ -34,7 +36,7 @@ struct FishingBoat {
     float originHeight() const { return heave+hull.cg.z-Vector3Transform(hull.cg,attitude()).z; }
     float groundSpeed() const { return std::hypot(speed,sway); }
     float shaft = 0, pullDuration = 0, firingsPerRev = 1;
-    EngineSceneState<float> rotor{};
+    SceneState<float> rotor{};
     PropellerParameters<float> propeller;
     struct Load { float thrust, torque, wet; };
     struct Controls {
@@ -107,3 +109,5 @@ private:
     std::unique_ptr<Motor> motor;
 };
 }
+
+} // namespace SimulatorSandbox

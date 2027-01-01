@@ -14,7 +14,7 @@
 #include "audio/engine_audio_synthesis.hpp"
 #include "audio/vehicle_engine_sound.hpp"
 
-namespace workshop_radio {
+namespace SimulatorSandbox::workshop_radio {
     namespace {
         using Playlist = std::vector<std::filesystem::path>;
 
@@ -107,7 +107,7 @@ namespace workshop_radio {
             std::size_t cursor = 0;
             bool wasOn = false, playing = false, wasLive = false, wasFM = false;
             auto lastState = RadioStream::State::off;
-            const auto ambient = engine_paths::resources() / "assets/ambience";
+            const auto ambient = paths::resources() / "assets/ambience";
             Ambience harbor(ambient / "harbor.mp3", .058f), shop(ambient / "metalshop.mp3", .032f);
             static_assert(Receiver::sampleRate==tire_audio::sampleRate);
             tire_audio::Mixer tires(ambient / "tires",decode);

@@ -1,6 +1,8 @@
 #pragma once
 #include "naca_bench.hpp"
 
+namespace SimulatorSandbox {
+
 namespace naca {
 // Observe the existing solver. No probe writes to it. Each row describes
 // one complete 720 degree interval at a speed-controlled brake.
@@ -111,3 +113,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

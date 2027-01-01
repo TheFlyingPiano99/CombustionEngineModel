@@ -2,6 +2,21 @@
 #include "audio/engine_audio_synthesis.hpp"
 #include <cstdio>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <mmsystem.h>
+#elif defined(ENGINE_AUDIO_USE_ALSA)
+#include <alsa/asoundlib.h>
+#endif
+
+namespace SimulatorSandbox {
+
 namespace {
     std::atomic<std::uint64_t> deviceUnderruns{0};
     std::atomic<bool> measureOutput{false};
@@ -64,14 +79,6 @@ namespace spatial {
 }
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <mmsystem.h>
 
 /*
     WinMM waveOut: a ring of blocks; writing waits until the device has finished playing the oldest one. The device
@@ -262,7 +269,6 @@ struct AudioOutput::Implementation {
 };
 
 #elif defined(ENGINE_AUDIO_USE_ALSA)
-#include <alsa/asoundlib.h>
 
 // ALSA: snd_pcm_writei blocks once the configured latency worth of audio is queued; playback starts (and restarts
 // after an underrun) once the buffer is full.
@@ -366,3 +372,5 @@ std::size_t AudioOutput::getQueuedSamples() const {
 std::size_t AudioOutput::getTargetQueuedSamples() const {
     return std::max<std::size_t>(1, implementation->targetQueuedSamples());
 }
+
+} // namespace SimulatorSandbox

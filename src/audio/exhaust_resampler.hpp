@@ -6,6 +6,8 @@
 #include <numbers>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 // Streaming, fractional-delay FIR. The same kernel reconstructs the signal
 // between solver samples and removes frequencies the output cannot represent.
 // Coefficients are built once per rate, not per output sample.
@@ -63,3 +65,5 @@ public:
         return left + (position - phase) * (right - left);
     }
 };
+
+} // namespace SimulatorSandbox

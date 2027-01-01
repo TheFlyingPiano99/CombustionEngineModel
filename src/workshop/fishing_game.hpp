@@ -4,6 +4,8 @@
 #include <cmath>
 #include <random>
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 struct FishingGame {
     enum class State { stowed, waiting, bite, fighting, landed, lost };
@@ -65,3 +67,5 @@ inline void FishingGame::advance(float dt, float speed, bool cast, bool strike, 
     else if (line<=0) { ++caught; state=State::landed; timer=5; }
 }
 }
+
+} // namespace SimulatorSandbox

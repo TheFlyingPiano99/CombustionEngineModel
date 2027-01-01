@@ -3,9 +3,11 @@
 #include "render/inventory_book.hpp"
 #include "render/inventory_compass.hpp"
 
+namespace SimulatorSandbox {
+
 namespace stock {
 namespace {
-EngineSceneVertex colored(Vector3 p,Color c,uint32_t binding=0) {
+SceneVertex colored(Vector3 p,Color c,uint32_t binding=0) {
     return {p,{0,0,1},{c.r/255.f,c.g/255.f,c.b/255.f,c.a/255.f},binding};
 }
 using inventory::Vertex;
@@ -354,3 +356,5 @@ fbx::Parts bookParts() {
     return parts;
 }
 }
+
+} // namespace SimulatorSandbox

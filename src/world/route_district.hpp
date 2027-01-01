@@ -4,6 +4,8 @@
 #include <mutex>
 #include "world/route_parallel.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 // The first source indices match the local collector exactly. Collect
 // the remaining cells separately so no long district continuation can
@@ -104,31 +106,31 @@ struct District {
     void build(const Network& near,const Network& outer,const LocalFrame& frame,
                const TriangleView<Vertex>& terrain,std::stop_token cancel,
                std::vector<std::vector<PlanSample>>* paint=nullptr,HorizontalPlans* prepared=nullptr,XY initial={},RouteFocus* focus=nullptr) {
-        const auto distance=[&](size_t i,XY camera) {
-            const auto& path=(i<near.ways.size()?near.ways[i]:outer.ways[i-near.ways.size()]).points;
-            double best=std::numeric_limits<double>::max();
-            for(size_t j=1;j<path.size();++j) {
-                const auto a=path[j-1],b=path[j];
-                const double x=b.x-a.x,y=b.y-a.y;
-                const double t=std::clamp(((camera.x-a.x)*x+(camera.y-a.y)*y)/std::max(1e-30,x*x+y*y),0.,1.);
-                const double dx=a.x+t*x-camera.x,dy=a.y+t*y-camera.y;
-                best=std::min(best,dx*dx+dy*dy);
+        if(prepared) {
+            // Fit a crossing way once, with its complete neighbours, even
+            // when several half-size curve tiles request it concurrently.
+            constexpr double side=curveTileSide;
+            std::map<XY,std::vector<const Way*>> owners;
+            for(auto source:{&near,&outer}) for(const auto& way:source->ways) {
+                if(cancel.stop_requested()) return;
+                for(auto p:way.points) {
+                    const XY centre{side*(std::floor(p.x/side)+.5),side*(std::floor(p.y/side)+.5)};
+                    auto& ways=owners[centre];
+                    if(ways.empty() || ways.back()!=&way) ways.push_back(&way);
+                }
             }
-            return best;
-        };
-        if(prepared) parallelRoutes(near.ways.size()+outer.ways.size(),distance,[&](size_t i) {
-            if(!cancel.stop_requested())
-                prepared->get(i<near.ways.size()?near.ways[i]:outer.ways[i-near.ways.size()],frame);
-        },{initial,focus,cancel,true,{},[&](size_t i) {
-            const auto& path=(i<near.ways.size()?near.ways[i]:outer.ways[i-near.ways.size()]).points;
-            constexpr double side=1<<(elevationZoom-generalZoom);
-            std::vector<XY> tiles;
-            for(auto p:path) {
-                XY tile{side*(std::floor(p.x/side)+.5),side*(std::floor(p.y/side)+.5)};
-                if(tiles.empty() || tiles.back()!=tile) tiles.push_back(tile);
-            }
-            return tiles;
-        }});
+            std::vector<decltype(owners)::const_iterator> tiles;
+            for(auto it=owners.begin();it!=owners.end();++it) tiles.push_back(it);
+            parallelRoutes(tiles.size(),[&](size_t i,XY camera) {
+                const auto c=tiles[i]->first;
+                return tileDistance(camera.x,camera.y,c.x-side/2,c.y-side/2,side);
+            },[&](size_t i) {
+                for(const auto* way:tiles[i]->second) {
+                    if(cancel.stop_requested()) return;
+                    prepared->get(*way,frame);
+                }
+            },{initial,focus,cancel,true,[&](size_t i){return tiles[i]->first;}});
+        }
         std::map<XY,std::vector<Port>> nodes;
         for(auto source:{&near,&outer}) for(const auto& way:source->ways) {
             if(cancel.stop_requested()) return;
@@ -223,3 +225,5 @@ struct District {
     }
 };
 }
+
+} // namespace SimulatorSandbox

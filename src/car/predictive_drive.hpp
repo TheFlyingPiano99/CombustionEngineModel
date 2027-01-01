@@ -3,6 +3,8 @@
 #include "engine/shaft_cycle.hpp"
 #include "audio/vehicle_exhaust.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // Cold road installation. The chassis owns the tyres and gearing decisions.
 // One engine owns the crank, reflected wheel speed and electrics.
@@ -196,3 +198,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

@@ -11,6 +11,8 @@
 #include "gas/gas_connection.hpp"
 #include "gas/pipe_component.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     Carburetted fuel system: fuel tank -> fuel pump -> carburettor float bowl -> main jet -> intake manifold.
 
@@ -314,3 +316,5 @@ private:
     std::array<T, 3> feedResistance{};
     T lift_Pa = T(0);
 };
+
+} // namespace SimulatorSandbox

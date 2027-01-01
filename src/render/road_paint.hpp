@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <span>
 
+namespace SimulatorSandbox {
+
 namespace bridge_layout {
 // Sparse GPU-only edits to a transport slot. Never change the source
 // centerlines: bridge tracing, grading and wheel contact need them intact.
@@ -24,3 +26,5 @@ struct RoadPaint {
 };
 using RoadPaintWindow=std::array<std::shared_ptr<const RoadPaint>,std::tuple_size_v<world::MapWindow>>;
 } // namespace bridge_layout
+
+} // namespace SimulatorSandbox

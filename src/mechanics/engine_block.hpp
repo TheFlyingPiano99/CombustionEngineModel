@@ -8,6 +8,8 @@
 #include <vector>
 #include "layout/engine_layout.hpp"
 
+namespace SimulatorSandbox {
+
 // X runs along the crankshaft; Y is lateral and Z is up.
 template<class T>
 struct EngineBlockPose {
@@ -147,3 +149,5 @@ private:
     std::array<T, 3> angularSpeed_rad_s{};
     std::vector<ShellPart<T>> shell;
 };
+
+} // namespace SimulatorSandbox

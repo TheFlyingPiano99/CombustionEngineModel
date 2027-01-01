@@ -4,6 +4,8 @@
 #include "engine/shaft_cycle.hpp"
 #include <optional>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A predictive engine and its controls move between hosts together. Times
 // are absolute simulation times. The owner serializes requests per engine.
@@ -266,3 +268,5 @@ private:
     std::array<double,2> previousMass{};
 };
 }
+
+} // namespace SimulatorSandbox

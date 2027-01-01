@@ -152,7 +152,7 @@ The worker in `src/render/route_capture.cpp` uses these same operations for F8 a
 | 17–17a | `heights`, `anchors`, `refine`, `membrane`, `clearTerrain` | Boundary elevations and pins, constrained mesh, solved and checked faces |
 | 18 | `trackDetails`, `markings`, `structures`, `railings` | Track, paint, foundations, bridge members and eligible guards |
 
-Use `EngineScene::routeStatistics().stages` to compare builds, hits and result revisions by `Stage`. `invalidateRouteStage` changes the calculation version without changing the displayed control values. The offline tests replay growth from a saved sharp union and compare incremental edits with cold builds.
+Use `Scene::routeStatistics().stages` to compare builds, hits and result revisions by `Stage`. `invalidateRouteStage` changes the calculation version without changing the displayed control values. The offline tests replay growth from a saved sharp union and compare incremental edits with cold builds.
 
 ### Background placement checks
 

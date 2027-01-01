@@ -9,6 +9,8 @@
 #include <span>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace inventory {
 
 struct Item {
@@ -286,3 +288,5 @@ inline void drawInventoryHints(const Carousel& ring,bool map,float w,float h) {
           : "CLICK / ENTER   USE       TAB / ESC   CLOSE",h*.914f,17,ivory);
 }
 } // namespace inventory
+
+} // namespace SimulatorSandbox

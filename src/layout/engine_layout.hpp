@@ -11,6 +11,8 @@
 #include <vector>
 #include "layout/engine_components.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     The 3D arrangement of an engine's parts, in metres in the engine block's frame: x along the crankshaft toward
     the propeller, y to the left seen from behind, z up, the origin on the crankshaft axis at the
@@ -298,7 +300,7 @@ struct ValveLayout {
     std::size_t source = 0; // stable cam connection, even after other valves are removed
 
     T cycleLength_rad() const { return T(2) * std::numbers::pi_v<T> / camToCrankRatio; }
-    // The crank angle (within the cycle, see EngineSceneState::crankCycleAngle_rad) of full lift.
+    // The crank angle (within the cycle, see SceneState::crankCycleAngle_rad) of full lift.
     T peakCrankAngle_rad() const { return opening_rad + T(0.5) * duration_rad - crankOffset_rad; }
     // ValveConnection's sin^2 lift profile.
     T lift_m(T crankAngle_rad) const {
@@ -699,3 +701,5 @@ std::vector<T> crankThrowStations(const std::vector<CylinderLayout<T>>& cylinder
 
 // Gap maintained by the desk when moving the timing train along the crank.
 constexpr double timingTrainGap_m = 0.004;
+
+} // namespace SimulatorSandbox

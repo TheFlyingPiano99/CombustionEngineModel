@@ -4,6 +4,8 @@
 #include "app/performance_run.hpp"
 #include "world/planet_world.hpp"
 
+namespace SimulatorSandbox {
+
 namespace workshops {
 // Keep hardware and live tuning local. The mixer, mute, audio device and
 // sample rate remain application-wide even when the receiver changes.
@@ -69,3 +71,5 @@ inline std::size_t defaultEngine(std::size_t home, std::size_t site) {
     return (home+site)%engine_document::stockNames.size();
 }
 }
+
+} // namespace SimulatorSandbox

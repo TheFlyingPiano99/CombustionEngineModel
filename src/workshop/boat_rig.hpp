@@ -1,6 +1,8 @@
 #pragma once
 #include "car/winch.hpp"
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 // Positions are local metres at the deck, and world metres once cast.
 // The stern roller is offset to port to clear the swivelling long-tail.
@@ -152,3 +154,5 @@ struct BoatRig {
     }
 };
 }
+
+} // namespace SimulatorSandbox

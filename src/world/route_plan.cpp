@@ -5,6 +5,8 @@
 #include <numeric>
 #include <set>
 
+namespace SimulatorSandbox {
+
 namespace world::routes::pavement {
 double area(const Ring& loop) {
     double sum=0;
@@ -611,3 +613,5 @@ std::optional<Contours> heights(const Sheet& sheet,const Sweep& sweep,const Shap
     return result;
 }
 }
+
+} // namespace SimulatorSandbox

@@ -9,7 +9,9 @@
 #include <mach-o/dyld.h>
 #endif
 
-namespace engine_paths {
+namespace SimulatorSandbox {
+
+namespace paths {
 namespace fs = std::filesystem;
 namespace {
     constexpr auto resourceDirectory = "PassingThrough";
@@ -102,3 +104,5 @@ fs::path cache() {
 #endif
 }
 }
+
+} // namespace SimulatorSandbox

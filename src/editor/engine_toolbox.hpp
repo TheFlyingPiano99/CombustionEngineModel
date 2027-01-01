@@ -1,7 +1,7 @@
 #pragma once
 #include "editor/engine_editor.hpp"
 
-namespace engine_editor {
+namespace SimulatorSandbox::engine_editor {
     enum class Tool { load, wire, oilCooler, radiator };
 
     struct ToolboxEdit {

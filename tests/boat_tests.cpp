@@ -5,6 +5,8 @@
 #include <iostream>
 #include <map>
 
+using namespace SimulatorSandbox;
+
 using Boat = workshop::FishingBoat;
 void require(bool ok,const char* why) { if(!ok) throw std::runtime_error(why); }
 
@@ -404,7 +406,7 @@ int main(int argc,char** argv) try {
     require(!bench.isStarterEngaged() && bench.getStarterTorque_Nm()==0,"Holding the cord must not keep cranking");
     const auto rpm=bench.getCranckshaftRPM();
     bench.reconfigurePropeller(d.propeller,std::pair{2.1f,.0002f});
-    const auto fitted=bench.getEngineSceneState(d.exhaustPipes,d.tailpipes);
+    const auto fitted=bench.getSceneState(d.exhaustPipes,d.tailpipes);
     require(fitted.propellerHubX_m==2.1f && bench.getCranckshaftRPM()==rpm,"Live shaft resize must preserve RPM");
     require(std::ranges::any_of(fitted.layout->shafts,[](const auto& s){
         return s.role==ShaftRole::propeller && s.to_m[0]==2.1f;

@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 /*
     Thread-safe exchange between a blade element propeller on the engine's work thread and an airflow (CFD)
     solver on its own thread. The propeller publishes the forces its blade elements put on the air, averaged
@@ -690,3 +692,5 @@ private:
     std::array<T, 3> blockTorque_Nm{};
     T radiatorAirSpeed_m_s = T(-1);
 };
+
+} // namespace SimulatorSandbox

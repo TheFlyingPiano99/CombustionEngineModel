@@ -8,6 +8,8 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
+namespace SimulatorSandbox {
+
 namespace media {
 void Image::Release::operator()(unsigned char* pixels) const { stbi_image_free(pixels); }
 
@@ -23,3 +25,5 @@ bool writePng(const char* path, int width, int height, const void* rgba) {
     return stbi_write_png(path, width, height, 4, rgba, 0) != 0;
 }
 }
+
+} // namespace SimulatorSandbox

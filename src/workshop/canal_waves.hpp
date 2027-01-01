@@ -4,6 +4,8 @@
 #include <array>
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 // Fixed bearings cover the full compass. Wind redistributes energy instead
 // of rotating the field about the origin when a weather update arrives.
@@ -80,3 +82,5 @@ struct CanalWaves {
     }
 };
 }
+
+} // namespace SimulatorSandbox

@@ -14,6 +14,8 @@
 #include "layout/layout_design.hpp"
 #include "workshop/view_settings.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     The engine editor: picking a part of an EngineLayout, naming it, finding it again after the layout was rebuilt,
     and the few changes a designer may reasonably make to it. Layout changes (moving a vessel or an electric device,
@@ -1370,3 +1372,5 @@ namespace engine_editor {
         return dropped;
     }
 }
+
+} // namespace SimulatorSandbox

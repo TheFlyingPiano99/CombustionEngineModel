@@ -1,6 +1,8 @@
 #pragma once
 #include "tire.hpp"
 
+namespace SimulatorSandbox {
+
 struct Wheel {
     Tire tire;
     static constexpr float mass_kg=31, polar=mass_kg*.205f*.205f;
@@ -13,3 +15,5 @@ struct Wheel {
         return inertiaTensor.m[4]+tire.inertiaTensor.m[4]+tire.mudMass()*tire.outer*tire.outer;
     }
 };
+
+} // namespace SimulatorSandbox

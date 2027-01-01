@@ -7,6 +7,8 @@
 #include <set>
 #include <unordered_map>
 
+namespace SimulatorSandbox {
+
 namespace world::routes::pavement {
 namespace {
 using Edge=std::pair<Id,Id>;
@@ -1427,3 +1429,5 @@ size_t SurfaceStages::retainedBytes() const {
     return n;
 }
 }
+
+} // namespace SimulatorSandbox

@@ -70,8 +70,8 @@ git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/r
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-pacing.patch
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-live.patch
 tests/Test-EngineCandidate.ps1 -Live
-cmake --build build --config Release --target PassingThrough engine_scene_tests --parallel 5
-ctest --test-dir build -C Release -R '^engine_scene$' --output-on-failure
+cmake --build build --config Release --target PassingThrough scene_tests --parallel 5
+ctest --test-dir build -C Release -R '^scene$' --output-on-failure
 tests/Test-LiveRoad.ps1 -World
 ```
 

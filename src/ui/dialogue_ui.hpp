@@ -5,7 +5,7 @@
 #include <cmath>
 #include <string>
 
-namespace dialogue_ui {
+namespace SimulatorSandbox::dialogue_ui {
     using namespace workshop_ui;
 
     // A little enamel portrait of the workshop mechanic. Expression and mouth

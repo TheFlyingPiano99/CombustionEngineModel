@@ -4,6 +4,8 @@
 #include <span>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace bridge_layout {
 struct Bay {
     Strip deck;
@@ -403,3 +405,5 @@ inline void roundTurns(std::vector<Edge>& edges,std::span<Bay> bays,auto& deck,a
         guard(Strip{edge.a.blend(edge.b,edge.begin),edge.a.blend(edge.b,edge.end)},bays[edge.bay].panel);
 }
 } // namespace bridge_layout
+
+} // namespace SimulatorSandbox

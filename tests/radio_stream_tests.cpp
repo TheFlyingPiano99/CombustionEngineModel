@@ -8,6 +8,8 @@
 #include <iostream>
 #include <stdexcept>
 
+using namespace SimulatorSandbox;
+
 using namespace workshop_radio;
 using namespace std::chrono_literals;
 

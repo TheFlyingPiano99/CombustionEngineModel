@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace std::chrono_literals;
 namespace fs=std::filesystem;
@@ -16,7 +18,7 @@ void require(bool ok,const char* what) {
     if(!ok) throw std::runtime_error(what);
 }
 struct Temporary {
-    fs::path root=fs::temp_directory_path()/("cem-cache-test-"+
+    fs::path root=fs::temp_directory_path()/("simulator-sandbox-cache-test-"+
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Temporary() { require(fs::create_directory(root),"create isolated test directory"); }
     ~Temporary() { std::error_code ec; fs::remove_all(root,ec); }

@@ -6,7 +6,7 @@
 #include <string_view>
 #include <utility>
 
-namespace workshop {
+namespace SimulatorSandbox::workshop {
     // A serial rather than a queue: a slow audio device must never replay old syllables.
     struct SpeechCue {
         std::uint32_t serial{};

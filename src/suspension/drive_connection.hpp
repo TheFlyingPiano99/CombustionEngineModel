@@ -1,6 +1,8 @@
 #pragma once
 #include "axle.hpp"
 
+namespace SimulatorSandbox {
+
 // Part-time low-range lock, open axle differentials in high range.
 // Ring gears, half shafts and tires rotate at wheel speed, not shaft speed.
 struct DriveConnection {
@@ -16,3 +18,5 @@ struct DriveConnection {
         return shaftInertia+sum/(finalDrive*finalDrive);
     }
 };
+
+} // namespace SimulatorSandbox

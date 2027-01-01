@@ -1,6 +1,8 @@
 #pragma once
 #include "engine/shaft_cycle.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // Local cycle means come only from an accepted full-fidelity trajectory.
 // The cache belongs to one immutable assembly. A rebuild, including an
@@ -95,3 +97,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

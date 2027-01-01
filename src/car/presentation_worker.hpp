@@ -7,6 +7,8 @@
 #include <thread>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace truck_view {
 // The submitted command buffer owns an immutable picture of the world.
 // Transfer the live world to one worker until the next CPU scene access.
@@ -80,3 +82,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

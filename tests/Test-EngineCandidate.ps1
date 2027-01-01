@@ -56,8 +56,8 @@ $paths = @(
             ForEach-Object { [IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/') }
     }
     if (!$historical.Count -or $Live -or $Pacing -or $Gpu -or $Driving) {
-        'src/render/engine_scene.hpp'
-        'src/render/engine_scene.cpp'
+        'src/render/scene.hpp'
+        'src/render/scene.cpp'
         'src/render/truck_fleet.inl'
         'tests/Test-LiveRoad.ps1'
     }
@@ -78,10 +78,10 @@ $paths = @(
         'src/car/car.hpp'
         'src/car/car.inl'
         'src/car/predictive_drive.hpp'
-        'src/render/vulkan_engine_view.hpp'
-        'src/render/vulkan_engine_view.cpp'
+        'src/render/vulkan_view.hpp'
+        'src/render/vulkan_view.cpp'
         'tests/Measure-EngineBaseline.ps1'
-        'tests/engine_scene_tests.cpp'
+        'tests/scene_tests.cpp'
     }
     'src/car/manual_gear.hpp'
     'tests/engine_replay_tests.cpp'

@@ -14,6 +14,8 @@
 #include <portable-file-dialogs.h>
 #endif
 
+namespace SimulatorSandbox {
+
 namespace engine_document {
 bool retrySimulation(const char* message) {
 #ifdef _WIN32
@@ -26,7 +28,7 @@ bool retrySimulation(const char* message) {
 }
 
 std::optional<std::filesystem::path> chooseFile(bool save) {
-    const auto directory = engine_paths::data() / "saves";
+    const auto directory = paths::data() / "saves";
     std::filesystem::create_directories(directory);
     const auto caption = std::string(game::title) + (save ? " - Save engine configuration" : " - Load engine configuration");
 #ifdef _WIN32
@@ -64,3 +66,5 @@ std::optional<std::filesystem::path> chooseFile(bool save) {
 #endif
 }
 }
+
+} // namespace SimulatorSandbox

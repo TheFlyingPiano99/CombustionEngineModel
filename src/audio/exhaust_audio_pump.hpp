@@ -17,6 +17,8 @@
 #include "audio/audio_presets.hpp"
 #include "audio/stand_exhaust_loop.hpp"
 
+namespace SimulatorSandbox {
+
 constexpr double pressureHistoryTime_s = 0.05;            // 50 ms of exhaust pressure
 
 // Routes sharing a recorded flow (e.g. the six ejectors of one V12 bank)
@@ -359,3 +361,5 @@ private:
     bool lastChangeRaised = false;
     double previousSkipped_s = 0;
 };
+
+} // namespace SimulatorSandbox

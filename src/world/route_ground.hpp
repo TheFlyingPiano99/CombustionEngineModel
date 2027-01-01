@@ -3,6 +3,8 @@
 #include <cmath>
 #include <span>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 struct Vec {
     bool operator==(const Vec&) const = default;
@@ -111,3 +113,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

@@ -43,7 +43,7 @@ These are interchangeable **test loads**, not claims that a tank or generator us
 
 ## How the drawing becomes a working blade
 
-The [station and ordinate tables](../../src/layout/propeller_drawings.hpp) are shared by the [loft and section sampler](../../src/layout/propeller_geometry.hpp), [3D renderer](../../src/render/engine_scene.cpp), [desk](../../src/ui/gui.cpp) and [blade-element model](../../src/mechanics/propeller.hpp). The XML selects the shared drawing by name. Old standard, paddle, tapered and thick profiles remain available.
+The [station and ordinate tables](../../src/layout/propeller_drawings.hpp) are shared by the [loft and section sampler](../../src/layout/propeller_geometry.hpp), [3D renderer](../../src/render/scene.cpp), [desk](../../src/ui/gui.cpp) and [blade-element model](../../src/mechanics/propeller.hpp). The XML selects the shared drawing by name. Old standard, paddle, tapered and thick profiles remain available.
 
 * At a given radius fraction interpolate the drawing, scale the chord by installed diameter / drawing diameter, then apply any explicit chord multiplier. Changing design pitch adds a uniform angular offset relative to the 75% station. The live actuator adds a second collective offset. Neither operation overwrites local twist.
 * The solver uses local chord, thickness and angle to compute annular forces for the CFD exchange. The section polar is still an engineering approximation, not measured performance maps for each airfoil. The program integrates cross-sectional area to estimate blade mass and integrates radius squared against mass for polar inertia. Count multiplies both. The hub and shaft have a separate inertia.

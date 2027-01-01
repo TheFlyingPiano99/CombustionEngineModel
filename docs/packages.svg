@@ -52,13 +52,13 @@ text { font-family: 'Segoe UI', sans-serif; fill:#152f40 }
 <text class="type" x="18" y="158">AudioOutput · Player · Receiver</text>
 </g>
 <g transform="translate(46 390)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H60L72 14V32Z"/><text class="tab" x="16" y="22">ui/</text><text class="name" x="18" y="64">Console &amp; desk</text>
-<text class="type" x="18" y="96">GUI · EngineDashboardData</text>
-<text class="type" x="18" y="127">EngineControlInput · EditorReading</text>
+<text class="type" x="18" y="96">GUI · DashboardData</text>
+<text class="type" x="18" y="127">ControlInput · EditorReading</text>
 <text class="type" x="18" y="158">Canvas · Frame · Input</text>
 </g>
 <g transform="translate(612 390)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">render/</text><text class="name" x="18" y="64">Vulkan workshop</text>
-<text class="type" x="18" y="96">VulkanEngineView · EngineScene</text>
-<text class="type" x="18" y="127">EngineSceneVertex · MovingPart</text>
+<text class="type" x="18" y="96">VulkanView · Scene</text>
+<text class="type" x="18" y="127">SceneVertex · MovingPart</text>
 <text class="type" x="18" y="158">CharacterVertex · Swapchain</text>
 </g>
 <g transform="translate(1178 390)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#336488" stroke-width="2"/><path fill="#336488" d="M0 32V5Q0 0 5 0H144L156 14V32Z"/><text class="tab" x="16" y="22">character/</text><text class="name" x="18" y="64">Engineer &amp; animation</text>
@@ -72,9 +72,9 @@ text { font-family: 'Segoe UI', sans-serif; fill:#152f40 }
 <text class="type" x="18" y="158">BearingLayout · VesselLayout</text>
 </g>
 <g transform="translate(612 648)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#155348" stroke-width="2"/><path fill="#155348" d="M0 32V5Q0 0 5 0H108L120 14V32Z"/><text class="tab" x="16" y="22">engine/</text><text class="name" x="18" y="64">Engine simulation</text>
-<text class="type" x="18" y="96">CombustionEngine · EngineSceneState</text>
+<text class="type" x="18" y="96">CombustionEngine · SceneState</text>
 <text class="type" x="18" y="127">StarterMotorParameters</text>
-<text class="type" x="18" y="158">EngineSceneModel</text>
+<text class="type" x="18" y="158">SceneModel</text>
 </g>
 <g transform="translate(1178 648)"><rect y="30" width="456" height="152" rx="5" fill="#fff" stroke="#267363" stroke-width="2"/><path fill="#267363" d="M0 32V5Q0 0 5 0H132L144 14V32Z"/><text class="tab" x="16" y="22">workshop/</text><text class="name" x="18" y="64">Stand &amp; hangar</text>
 <text class="type" x="18" y="96">Layout · SmokeRake · FlowObstacle</text>

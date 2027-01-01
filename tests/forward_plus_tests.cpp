@@ -7,6 +7,8 @@
 #include <iostream>
 #include <stdexcept>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace forward_plus;
 struct Buffer {

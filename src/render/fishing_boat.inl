@@ -1,18 +1,18 @@
 // Uses the workshop mesh primitives. Author in metres about the waterline,
 // pose the screw inside the motor frame, then place the whole launch.
-Vector3 EngineScene::boatPosition() const { return boatPosition(boat); }
-float EngineScene::launchWaterline(Vector3 p) const {
+Vector3 Scene::boatPosition() const { return boatPosition(boat); }
+float Scene::launchWaterline(Vector3 p) const {
     if(terrainGrid.empty() && !hall.rampFootprint(p.x/unitsPerMeter,p.y/unitsPerMeter))
         return hall.yardHeight_m()*unitsPerMeter;
     return terrainHeightAt(p);
 }
-Vector3 EngineScene::boatPosition(const Launch& b) const {
+Vector3 Scene::boatPosition(const Launch& b) const {
     auto p=meters(boatDatumX()+b.x,b.y,b.originHeight());
     p.z+=launchWaterline(p);
     return p;
 }
 
-void EngineScene::switchLaunch(size_t id) {
+void Scene::switchLaunch(size_t id) {
     if(id==activeLaunch) return;
     std::swap(boat,*launches[id].parked);
     launches[activeLaunch].parked=std::move(launches[id].parked);
@@ -22,7 +22,7 @@ void EngineScene::switchLaunch(size_t id) {
     selectedTerrain=~std::uint64_t{};
 }
 
-bool EngineScene::canSpawnBoat(Vector3 eye,float heading) const {
+bool Scene::canSpawnBoat(Vector3 eye,float heading) const {
     // Launches share this berth's water frame, never a remote search preview.
     if(planetOverview || remoteFlight() || terrainGrid.empty() || !std::isfinite(heading)) return false;
     const auto p=Vector3Scale(eye,1.f/unitsPerMeter);
@@ -31,7 +31,7 @@ bool EngineScene::canSpawnBoat(Vector3 eye,float heading) const {
     return launchSiteClear({p.x,p.y},heading);
 }
 
-bool EngineScene::launchSiteClear(Vector2 p,float heading,std::optional<size_t> skip) const {
+bool Scene::launchSiteClear(Vector2 p,float heading,std::optional<size_t> skip) const {
     for(float a:{-2.f,0.f,2.f}) for(float y:{-1.f,1.f})
         if(!mappedWater(p.x+a*std::cos(heading)-y*std::sin(heading),
                         p.y+a*std::sin(heading)+y*std::cos(heading)).value_or(false)) return false;
@@ -46,7 +46,7 @@ bool EngineScene::launchSiteClear(Vector2 p,float heading,std::optional<size_t> 
     return waterDepthAt(meters(p.x,p.y,0))>.45f;
 }
 
-bool EngineScene::spawnBoat(Vector3 eye,float heading,const std::filesystem::path& drawing) {
+bool Scene::spawnBoat(Vector3 eye,float heading,const std::filesystem::path& drawing) {
     if(!canSpawnBoat(eye,heading)) return false;
     auto b=std::make_unique<Launch>();
     try { b->install(drawing); }
@@ -62,7 +62,7 @@ bool EngineScene::spawnBoat(Vector3 eye,float heading,const std::filesystem::pat
     return true;
 }
 
-bool EngineScene::recoverBoat() {
+bool Scene::recoverBoat() {
     if(!boat.aboard || remoteFlight() || planetOverview) return false;
     const auto& slot=launches[activeLaunch];
     const float heading=slot.spawnHeading;
@@ -109,15 +109,15 @@ bool EngineScene::recoverBoat() {
     return true;
 }
 
-static std::optional<float> pickSurface(Vector3 eye,Vector3 direction,std::span<const EngineSceneVertex> vertices);
+static std::optional<float> pickSurface(Vector3 eye,Vector3 direction,std::span<const SceneVertex> vertices);
 
-std::optional<float> EngineScene::pickBoat(Vector3 eye, Vector3 direction) const {
+std::optional<float> Scene::pickBoat(Vector3 eye, Vector3 direction) const {
     if(boat.aboard || truck.driving) return {};
     const auto hit=pickLaunchTarget(eye,direction);
     return hit ? std::optional{hit->distance} : std::nullopt;
 }
 
-std::optional<EngineScene::FlightHit> EngineScene::pickLaunchTarget(Vector3 eye,Vector3 direction) const {
+std::optional<Scene::FlightHit> Scene::pickLaunchTarget(Vector3 eye,Vector3 direction) const {
     std::optional<FlightHit> closest;
     for(const auto& draw:boatDraws) {
         std::optional<float> hit;
@@ -132,13 +132,13 @@ std::optional<EngineScene::FlightHit> EngineScene::pickLaunchTarget(Vector3 eye,
     return closest;
 }
 
-std::optional<float> EngineScene::pickTruck(Vector3 eye, Vector3 direction) const {
+std::optional<float> Scene::pickTruck(Vector3 eye, Vector3 direction) const {
     if(boat.aboard || truck.driving) return {};
     const auto hit=pickTruckTarget(eye,direction);
     return hit ? std::optional{hit->distance} : std::nullopt;
 }
 
-std::optional<EngineScene::FlightHit> EngineScene::pickOtherVehicle(Vector3 eye,Vector3 direction) const {
+std::optional<Scene::FlightHit> Scene::pickOtherVehicle(Vector3 eye,Vector3 direction) const {
     auto hit=pickTruckTarget(eye,direction);
     if(hit && truck.driving && isActiveTruck(hit->truckId)) hit.reset();
     const auto launch=pickLaunchTarget(eye,direction);
@@ -147,7 +147,7 @@ std::optional<EngineScene::FlightHit> EngineScene::pickOtherVehicle(Vector3 eye,
     return hit;
 }
 
-std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,Vector3 direction) const {
+std::optional<Scene::FlightHit> Scene::pickFlightTarget(Vector3 eye,Vector3 direction) const {
     if(planetOverview) return {};
     auto closest=pickTruckTarget(eye,direction);
     if(remoteFlight()) return closest;
@@ -174,7 +174,7 @@ std::optional<EngineScene::FlightHit> EngineScene::pickFlightTarget(Vector3 eye,
     return closest;
 }
 
-void EngineScene::takeControl(FlightTarget target,size_t id) {
+void Scene::takeControl(FlightTarget target,size_t id) {
     if(target==FlightTarget::boat) {
         if(id==0) prepareHangarLaunch();
         if(id>=launches.size() || launches[id].waitingForBerth) return;
@@ -194,11 +194,11 @@ void EngineScene::takeControl(FlightTarget target,size_t id) {
     if(target==FlightTarget::truck) truck.board();
 }
 
-std::optional<float> EngineScene::pickMesh(Vector3 eye,Vector3 direction,size_t first,size_t end) const {
+std::optional<float> Scene::pickMesh(Vector3 eye,Vector3 direction,size_t first,size_t end) const {
     return pickSurface(eye,direction,std::span(vertices).subspan(first,end-first));
 }
 
-static std::optional<float> pickSurface(Vector3 eye,Vector3 direction,std::span<const EngineSceneVertex> vertices) {
+static std::optional<float> pickSurface(Vector3 eye,Vector3 direction,std::span<const SceneVertex> vertices) {
     // Ray/triangle intersection on click only. Empty space under the awning
     // and around the mast must not behave like an invisible boarding panel.
     const auto distance = [&](std::size_t i) {
@@ -229,7 +229,7 @@ static std::optional<float> pickSurface(Vector3 eye,Vector3 direction,std::span<
     return nearest;
 }
 
-void EngineScene::buildFishingBoat(Mesh& mesh,const Launch& vessel) {
+void Scene::buildFishingBoat(Mesh& mesh,const Launch& vessel) {
     const auto first = mesh.size();
     const auto place = [&](size_t start, Matrix rotation, Vector3 shift) {
         for (auto k=start; k<mesh.size(); ++k) {
@@ -376,7 +376,7 @@ void EngineScene::buildFishingBoat(Mesh& mesh,const Launch& vessel) {
 
 // Replace just the moving solver footprint on the mapped surface.
 // Its normal attribute carries the terrain atlas UV for shoreline clipping.
-void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float datumX) {
+void Scene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float datumX) {
     using Water=workshop::CanalWater;
     constexpr float size=(Water::side-1)*Water::dx;
     const float x0=datumX+patch.left(),y0=patch.bottom();
@@ -420,9 +420,9 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
         const float a=row(-n),b=row(n);
         return {(col(-1)-col(1))/(2*Water::dx),(a-b)/(2*Water::dx),(a+4*row(0)+b)/6};
     };
-    std::array<EngineSceneVertex,Water::side> row{};
+    std::array<SceneVertex,Water::side> row{};
     for(int j=0;j<Water::side;++j) {
-        EngineSceneVertex previous{};
+        SceneVertex previous{};
         for(int i=0;i<Water::side;++i) {
             Vector3 p=meters(x0+i*Water::dx,y0+j*Water::dx,0);
             // Interpolate the same unwrapped atlas coordinates and diagonal
@@ -449,7 +449,7 @@ void EngineScene::buildWake(Mesh& mesh,const workshop::CanalWater& patch,float d
             const auto plane=waterPlane(x,y);
             p.z=(plane ? *plane : nativeTerrain ? nativeTerrain->surface(p.x,p.y).value_or(ground) : ground)
                 +unitsPerMeter*(wake.z+fade*swell);
-            const EngineSceneVertex point{p,uv,{wake.x,wake.y,foam[j*n+i],-5}};
+            const SceneVertex point{p,uv,{wake.x,wake.y,foam[j*n+i],-5}};
             if (i && j)
                 mesh.insert(mesh.end(),{previous,row[i],point,previous,point,row[i-1]});
             previous=row[i];

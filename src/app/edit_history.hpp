@@ -3,7 +3,7 @@
 #include "editor/engine_editor_panel.hpp"
 #include <deque>
 
-namespace engine_editor {
+namespace SimulatorSandbox::engine_editor {
     // Store the editor log as well as the exact immutable layout. Reversing a
     // deletion by index alone would lose attached wires, valves and card names.
     struct Checkpoint {

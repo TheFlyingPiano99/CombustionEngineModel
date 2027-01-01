@@ -6,6 +6,8 @@
 #include <numbers>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 namespace world {
 
 // WGS-84 geographic position. Angles are degrees at the public boundary;
@@ -128,3 +130,5 @@ private:
 };
 
 } // namespace world
+
+} // namespace SimulatorSandbox

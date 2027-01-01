@@ -5,7 +5,7 @@
 #include <optional>
 #include "workshop/test_stand.hpp"
 
-namespace workshop {
+namespace SimulatorSandbox::workshop {
     enum class Station { console, desk, radio, deliveries };
 
     inline constexpr float unit = test_stand::unitsPerMeter;

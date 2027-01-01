@@ -2,6 +2,8 @@
 #include "gas/mixture_properties.hpp"
 #include <numeric>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // A finite metal node shared by the gas zones. Store heat relative to
 // assembly so that small tick energies survive a large metal heat capacity.
@@ -81,3 +83,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

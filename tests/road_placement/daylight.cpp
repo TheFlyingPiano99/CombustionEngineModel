@@ -2,6 +2,8 @@
 #include "release_case.hpp"
 #include "render/route_frame_probe.hpp"
 
+namespace SimulatorSandbox {
+
 // Only the isolated preview links the offline cameras. Use the same
 // packed meshes, details, publication and Vulkan draws as the worker.
 void RouteFrameProbe::loadCases(const std::filesystem::path& root) {
@@ -36,3 +38,5 @@ void RouteFrameProbe::loadCases(const std::filesystem::path& root) {
         }
     }
 }
+
+} // namespace SimulatorSandbox

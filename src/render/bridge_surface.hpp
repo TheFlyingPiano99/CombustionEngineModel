@@ -8,6 +8,8 @@
 #include <numbers>
 #include <optional>
 
+namespace SimulatorSandbox {
+
 namespace bridge_layout {
 inline Vector2 direction(Vector2 a,Vector2 b) { return Vector2Normalize(Vector2Subtract(b,a)); }
 inline Vector2 normal(Vector2 v) { return {-v.y,v.x}; }
@@ -93,3 +95,5 @@ struct ContactDeck {
     }
 };
 } // namespace bridge_layout
+
+} // namespace SimulatorSandbox

@@ -4,6 +4,8 @@
 #include <string>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace route_fixture {
 // Tiny uncompressed MVTs, including tile-buffer coordinates outside the extent.
 inline std::string varint(std::uint64_t v) {
@@ -48,3 +50,5 @@ inline std::string layer(int id,std::string kind,std::initializer_list<std::pair
     return blob(3,blob(1,wet?"water":streetName.empty()?"transportation":"transportation_name")+blob(2,feature)+table+number(5,4096)+number(15,2));
 }
 }
+
+} // namespace SimulatorSandbox

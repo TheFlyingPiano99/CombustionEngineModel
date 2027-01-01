@@ -8,6 +8,8 @@
 #include <vector>
 #include "airflow/CFD_simulation.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     The engineer standing on the test stand behind the engine, in the propeller's slipstream. Her pleated skirt
     and her twin tails are cloth and hair simulations blown by the CFD airflow:
@@ -546,3 +548,5 @@ private:
     std::array<std::array<Vec3, tailNodes>, 2> previousTails{};
     std::vector<CFD_simulation::BodyForce> airForces;
 };
+
+} // namespace SimulatorSandbox

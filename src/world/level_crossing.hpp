@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 
+namespace SimulatorSandbox {
+
 namespace world {
 // A train dispatcher can hold a crossing closed independently of the
 // renderer. Warn before descending; reverse smoothly if the block clears.
@@ -26,3 +28,5 @@ struct CrossingGate {
     }
 };
 }
+
+} // namespace SimulatorSandbox

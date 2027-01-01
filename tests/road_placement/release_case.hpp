@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <fstream>
 
+namespace SimulatorSandbox {
+
 namespace route_replay {
 struct Case {
     route_cases::Fixture fixture;
@@ -13,7 +15,7 @@ struct Case {
 
 inline Case load(const std::filesystem::path& path) {
     using namespace world::routes;
-    using Drawing=route_draw::Drawing<EngineSceneVertex>;
+    using Drawing=route_draw::Drawing<SceneVertex>;
     std::ifstream input(path);
     auto fixture=route_cases::readFixture(input);
     Ground terrain;
@@ -64,3 +66,5 @@ inline Case load(const std::filesystem::path& path) {
     return {std::move(fixture),std::move(surface),std::move(snapshot)};
 }
 }
+
+} // namespace SimulatorSandbox

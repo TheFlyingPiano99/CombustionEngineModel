@@ -1,6 +1,8 @@
 #pragma once
 #include "gas/cycle_charge.hpp"
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // Premixed spark-ignition charge. A missing zone has exactly zero inventory,
 // including at the first spark and when the flame reaches the last parcel.
@@ -130,3 +132,5 @@ private:
     }
 };
 }
+
+} // namespace SimulatorSandbox

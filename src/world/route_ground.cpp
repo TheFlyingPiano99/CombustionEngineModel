@@ -1,5 +1,7 @@
 #include "world/route_ground.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 void Ground::add(Face face) {
     double area=orient(face[0].point.xy(),face[1].point.xy(),face[2].point.xy());
@@ -70,3 +72,5 @@ Ground::Cut Ground::intersect(const Facet& ribbon,const Face& ground) {
     return cut;
 }
 }
+
+} // namespace SimulatorSandbox

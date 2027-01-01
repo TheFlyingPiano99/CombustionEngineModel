@@ -9,6 +9,8 @@
 #include <utility>
 #include <unordered_map>
 
+namespace SimulatorSandbox {
+
 namespace traffic {
 // Sparse grid for road segments, spawn checks and moving neighbours.
 template<class T> struct Grid {
@@ -599,3 +601,5 @@ public:
     }
 };
 } // namespace traffic
+
+} // namespace SimulatorSandbox

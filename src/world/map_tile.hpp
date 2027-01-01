@@ -8,6 +8,8 @@
 #include <memory>
 #include <unordered_map>
 
+namespace SimulatorSandbox {
+
 namespace world {
 // Samples are cell centres in row-major order. Match shoreDistance in lighting.glsl.
 inline float interpolateWater(float a,float b,float c,float d,float x,float y) {
@@ -149,7 +151,7 @@ struct MapTile {
     };
     std::vector<Building> buildings;
     // The GPU slot starts with the cover bytes, followed by a compact
-    // spatial index into the vector line segments (see engine_scene.frag).
+    // spatial index into the vector line segments (see scene.frag).
     static constexpr int bins = 128, slotWords = 262144;
     static constexpr int coverWords = side*side/4;
     // Keep room at the end of each transport slot for the renderer's
@@ -592,7 +594,7 @@ struct Routes {
 
     void add(MapTile& tile, const Path& path, int width, bool rail, bool bridge, int& budget,
              unsigned air=0,aviation::Paint paint={},int layer=0,RoadRule flow={},
-             std::span<unsigned> offsets={}) {
+             std::span<unsigned> offsets={},std::span<const unsigned char> owners={},unsigned owner=0) {
         wayStarts.push_back(unsigned(segments.size()));
         float along=0;
         const float reach=(width*.5f+1.f)/metersPerPixel;
@@ -603,6 +605,9 @@ struct Routes {
             if (len<.001f) continue;
             const float phase=std::fmod(along,12.f);
             along+=len*metersPerPixel;
+            // Each paint job owns complete segments. Advance the phase even
+            // across segments belonging to another part of the same path.
+            if(!owners.empty() && owners[i-1]!=owner) continue;
             const int x0=std::max(0,bin(std::min(a.x,b.x)-reach));
             const int x1=std::min(bins-1,bin(std::max(a.x,b.x)+reach));
             const int y0=std::max(0,bin(std::min(a.y,b.y)-reach));
@@ -1452,3 +1457,5 @@ inline MapData decodeMap(TileKey key, std::string_view bytes,bool detailOnly=fal
     } catch (const std::exception&) { return {}; }
 }
 } // namespace world
+
+} // namespace SimulatorSandbox

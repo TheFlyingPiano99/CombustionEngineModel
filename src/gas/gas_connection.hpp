@@ -3,6 +3,8 @@
 #include "gas/pipe_component.hpp"
 #include "gas/control_volume_balance.hpp"
 
+namespace SimulatorSandbox {
+
 template<class T>
 class CombustionEngine;
 
@@ -227,3 +229,5 @@ private:
     T impellerTipSpeed_m_s = T(0);
     T impellerPower_W = T(0);
 };
+
+} // namespace SimulatorSandbox

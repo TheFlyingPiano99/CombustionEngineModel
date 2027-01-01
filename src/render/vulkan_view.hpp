@@ -8,7 +8,7 @@
 #include <optional>
 #include <string>
 #include "editor/engine_editor.hpp"
-#include "engine/engine_scene_state.hpp"
+#include "engine/scene_state.hpp"
 #include "workshop/view_settings.hpp"
 #include "workshop/dialogue.hpp"
 #include "world/world_clock.hpp"
@@ -18,20 +18,22 @@
 #include "world/aerial.hpp"
 #include "world/bathymetry.hpp"
 
+namespace SimulatorSandbox {
+
 namespace engine_document { struct MeasuredAssembly; template<class T> struct BasicDocument; }
 namespace world { class TerrainCache; }
 namespace world::residency { struct ArrivalWindow; }
 class CFD_simulation;
 class GUI;
-struct EngineControlInput;
-struct EngineDashboardData;
+struct ControlInput;
+struct DashboardData;
 
 // Owns the fullscreen window and routes input between the scene and its workshop stations.
-class VulkanEngineView {
+class VulkanView {
 public:
-    // The engineer is the VRM avatar at avatarPath (the bundled one when empty); see EngineScene. Dropping a
+    // The engineer is the VRM avatar at avatarPath (the bundled one when empty); see Scene. Dropping a
     // .vrm file onto the window swaps her for that avatar.
-    explicit VulkanEngineView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {},
+    explicit VulkanView(const std::filesystem::path& avatarPath = {}, std::optional<bool> clothSkirt = {},
                               const std::filesystem::path& boatEngine = {}, bool engineBaseline = false,
                               bool scriptedDriving = true, bool visibleBenchmark = false);
     struct BaselineFrame {
@@ -53,7 +55,7 @@ public:
     void resetComparisonCameraClock();
     void testLiveTruckEntry(bool exerciseRecovery = false);
     std::uint64_t presentedFrames() const;
-    ~VulkanEngineView();
+    ~VulkanView();
     void openDeliveries(const std::filesystem::path& path);
     void fitBoat(const engine_document::BasicDocument<float>& document);
     bool isOpen() const;
@@ -124,9 +126,9 @@ public:
     world::LocalTime localTime() const;
     void setLocalTime(std::optional<world::LocalDateTime> value);
     std::string workshopLocationName() const;
-    EngineControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime);
+    ControlInput readControls(GUI& gui, std::size_t magnetos, bool hasCooling, float frameTime);
     // The airflow, if given, blows the engineer's clothes.
-    void draw(const EngineSceneState<float>& state, GUI& gui, const EngineDashboardData& data,
+    void draw(const SceneState<float>& state, GUI& gui, const DashboardData& data,
               CFD_simulation* airflow = nullptr);
     // Swaps the engineer for the VRM avatar at path; returns the error, or empty when she was swapped.
     std::string loadAvatar(const std::filesystem::path& path);
@@ -147,9 +149,11 @@ private:
     struct Display;
     std::unique_ptr<Display> display;
     // Truck, engine and terrain lifetimes are independent of the GPU.
-    std::unique_ptr<class EngineScene> worldScene;
+    std::unique_ptr<class Scene> worldScene;
     std::unique_ptr<Impl> impl;
     std::optional<std::uint64_t> previousLoss, earlierLoss;
     bool exerciseDeviceLoss=false;
     bool secondLoss=false;
 };
+
+} // namespace SimulatorSandbox

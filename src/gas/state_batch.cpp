@@ -1,6 +1,8 @@
 #include "gas/duct.hpp"
 #include <immintrin.h>
 
+namespace SimulatorSandbox {
+
 namespace cycle::detail {
 namespace {
 struct Four {
@@ -136,3 +138,5 @@ bool recoverBatch(GasCell<float>* const* group,bool hot) {
     return hot ? invert<true>(group) : invert<false>(group);
 }
 }
+
+} // namespace SimulatorSandbox

@@ -5,6 +5,8 @@
 #include <numbers>
 #include "layout/engine_layout.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     The engine's mass properties from its layout, so that moving, adding or resizing a part changes how heavy the
     block is and how it rocks. The castings are the union of the shell parts, voxelised so that overlaps count
@@ -278,3 +280,5 @@ MassProperties<T> of(const EngineLayout<T>& layout) {
 }
 
 }   // namespace layout_mass
+
+} // namespace SimulatorSandbox

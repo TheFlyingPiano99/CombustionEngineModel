@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace SimulatorSandbox {
+
 // All playback streams share one application fader, after effects and limiting.
 // Each device ramps on its own sample clock so changing the mix never needs a lock.
 class MasterVolume {
@@ -31,3 +33,5 @@ private:
     float current = -1.f;
     float step;
 };
+
+} // namespace SimulatorSandbox

@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace workshop_radio {
+namespace SimulatorSandbox::workshop_radio {
     struct Location {
         double latitude = 47.50, longitude = 19.04;
         bool operator==(const Location&) const = default;

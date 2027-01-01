@@ -1,6 +1,8 @@
 #include "delivery/routes.hpp"
 #include "world/chart.hpp"
 
+namespace SimulatorSandbox {
+
 namespace delivery {
 using Roads=traffic::Roads;
 Access nearest(const Roads& roads,Vec3 p,float radius) {
@@ -141,13 +143,17 @@ void Planning::run(const Catalogue& book,bool offers) {
         auto road=nearest(roads,district.local(r.home.site));
         if(eligible(road)) locals.push_back(id);
     }
-    // Sample along roads instead of scattering addresses in an arbitrary disk.
-    // Keep room for the truck beyond both ends of each marked stretch.
-    for(int tries=0;tries<400 && places.size()<24;++tries) {
-        int i=int(rng()%roads.lanes.size());
+    // Spend the bounded set of attempts on reachable lanes. The access lane
+    // can be driven forward even when no path leads back to its entrance.
+    std::vector<int> candidates;
+    for(int i=0;i<int(roads.lanes.size());++i)
+        if(roads.lanes[i].length>=24 && (i==start.lane || eligible({i,10})))
+            candidates.push_back(i);
+    for(int tries=0;!candidates.empty() && tries<400 && places.size()<24;++tries) {
+        int i=candidates[rng()%candidates.size()];
         const auto& l=roads.lanes[i];
-        if(l.length<24) continue;
         float s=10+(l.length-20)*float(rng()%1000)/1000;
+        if(!eligible({i,s})) continue;
         auto p=at(l,s),a=at(l,s-5),b=at(l,s+5);
         if(Vector2Length(p.p)>book.range || Vector2Length(p.p)<35 ||
            Vector2Distance(a.p,b.p)<9.8f || std::abs(a.z-b.z)>.65f) continue;
@@ -160,7 +166,7 @@ void Planning::run(const Catalogue& book,bool offers) {
                 Vector2Normalize(Vector2Subtract(b.p,a.p)),p.z,p.z+3);
             blocked|=v.depth>0;
         });
-        if(!blocked && eligible({i,s})) places.push_back({loc,std::atan2(b.p.y-a.p.y,b.p.x-a.p.x)});
+        if(!blocked) places.push_back({loc,std::atan2(b.p.y-a.p.y,b.p.x-a.p.x)});
     }
     if(places.size()<2 && locals.size()<2) return;
     // Resolve only the source tiles touched by new homes. Chart labels
@@ -227,3 +233,5 @@ void Planning::run(const Catalogue& book,bool offers) {
     }
 }
 }
+
+} // namespace SimulatorSandbox

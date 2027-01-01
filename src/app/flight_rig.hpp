@@ -1,8 +1,10 @@
 #pragma once
 #include "engine/engine_scheduler.hpp"
-#include "render/vulkan_engine_view.hpp"
+#include "render/vulkan_view.hpp"
 #include "ui/gui.hpp"
 #include <cstdio>
+
+namespace SimulatorSandbox {
 
 namespace flight_rig {
 using namespace std::chrono_literals;
@@ -12,8 +14,8 @@ using Scheduler = cycle::EngineScheduler;
 // combustion readings come from the selected predictive shaft.
 template<class T>
 inline void present(const cycle::TimedShaft<T>& motor, const typename cycle::TimedShaft<T>::Input& input,
-                    const cycle::Exchange& loads, const engine_document::BasicDocument<T>& d, EngineSceneState<float>& scene,
-                    EngineDashboardData& dash) {
+                    const cycle::Exchange& loads, const engine_document::BasicDocument<T>& d, SceneState<float>& scene,
+                    DashboardData& dash) {
     const auto& shaft = motor.state();
     const auto& gas = shaft.charge();
     const auto& thermal = shaft.temperatures();
@@ -72,11 +74,11 @@ inline int render(const std::filesystem::path& dir, bool adaptive = true, bool c
     const auto d = engine_document::load<T>(dir/"v12.xml");
     const auto geometry = engine_document::load<float>(dir/"v12.xml");
     auto cold = geometry.assemble(geometry.design);
-    auto scene = cold.getEngineSceneState(geometry.exhaustPipes,geometry.tailpipes,false);
+    auto scene = cold.getSceneState(geometry.exhaustPipes,geometry.tailpipes,false);
     scene.model = geometry.model;
     GUI gui;
-    VulkanEngineView view({}, {},dir/"canal-launch.xml",true);
-    EngineDashboardData dash;
+    VulkanView view({}, {},dir/"canal-launch.xml",true);
+    DashboardData dash;
     dash.ranges = geometry.ranges;
     dash.viewSettings = view.getSettings();
     dash.viewRanges = view.getRanges();
@@ -158,3 +160,5 @@ inline int render(const std::filesystem::path& dir, bool adaptive = true, bool c
     return 0;
 }
 }
+
+} // namespace SimulatorSandbox

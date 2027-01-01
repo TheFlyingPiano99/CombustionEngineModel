@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace world::stars {
 // Hoffleit & Warren, Bright Star Catalogue, 5th rev. ed., CDS V/50.
 // Use the original FK5 positions, not server-precessed coordinates.
@@ -128,3 +130,5 @@ struct Panorama {
     }
 };
 }
+
+} // namespace SimulatorSandbox

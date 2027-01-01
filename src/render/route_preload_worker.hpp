@@ -9,6 +9,8 @@
 #include <mutex>
 #include <thread>
 
+namespace SimulatorSandbox {
+
 namespace route_inspection {
 void lowerPreloadPriority();
 
@@ -137,3 +139,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

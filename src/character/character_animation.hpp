@@ -6,7 +6,7 @@
 #include <vector>
 #include "character/character_model.hpp"
 
-namespace character {
+namespace SimulatorSandbox::character {
     /*
         The avatar's skeleton in motion. Humanoid bones are posed with VRM's normalized rotations: rotations in
         model space about the bone, as if every bone had the identity rest orientation, so a pose means the same

@@ -1,14 +1,16 @@
 #include "ui/primitives.hpp"
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
 #include "render/route_publication.hpp"
 #include "road_placement/release_case.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace world::routes;
-using Drawing=route_draw::Drawing<EngineSceneVertex>;
+using Drawing=route_draw::Drawing<SceneVertex>;
 
 size_t drive(const Drawing& draw,const Graph& graph,std::span<const Curve> curves) {
     auto truck=std::make_unique<Car>();

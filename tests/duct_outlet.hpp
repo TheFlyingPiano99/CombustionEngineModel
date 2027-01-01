@@ -2,6 +2,8 @@
 #include "gas/exchange_network.hpp"
 #include <iostream>
 
+namespace SimulatorSandbox {
+
 // A straight, unrestricted exit into a reservoir at the stream's
 // static pressure. The opposite closed end cannot affect the outlet
 // in a single CFL step. Reverse both orientation and velocity.
@@ -36,3 +38,5 @@ inline void checkDuctOutlet() {
     }
     if (!valid) throw std::runtime_error("Unrestricted duct exit reflected a uniform stream");
 }
+
+} // namespace SimulatorSandbox

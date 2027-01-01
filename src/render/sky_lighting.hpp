@@ -5,6 +5,8 @@
 #include "common/geometry.hpp"
 #include "world/celestial.hpp"
 
+namespace SimulatorSandbox {
+
 namespace sky_light {
 // Approximate clear-sky illuminance normal to the beam at the zenith.
 // The empirical lunar magnitude law uses phase angle in degrees (zero
@@ -53,3 +55,5 @@ inline Light evaluate(const world::CelestialSky& sky,float cloudCover) {
             direct,Vector3Add(ambient,Vector3Scale(direct,bounce))};
 }
 }
+
+} // namespace SimulatorSandbox

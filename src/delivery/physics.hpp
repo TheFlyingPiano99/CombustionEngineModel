@@ -2,6 +2,8 @@
 #include "delivery/client.hpp"
 #include <span>
 
+namespace SimulatorSandbox {
+
 namespace delivery {
 struct Motion {
     Vec3 p,v,w;
@@ -36,3 +38,5 @@ std::span<const Box> launchDeck();
 Motion interpolate(const Motion& a,const Motion& b,float t);
 bool inside(Vec3 centre,float heading,Vec3 point,float length,float width,float angle);
 }
+
+} // namespace SimulatorSandbox

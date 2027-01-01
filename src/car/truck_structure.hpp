@@ -2,6 +2,8 @@
 #include "mechanics/vehicle_mass.hpp"
 #include "car/winch.hpp"
 
+namespace SimulatorSandbox {
+
 // Structural members drive both the coachwork mesh and the weight estimate.
 // Dimensions are half-extents in chassis metres; channels are not solid steel.
 namespace truck_structure {
@@ -85,3 +87,5 @@ inline vehicle_mass::Parts structure(float wheelbase,float pipeEnd) {
     return m;
 }
 }
+
+} // namespace SimulatorSandbox

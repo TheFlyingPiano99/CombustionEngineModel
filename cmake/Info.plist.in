@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>@PROJECT_NAME@</string>
+  <key>CFBundleExecutable</key><string>@game_target@</string>
   <key>CFBundleIdentifier</key><string>org.passingthrough.simulator</string>
   <key>CFBundleName</key><string>@ENGINE_GAME_TITLE@</string>
   <key>CFBundlePackageType</key><string>APPL</string>
