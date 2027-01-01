@@ -6530,14 +6530,17 @@ VulkanView::VulkanView(const std::filesystem::path& avatarPath, std::optional<bo
             }
             impl->fixedHangarDetail=true;
         }
+        int startHour=12;
         if(const auto* flight=std::getenv("ENGINE_TEST_HANGAR_EXIT")) {
             impl->testHangarExit=true;
-            impl->fixedHangarDetail=std::string_view(flight)=="full";
+            const std::string_view mode=flight;
+            impl->fixedHangarDetail=mode=="full" || mode=="night";
+            if(mode=="night") startHour=22;
         }
-        // Start visual comparisons at the same local noon, even on night runs.
+        // Hold the date and starting hour constant across lighting comparisons.
         // Advance normally afterwards so time-dependent scenery still runs.
         if (visibleBenchmark || impl->testHangarExit || impl->testRoutes) {
-            impl->scene.setLocalTime(world::LocalDateTime{std::chrono::year{2026}/3/20,12*60});
+            impl->scene.setLocalTime(world::LocalDateTime{std::chrono::year{2026}/3/20,startHour*60});
             const auto time=impl->scene.localTime();
             std::fprintf(stderr,"[test-clock] 2026-03-20 local_minute=%d offset_s=%d\n",
                          time.minuteOfDay,time.offsetSeconds);

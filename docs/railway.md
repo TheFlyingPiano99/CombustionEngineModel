@@ -88,7 +88,7 @@ The district replay in `railway_scene` runs the packaged schedule and a separate
 
 ## Measuring railway frame time
 
-Run the Release game with `ENGINE_TEST_HANGAR_EXIT=full` and `--engine-baseline --debug-fps` to record a 48-second camera replay. Repeat with `ENGINE_TEST_NO_TRAINS=1` to skip the scheduled train worker and its uploads while retaining track generation and road traffic. This switch applies only to baseline runs. Unset it for subsequent railway measurements.
+Run the Release game with `ENGINE_TEST_HANGAR_EXIT=full` and `--engine-baseline --debug-fps` to record a 48-second camera replay at local noon. Set `ENGINE_TEST_HANGAR_EXIT=night` for the same full-detail route at 22:00 local time with vehicle lights. Repeat with `ENGINE_TEST_NO_TRAINS=1` to skip the scheduled train worker and its uploads while retaining track generation and road traffic. This switch applies only to baseline runs. Unset it for subsequent railway measurements.
 
 Use the CSV wall clock to compare the same camera intervals. Check the traffic counts and railway detail before comparing frames. The `[railway]` log gives worker timings and cumulative transfer bytes. Worker times overlap scene construction and should be reported separately from frame time.
 
