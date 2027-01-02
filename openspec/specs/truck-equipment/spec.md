@@ -62,3 +62,11 @@ An accepted pickup SHALL create a parcel only on the occupied T4's installed tim
 - **WHEN** the player returns with the wooden bed and satisfies all pickup conditions for the full dwell
 - **THEN** exactly one parcel appears in a clear slot on that bed and the paper advances once
 - **AND** a full bed still leaves pickup pending even with an empty trailer attached
+
+### Requirement: Navigate the Vehicle Bay
+The Vehicle Bay SHALL display two readable tabs labelled Vehicles and Customize truck bed, distinguish the active view and allow switching in either direction without applying a change.
+
+#### Scenario: Inspect equipment and return
+- **WHEN** a player opens the bay, selects customization and returns to Vehicles
+- **THEN** both labels remain visible with separate click targets, including when there are no eligible trucks
+- **AND** changing tabs neither spawns a vehicle nor changes a truck's equipment

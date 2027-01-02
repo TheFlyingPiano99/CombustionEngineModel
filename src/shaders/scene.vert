@@ -89,6 +89,7 @@ void main() {
 #else
     buildingID = terrain ? 0u : uint(gl_InstanceIndex);
 #endif
-    buildingSlot = water ? -2 : -1;
+    // Mission stamps share the road stencil. Keep all four glyphs flat.
+    buildingSlot = material.w==-6.75 ? int(part) : (water ? -2 : -1);
     cardGrid = vec3(0.);
 }

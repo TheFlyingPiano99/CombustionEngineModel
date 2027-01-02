@@ -1315,6 +1315,10 @@ void main() {
     float detailFade=smoothstep(lighting.ranges.x,lighting.ranges.y,range);
     vec3 n = waterLayer ? vec3(0.,0.,1.) : normalize(worldNormal);
     vec4 paint = surfaceColor;
+    if(scenePass==0u && abs(paint.a+6.75)<.01) {
+        float ink=boardText(paint.xy,4,uvec4(uint(buildingSlot),0u,0u,0u));
+        paint=vec4(mix(vec3(.97,.82,.55),vec3(.052,.026,.014),ink),0.);
+    }
     if(scenePass==1u && paint.a < -6.99 && paint.a > -7.26)
         paint=vec4(masonryFinish(n),0.);
     if(scenePass==1u && buildingSlot==-3) {

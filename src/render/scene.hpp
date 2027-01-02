@@ -501,13 +501,17 @@ public:
     bool canParkInside() const;
     std::vector<ParkedTruck> parkedTrucks() const;
     bool refit(const ParkedTruck& bay,garage::Mount mount);
-    bool placeFlatbed();
+    static constexpr int practiceCount=3;
+    static constexpr delivery::Id practiceFirst=UINT64_MAX-practiceCount+1;
+    bool yardCargoActive() const;
+    void prepareYard();
     const char* refitError="";
     const char* hitchError="";
     bool toggleHitch();
     struct TrailerHit { delivery::Id id; float distance; };
     std::optional<TrailerHit> pickTrailer(Vector3 eye,Vector3 direction) const;
-    delivery::Id hitchCandidate() const;
+    static constexpr float hitchRange=.30f,autoHitchSpeed=1.f;
+    delivery::Id hitchCandidate(bool reversing=false) const;
     std::map<delivery::Id,Flatbed> trailers;
     std::optional<Winch::Anchor> pickWinchAnchor(Vector3 eye,Vector3 direction) const;
     bool connectWinch(Winch::Anchor anchor);
@@ -864,6 +868,7 @@ private:
     std::optional<Vector2> truckLocal(size_t id) const;
     void truckBarriers(Vector2 center,bool includeTrucks);
     void launchObstacles(Vector2 center,std::optional<size_t> skip={});
+    void coupleTrailer(delivery::Id id);
     void stepTrailers(float dt);
     void trailerContact(Flatbed& bed);
     void advanceTraffic(float seconds,Vector3 eye,bool drive,Car::Controls keys={});
@@ -876,6 +881,8 @@ private:
     Winch& drumFor(Hook vehicle);
     std::optional<Winch::Tow>& inbound(Hook vehicle);
     void releaseLine(Hook source);
+    bool trailerInUse(delivery::Id id) const;
+    void applyLineImpulse(Hook target,Winch::Vec3 impulse,float seconds,const Crane* crane=nullptr);
     void finishLine(Winch& w,Hook before);
     bool playerAtOtherEnd(Hook target) const;
     bool pairAwake(Hook vehicle,Vector3 eye);
@@ -1011,6 +1018,8 @@ private:
         if(!(target.kind==Winch::Kind::crate && target.id==id) &&
            !(t.trailer && cargo.support==t.trailer)) return false;
         auto p=cargo.motion.p;
+        if(id>=practiceFirst && !remoteFlight() && !sailingFrame &&
+           std::hypot(p.x,p.y)<100 && std::hypot(t.x,t.y)<100) return false;
         return !mappedCoverage(p.x,p.y) || !mappedCoverage(t.x,t.y);
     }
     bool vehicleGroundReady(size_t id) const {
@@ -1135,6 +1144,7 @@ private:
         Launches launches=Launches(1);
         size_t activeLaunch=0;
         std::map<delivery::Id,Flatbed> trailers;
+        std::map<delivery::Id,delivery::Body> practice;
         std::vector<TruckSlot> fleet=std::vector<TruckSlot>(1);
         workshop::FishingGame game;
         std::optional<std::array<float,2>> feet;

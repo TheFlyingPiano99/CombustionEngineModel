@@ -41,7 +41,7 @@ public:
         view.text("wing", garage::paints[order.wings].name);
         view.show("spawn",!customizing);
         view.show("equipment",customizing);
-        view.show("flatbed",!customizing);
+        view.style("vehicles","selected",!customizing);
         view.style("customize","selected",customizing);
         view.text("order",customizing?"APPLY  [ENTER]":"SPAWN VEHICLE  [ENTER]");
         view.text("note",customizing?"ENGINE OFF   /   BRAKE ON   /   CLEAR LOAD AND CONNECTIONS":

@@ -685,7 +685,7 @@ struct VulkanView::Impl {
     ui::VehicleBay bay;
     std::vector<Scene::ParkedTruck> parked;
     std::optional<Winch::Anchor> shownHook;
-    bool craneNeutral=true;
+    bool craneNeutral=true,driveNeutral=false;
     double hitchHintUntil=0;
     bool garageAvailable() const {
         return !mainMenu && !profiling && !freeCamera && !planetMode && !scene.truck.driving &&
@@ -707,8 +707,9 @@ struct VulkanView::Impl {
             showroom=false;
             return true;
         }
-        if(action=="flatbed" && !bay.customizing) {
-            showroom=spawnFailed=!scene.placeFlatbed();
+        if(action=="vehicles") {
+            bay.customizing=false;
+            spawnFailed=false;
             return true;
         }
         if(action=="customize") {
@@ -1675,6 +1676,7 @@ struct VulkanView::Impl {
         const auto& hit=uiInput.pressed;
         const auto& key=uiInput.keys;
         if(hit[GLFW_KEY_Z] && scene.toggleCrane()) {
+            driveNeutral=!t.crane.operating;
             craneNeutral=true;
             shownHook.reset();
             selectingLine=false;
@@ -1694,6 +1696,14 @@ struct VulkanView::Impl {
             if(axes==Crane::Axes{} && !key[GLFW_KEY_SPACE]) craneNeutral=false;
             updateChase(truckCamera,advanceLiveTruck(seconds,controls),t.speed,orbit);
             return;
+        }
+        if(driveNeutral) {
+            driveNeutral=key[GLFW_KEY_W] || key[GLFW_KEY_S] || key[GLFW_KEY_A] || key[GLFW_KEY_D] ||
+                         key[GLFW_KEY_Q] || key[GLFW_KEY_E] || key[GLFW_KEY_SPACE];
+            if(driveNeutral) {
+                advanceLiveTruck(seconds,{});
+                return;
+            }
         }
         if(hit[GLFW_KEY_H] && t.hasPintle())
             hitchHintUntil=scene.toggleHitch()?0:glfwGetTime()+2.5;
@@ -1735,9 +1745,9 @@ struct VulkanView::Impl {
             gear>0 && gear<t.gearbox.highest && t.rpm>=2600 &&
                 t.roadDrive()->locked
                 ? (t.clutchAssist?"E: SHIFT UP":"SHIFT + E: SHIFT UP") : "";
-        std::snprintf(line,sizeof(line),"%.1f KM/H    %.0f RPM    %s    %s%s%s",t.speed*3.6f,t.rpm,
+        std::snprintf(line,sizeof(line),"%.1f KM/H    %.0f RPM    %s    %s%s%s%s",t.speed*3.6f,t.rpm,
             gearText.c_str(),!t.hasWinch()?"RWD":t.drive.locked?"LOW LOCK":"HIGH",
-            t.parking?"    PARK":t.braking?"    BRAKE":"",t.lights?"    LIGHTS":"");
+            t.parking?"    PARK":t.braking?"    BRAKE":"",t.lights?"    LIGHTS":"",t.trailer?"    HITCHED":"");
         hud.text("speed", line);
         std::snprintf(line,sizeof(line),"FUEL %.1f L    %.1f V    %.0f C    CLUTCH %s %.0f%%%s",
             t.fuel/.72f,t.volts,t.coolant,t.clutchAssist?"AUTO":"MANUAL",100*t.gearbox.clutchEngagement,
@@ -1757,17 +1767,28 @@ struct VulkanView::Impl {
             hud.text("engine",c.needsNeutral?"RELEASE CRANE KEYS TO RESET":
                 c.unstable?"UNSTABLE   LOWER LOAD OR RETRACT":c.overload?"OVERLOAD   PAY OUT":
                 c.limited?"LIMIT   CHECK CLEARANCE AND PAYOUT":
-                c.aligned()?"Z   SECURE FOR TRAVEL":"STOW   CENTRE, LOWER, RETRACT AND HOIST");
+                c.aligned()?"Z   SECURE AND DRIVE":"Z   DRIVE WITH CRANE EXTENDED");
             hud.text("warning",c.broken?"LINE BROKEN   REFIT AT HANGAR":c.attached()?"SPACE   RELEASE HOOK":
                 shownHook?"SPACE   ATTACH HOOK":"");
             hud.text("keys","A/D  SLEW    W/S  RAISE/LOWER    Q/E  RETRACT/EXTEND    I/O  HOIST/PAY OUT");
             hud.text("shortcuts","Z  CRANE MODE    P/K  START/STOP    L  LIGHTS    RIGHT DRAG  ORBIT");
             return;
         }
-        if(t.hasPintle() && glfwGetTime()<hitchHintUntil) hud.text("warning",scene.hitchError);
+        if(t.hasPintle() && *scene.hitchError && glfwGetTime()<hitchHintUntil) hud.text("warning",scene.hitchError);
         else if(scene.hitchCandidate()) hud.text("warning",t.trailer?"H   PARK AND UNHITCH":"H   COUPLE FLATBED");
-        else if(!c.secured) hud.text("warning","Z   RESUME CRANE AND SECURE FOR TRAVEL");
-        else if(t.hasCrane() && t.parking) hud.text("warning","Z   OPERATE CRANE");
+        else if(!c.secured) hud.text("warning",t.parking ? "Z   RESUME CRANE    SPACE   RELEASE BRAKE" :
+            c.attached() ? "LOAD ATTACHED    PARK TO OPERATE CRANE" : "CRANE EXTENDED    PARK TO OPERATE CRANE");
+        else if(t.hasPintle() && !t.trailer && !t.winch.connected() && !scene.remoteFlight() && !scene.offshoreFrame()) {
+            const auto pintle=t.anchor(rig::pintle).position;
+            float gap=6;
+            for(const auto& [id,bed]:scene.trailers) if(!bed.tractor)
+                gap=std::min(gap,length(bed.anchor(rig::eye).position-pintle));
+            if(gap<6) {
+                std::snprintf(line,sizeof(line),"HITCH %.0f CM   REVERSE AT %.1f KM/H OR LESS   AUTO AT %.0f CM",
+                              100*gap,3.6f*Scene::autoHitchSpeed,100*Scene::hitchRange);
+                hud.text("warning",line);
+            } else if(t.hasCrane() && t.parking) hud.text("warning","Z   OPERATE CRANE");
+        }
         if(t.hasWinch() && !t.trailer && c.secured) drawWinch();
         hud.text("keys", t.hasWinch() ? "W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    R  RANGE    SPACE  PARK" :
                                       "W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    SPACE  PARK");

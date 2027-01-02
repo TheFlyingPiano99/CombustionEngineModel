@@ -397,13 +397,13 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
                   const WaterEnvironment* environment,std::span<const Barrier> barriers,bool fineContact,Tow* tow,Flatbed* flatbed) {
     vegetationImpact={};
     if(!engine || (!driving && !coasting) || !(dt>0)) return;
-    if(!crane.secured || crane.operating) {
+    if(crane.operating) {
         parking=true;
         k.park=k.range=k.toggleAssist=false;
         k.throttle=k.steer=0;
         k.winch=k.shift=0;
     }
-    if(flatbed) k.winch=0;
+    if(flatbed || !crane.secured) k.winch=0;
     if(driving) {
         if(k.start && !drowned) ignition=true;
         if(k.stop) ignition=false;

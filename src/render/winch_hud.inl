@@ -214,6 +214,7 @@
             char hint[64];
             if(selectingLine) {
                 const char* target=hover && hover->anchor.kind==Winch::Kind::crate ? "CRATE EYE" :
+                                   hover && hover->anchor.kind==Winch::Kind::trailer ? "TRAILER EYE" :
                                    hover && hover->anchor.kind==Winch::Kind::boat ? "BOAT CLEAT" :
                                    hover && hover->anchor.kind==Winch::Kind::truck ? "TRUCK TOW POINT" :
                                    "RING OR VEHICLE";

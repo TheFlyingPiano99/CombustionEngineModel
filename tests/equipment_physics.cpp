@@ -196,6 +196,12 @@ static void rigChecks() {
     for(int i=0;i<1500;++i) b.advance(h,{rig::pintle,{}},0,true);
     check(std::abs(b.roll)<.0005f && length(b.velocity)<.01f);
     const auto atRest=b;
+    // The full capture distance must not become an instant spring load.
+    b.translate({-.30f,0,0});
+    b.couplingGap=rig::pintle-b.anchor(rig::eye).position;
+    check(length(b.advance(h,{rig::pintle,{}},0,true))<2000);
+    for(int i=0;i<800;++i) b.advance(h,{rig::pintle,{}},0,true);
+    check(length(b.couplingGap)==0 && length(b.anchor(rig::eye).position-rig::pintle)<.013f);
     for(int fps:{30,60,144}) {
         b=atRest;
         auto point=rig::pintle;

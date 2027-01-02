@@ -76,7 +76,7 @@ struct Winch {
     void translate(Vec3 delta) {
         if(!connected()) return;
         origin+=delta;
-        if(!vehicle(target.kind) && target.kind!=Kind::crate) target.point+=delta;
+        if(target.kind==Kind::tree || target.kind==Kind::post) target.point+=delta;
         probeIn=0;
     }
     // Subtracting two translated float endpoints at the limit can

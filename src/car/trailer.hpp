@@ -17,6 +17,9 @@ struct Flatbed {
     delivery::Id id{};
     std::optional<size_t> tractor;
     Vec3 centre{},velocity{};
+    // Initial separation is taken up gradually by the joint so a loose
+    // load does not see a full-strength spring impulse on engagement.
+    Vec3 couplingGap{};
     float heading=0,pitch=0,roll=0,yaw=0,pitchRate=0,rollRate=0,fold=0;
     struct Wheel {
         float height=0,speed=0,spin=0,omega=0,normal=0,floor=0;
@@ -102,7 +105,9 @@ struct Flatbed {
         fold=std::clamp(fold+(tractor?1.f:-1.f)*dt*3,0.f,1.f);
         if(tractor) {
             auto ring=anchor(rig::eye);
-            auto pull=(hitch.position-ring.position)*330000+(hitch.velocity-ring.velocity)*9200;
+            const float gap=length(couplingGap);
+            if(gap>0) couplingGap=couplingGap*std::max(0.f,1-.6f*dt/gap);
+            auto pull=(hitch.position-ring.position-couplingGap)*330000+(hitch.velocity-ring.velocity)*9200;
             pull=pull*std::min(1.f,55000/std::max(1.f,length(pull)));
             apply(ring.position,pull);
             reaction=-pull;

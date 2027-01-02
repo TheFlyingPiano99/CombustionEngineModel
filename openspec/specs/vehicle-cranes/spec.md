@@ -21,7 +21,13 @@ The player SHALL have a dedicated, documented key to enter or leave crane mode o
 #### Scenario: Interrupt the operator
 - **WHEN** the driver changes seats, opens a menu, switches camera away from control or loses input focus during a lift
 - **THEN** the motors stop driving, the mechanical brakes hold the equipment and the cable and load retain their physical state
-- **AND** the truck cannot drive away with the crane deployed or a load attached
+- **AND** the interruption alone does not release the parking brake or dispatch a driving command
+
+#### Scenario: Drive with a suspended load
+- **WHEN** the driver presses Z to leave crane mode with the arm extended, releases the controls and releases the parking brake
+- **THEN** the T4 SHALL steer, shift, accelerate and brake with the boom held in position whether the hook is empty or loaded
+- **AND** the line and any attached load SHALL remain simulated with swing, reaction forces and normal breaking limits
+- **AND** the driver can stop, set the brake and resume crane controls without resetting the load
 
 ### Requirement: Articulate a motorized boom
 The operator SHALL be able to slew the superstructure, raise and lower the boom, extend and retract its sliding section, and wind in or pay out the hoist independently. Movement SHALL obey speed, travel, clearance and load limits and transfer weight, forces and overturning moments to the chassis.

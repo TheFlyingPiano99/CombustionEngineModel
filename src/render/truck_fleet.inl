@@ -436,7 +436,7 @@ void Scene::buildTrucks(Mesh& mesh) {
     trailerDraws.clear();
     for(auto& [id,b]:trailers) {
         if((remoteFlight() || sailingFrame) && (!b.tractor || *b.tractor!=activeTruck || !truckInFrame())) continue;
-        if(Vector3Distance(observer,Vector3Scale(rigPoint(b.centre),u))>cameraRadius()) continue;
+        if(!truckInMeshRange(observer,Vector3Scale(rigPoint(b.centre),u))) continue;
         auto first=mesh.size();
         drawFlatbed(mesh,b);
         trailerDraws.push_back({id,first,mesh.size()});

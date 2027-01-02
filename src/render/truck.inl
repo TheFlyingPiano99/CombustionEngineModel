@@ -126,7 +126,7 @@ Car::WaterEnvironment Scene::truckWater() {
 
 void Scene::advanceTruck(float seconds,Car::Controls keys) {
     if(!truck.driving || !truckInFrame() || !vehicleGroundReady(activeTruck)) return;
-    if(crates.empty()) return advanceTraffic(seconds,observer,true,keys);
+    if(!yardCargoActive()) return advanceTraffic(seconds,observer,true,keys);
     for(float left=std::min(seconds,.065f);left>0;) {
         const float h=std::min(left,.008f);
         advanceTraffic(h,observer,true,keys);
@@ -161,9 +161,11 @@ void Scene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     const float before=t.time;
     const auto target=t.winch.target;
     Car::Tow tow;
-    const bool paired=Winch::vehicle(target.kind);
-    const bool moving=paired || target.kind==Kind::crate;
+    const bool moving=Winch::vehicle(target.kind) || target.kind==Kind::crate || target.kind==Kind::trailer;
     if(moving) tow.end=winchEndpoint(target);
+    if(id==activeTruck && !t.trailer && t.speed<0 && !trailers.empty()) {
+        if(auto candidate=hitchCandidate(true)) coupleTrailer(candidate);
+    }
     auto* trailer=t.trailer?&trailers.at(t.trailer):nullptr;
     auto& hoist=t.crane;
     hoist.impulse={};
@@ -195,22 +197,9 @@ void Scene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     t.advance(seconds,keys,surface,air,&water,barriers,nearRouteRail({t.x,t.y}),moving ? &tow : nullptr,trailer);
     barriers.resize(prior);
     if(trailer) trailerContact(*trailer);
-    if(lift.kind==Kind::crate && crates.contains(lift.id)) {
-        auto& b=crates.at(lift.id);
-        hoist.applyEye(b,lift.point,hoist.impulse,seconds);
-    } else if(lift.kind==Kind::trailer && trailers.contains(lift.id)) {
-        auto& b=trailers.at(lift.id);
-        b.impulse(hoist.impulse,cross(b.frame().q*(lift.point-Flatbed::cg),hoist.impulse));
-    } else if(Winch::vehicle(lift.kind) && inbound(lift)) {
-        if(hoist.attached()) inbound(lift)->worldForce=hoist.impulse*(1/seconds);
-        else inbound(lift).reset();
-    }
-    if(target.kind==Kind::crate && crates.contains(target.id)) {
-        auto& body=crates.at(target.id);
-        body.push(body.motion.q*target.point,tow.impulse);
-    }
+    applyLineImpulse(lift,hoist.impulse,seconds,&hoist);
+    applyLineImpulse(target,tow.impulse,tow.elapsed);
     waterSpray[1].collect(t.splashes);
-    if(paired && tow.elapsed>0 && inbound(target)) inbound(target)->worldForce=tow.impulse*(1/tow.elapsed);
     if(target.kind!=Kind::none) finishLine(t.winch,target);
     if(!t.driving) rememberParkedTruck(id);
     shakeTree(t.vegetationImpact);

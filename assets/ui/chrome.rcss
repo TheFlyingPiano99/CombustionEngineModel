@@ -35,9 +35,12 @@
     position: absolute; left: 50%; top: 50%; margin: -222px 0px 0px -260px;
     background-color: #1e282c; border: 2px #bc9765; width: 476px; height: 400px; padding: 20px;
 }
-#customize, #flatbed { position: absolute; top: 14px; width: 154px; font-size: 14px; }
-#customize { right: 182px; }
-#flatbed { right: 20px; }
+#garage .bay-tab {
+    position: absolute; top: 14px; height: 30px; line-height: 30px;
+    font-size: 14px; color: #fff3cc; white-space: nowrap; text-align: center;
+}
+#vehicles { right: 216px; width: 112px; }
+#customize { right: 20px; width: 186px; }
 #parked-list { max-height: 126px; overflow-y: auto; margin-bottom: 12px; }
 #empty { line-height: 65px; font-size: 17px; }
 #equipment { height: 288px; }

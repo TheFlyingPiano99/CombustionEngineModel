@@ -42,6 +42,33 @@ std::optional<Winch::Tow>& Scene::inbound(Hook v) {
     return v.kind==Kind::boat ? launchAt(v.id).tow : truckAt(v.id).incoming;
 }
 
+bool Scene::trailerInUse(delivery::Id id) const {
+    const auto holds=[&](Hook a){return a.kind==Kind::trailer && a.id==id;};
+    for(size_t i=0;i<fleet.size();++i)
+        if(holds(truckAt(i).winch.target) || holds(truckAt(i).crane.target)) return true;
+    for(size_t i=0;i<launches.size();++i)
+        if(holds(launchAt(i).rig.winch.target)) return true;
+    return false;
+}
+
+// Both drums and the crane feed the same moving fittings. The impulse
+// acts at the local eye, including its moment about the current centre.
+void Scene::applyLineImpulse(Hook a,Winch::Vec3 impulse,float seconds,const Crane* crane) {
+    if(a.kind==Kind::trailer) {
+        auto& b=trailers.at(a.id);
+        b.impulse(impulse,cross(b.frame().q*(a.point-Flatbed::cg),impulse));
+    } else if(a.kind==Kind::crate) {
+        if(auto it=crates.find(a.id);it!=crates.end()) {
+            auto& b=it->second;
+            if(crane) crane->applyEye(b,a.point,impulse,seconds);
+            else b.push(b.motion.q*a.point,impulse);
+        }
+    } else if(Winch::vehicle(a.kind) && inbound(a)) {
+        if(crane && !crane->attached()) inbound(a).reset();
+        else if(seconds>0) inbound(a)->worldForce=impulse*(1/seconds);
+    }
+}
+
 std::vector<Scene::WinchTarget> Scene::winchTargets(bool crane) const {
     std::vector<WinchTarget> result;
     const auto& w=activeWinch();
@@ -74,11 +101,14 @@ std::vector<Scene::WinchTarget> Scene::winchTargets(bool crane) const {
         }
     }
     for(const auto& [id,body]:crates) {
+        if(id>=practiceFirst && (remoteFlight() || sailingFrame)) continue;
         if(crane) add({Kind::crate,size_t(id),{0,0,.37f}});
         for(float end:{-.32f,.32f}) add({Kind::crate,size_t(id),{end,0,.17f}});
     }
-    if(crane) for(auto& [id,b]:trailers) if(!b.tractor)
-        for(float x:{-1.25f,1.25f}) for(float y:{-1.046f,1.046f}) add({Kind::trailer,size_t(id),{x,y,.814f}});
+    if(!remoteFlight() && !sailingFrame) {
+        for(const auto& [id,b]:trailers) if(!b.tractor && !trailerInUse(id))
+            for(float x:{-1.25f,1.25f}) for(float y:{-1.046f,1.046f}) add({Kind::trailer,size_t(id),{x,y,.814f}});
+    }
     for(auto p:posts) add({Kind::post,0,p});
     // One two-body tow per hull/chassis. Either end can still have an
     // independent shore line, anchor or mooring. No cyclic tow chains.
@@ -111,7 +141,8 @@ std::optional<Winch::Anchor> Scene::pickWinchAnchor(Vector3 eye,Vector3 directio
     const auto hit=pickOtherVehicle(eye,ray);
     float range=hit?hit->distance:std::numeric_limits<float>::max();
     std::optional<Hook> choice;
-    for(const auto& marker:winchTargets()) if(marker.anchor.kind==Kind::crate) {
+    const auto targets=winchTargets();
+    for(const auto& marker:targets) if(marker.anchor.kind==Kind::crate || marker.anchor.kind==Kind::trailer) {
         auto delta=Vector3Subtract(marker.position,eye);
         float depth=Vector3DotProduct(delta,ray);
         if(depth>0 && depth<range && Vector3Length(Vector3CrossProduct(delta,ray))<.39f*unitsPerMeter) {
@@ -127,7 +158,7 @@ std::optional<Winch::Anchor> Scene::pickWinchAnchor(Vector3 eye,Vector3 directio
     // on the actual hull/chassis hit, never to a neighbouring vehicle.
     std::optional<Hook> closest;
     float best=std::numeric_limits<float>::infinity();
-    for(const auto& marker:winchTargets()) {
+    for(const auto& marker:targets) {
         if(marker.anchor.kind!=kind || marker.anchor.id!=hit->truckId) continue;
         const float d=Vector3DistanceSqr(point,marker.position);
         if(d<best) {
@@ -145,7 +176,7 @@ bool Scene::connectWinch(Hook a) {
         const auto& b=marker.anchor;
         if(a.kind!=b.kind || a.id!=b.id || length(a.point-b.point)>.01f) continue;
         if(!w.attach(b,winchSource().position,winchEndpoint(b).position)) return false;
-        w.stiffnessLimit=boat.aboard || b.kind==Kind::boat || b.kind==Kind::crate ? 45000.f : 1.6e6f;
+        w.stiffnessLimit=boat.aboard || b.kind==Kind::boat || b.kind==Kind::crate || b.kind==Kind::trailer ? 45000.f : 1.6e6f;
         if(Winch::vehicle(b.kind)) inbound(b)=Winch::Tow{owner,b.point};
         if(b.kind==Kind::boat) {
             launchAt(b.id).secured=false;

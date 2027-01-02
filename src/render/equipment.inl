@@ -83,56 +83,81 @@ bool Scene::refit(const ParkedTruck& bay,garage::Mount mount) {
     return true;
 }
 
-bool Scene::placeFlatbed() {
-    if(remoteFlight() || sailingFrame || truck.driving || boat.aboard || !hangarReady) return false;
-    for(float lane:{0.f,3.f,-3.f}) {
-        Vector2 p{hall.aft_m-hangar::Hall::entryRun_m-4.f,lane};
-        auto g=truckSurface(p.x,p.y);
+void Scene::prepareYard() {
+    if(!trailers.empty() || !hangarReady || remoteFlight() || sailingFrame) return;
+    // The landward exit runs towards -X. Keep the whole rig, its
+    // approach and the practice loads outside the five metre half-width.
+    constexpr float side=hangar::Hall::rampHalfWidth_m+2.5f;
+    for(float lane:{side,-side,side+3,-side-3}) {
+        const Vector2 p{hall.aft_m-hangar::Hall::entryRun_m-4.f,lane};
+        const auto g=truckSurface(p.x,p.y);
         if(!std::isfinite(g.height) || g.blocked || g.waterDepth>.1f) continue;
         refreshBarriers(p,false,true);
-        auto obstacles=barriers;
-        for(size_t i=0;i<fleet.size();++i) if(auto other=truckLocal(i)) {
-            const auto& t=truckAt(i);
-            obstacles.push_back(parkedBody(*other,t.heading,t.body.z,t.spec()));
-        }
-        for(auto& [id,b]:trailers)
-            obstacles.push_back({b.centre.x,b.centre.y,b.centre.z,std::cos(b.heading),std::sin(b.heading),1.6f,1.1f,.6f,0});
-        if(planar_contact::deepest(obstacles,{.65f,2.3f,1.08f},p,{1,0},g.height,g.height+1.3f).depth>0) continue;
+        if(planar_contact::deepest(barriers,{.65f,2.3f,1.08f},p,{-1,0},g.height,g.height+1.3f).depth>0) continue;
         Flatbed bed;
-        bed.place({p.x,p.y,g.height},0);
+        bed.place({p.x,p.y,g.height},PI);
         bed.probe([&](float x,float y){return truckSurface(x,y,g.height);});
         if(!bed.canPark() || std::ranges::any_of(bed.wheels,[&](auto& w){return std::abs(w.floor-g.height)>.09f;})) continue;
+        std::array<delivery::Body,practiceCount> loads{};
+        bool clear=true;
+        for(int i=0;i<practiceCount;++i) {
+            Vector2 q{p.x+(i-1)*1.05f,p.y+std::copysign(2.2f,lane)};
+            auto ground=truckSurface(q.x,q.y);
+            if(!std::isfinite(ground.height) || ground.blocked || ground.waterDepth>.02f ||
+               planar_contact::deepest(barriers,{0,.34f,.34f},q,{1,0},ground.height,ground.height+.65f).depth>0) {
+                clear=false;
+                break;
+            }
+            loads[i].motion.p={q.x,q.y,ground.height+delivery::Body::half};
+        }
+        if(!clear) continue;
         // A new session never binds a checkpoint to a recycled fleet index.
         std::random_device random;
         do {
             bed.id=delivery::trailerTag | (delivery::Id(random()&0xffff)<<32) | random();
-        } while(bed.id==delivery::trailerTag || trailers.contains(bed.id));
+        } while(bed.id==delivery::trailerTag);
         trailers.emplace(bed.id,bed);
+        for(int i=0;i<practiceCount;++i) crates.emplace(practiceFirst+i,loads[i]);
         barrierCenter.reset();
-        return true;
+        return;
     }
-    return false;
 }
 
-delivery::Id Scene::hitchCandidate() const {
-    if(!truck.driving || !truck.hasPintle() || !truck.parking || truck.winch.connected() ||
-       truck.incoming || !truck.crane.secured || std::hypot(truck.speed,truck.sway)>.1f ||
-       std::abs(truck.yaw)>.04f || !truckInFrame()) return 0;
-    if(truck.trailer) return trailers.at(truck.trailer).canPark()?truck.trailer:0;
+delivery::Id Scene::hitchCandidate(bool reversing) const {
+    if(!truck.driving || !truck.hasPintle() || truck.winch.connected() || truck.incoming ||
+       !truck.crane.secured || !truckInFrame()) return 0;
+    const auto speed=std::hypot(truck.speed,truck.sway);
+    if(reversing) {
+        if(truck.trailer || truck.parking || truck.speed>=-.02f || speed>autoHitchSpeed ||
+           std::abs(truck.yaw)>.1f) return 0;
+    } else {
+        if(!truck.parking || speed>.1f || std::abs(truck.yaw)>.04f) return 0;
+        if(truck.trailer) return trailers.at(truck.trailer).canPark()?truck.trailer:0;
+    }
     if(remoteFlight() || sailingFrame) return 0;
-    auto hitch=truck.anchor(rig::pintle);
-    for(auto& [id,b]:trailers) {
+    const auto hitch=truck.anchor(rig::pintle);
+    for(const auto& [id,b]:trailers) {
         if(b.tractor || !b.canPark() || std::cos(truck.heading-b.heading)<.966f) continue;
-        auto eye=b.anchor(rig::eye);
-        if(length(eye.position-hitch.position)>.15f || length(eye.velocity-hitch.velocity)>.14f) continue;
-        bool occupied=false;
-        for(size_t i=0;i<fleet.size();++i) {
-            auto a=truckAt(i).crane.target;
-            occupied|=a.kind==Kind::trailer && a.id==id;
-        }
-        if(!occupied) return id;
+        const auto eye=b.anchor(rig::eye);
+        const auto gap=eye.position-hitch.position;
+        if(length(gap)>hitchRange) continue;
+        const auto closing=hitch.velocity-eye.velocity;
+        if(reversing) {
+            // Ignore bounce on the suspension and a ring already passed.
+            if(gap.x*closing.x+gap.y*closing.y<=0) continue;
+        } else if(length(closing)>.14f) continue;
+        if(!trailerInUse(id)) return id;
     }
     return 0;
+}
+
+void Scene::coupleTrailer(delivery::Id id) {
+    auto& bed=trailers.at(id);
+    bed.couplingGap=truck.anchor(rig::pintle).position-bed.anchor(rig::eye).position;
+    bed.tractor=activeTruck;
+    truck.trailer=id;
+    hitchError="";
+    barrierCenter.reset();
 }
 
 bool Scene::toggleHitch() {
@@ -145,18 +170,14 @@ bool Scene::toggleHitch() {
         else if(truck.incoming || truck.winch.connected() || !truck.crane.secured)
             hitchError="SECURE THE CRANE AND DISCONNECT RECOVERY LINES";
         else if(truck.trailer) hitchError="WAIT FOR THE TRAILER TO SETTLE ON SUPPORTED GROUND";
-        else hitchError="ALIGN WITH A FREE DRAWBAR WITHIN 15 CM ON LEVEL GROUND";
+        else hitchError="ALIGN WITH A FREE DRAWBAR WITHIN 30 CM ON LEVEL GROUND";
         return false;
     }
-    auto& bed=trailers.at(id);
     if(truck.trailer) {
-        bed.tractor.reset();
+        trailers.at(id).tractor.reset();
         truck.trailer=0;
-    } else {
-        truck.trailer=id;
-        bed.tractor=activeTruck;
-    }
-    barrierCenter.reset();
+        barrierCenter.reset();
+    } else coupleTrailer(id);
     return true;
 }
 

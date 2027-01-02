@@ -1,4 +1,5 @@
 #include "render/scene.hpp"
+#include "editor/engine_document.hpp"
 #include "render/contracts.hpp"
 #include "car/predictive_drive.hpp"
 #include "delivery/publication.hpp"
@@ -38,8 +39,105 @@ static void cacheDistrict(Planning& plan) {
         plan.charts.push_back(tile);
     }
 }
+static void checkReverseHitch(const fs::path& directory) {
+    auto scene=std::make_unique<Scene>();
+    auto& t=scene->truck;
+    t.install(directory/Car::stockDrawing);
+    t.board();
+    t.x=-50;t.y=0;t.heading=0;
+    const auto floor=scene->truckSurface(t.x,t.y).height;
+    t.settle(floor);
+    const auto id=trailerTag|12;
+    auto& bed=scene->trailers[id];
+    bed.id=id;
+    bed.place(t.anchor(rig::pintle).position-rig::eye-Vec3{.31f,0,0},0);
+    bed.probe([&](float,float){return Car::Ground{.height=floor,.paved=true};});
+    t.parking=false;
+    t.speed=-.5f;
+    check(!scene->hitchCandidate(true)); // outside 30 cm
+    bed.translate({.02f,0,0});
+    check(scene->hitchCandidate(true)==id);
+    t.speed=-1.01f;
+    check(!scene->hitchCandidate(true));
+    t.speed=0;
+    check(!scene->hitchCandidate(true));
+    t.speed=.5f;
+    check(!scene->hitchCandidate(true));
+    t.speed=-1;
+    check(scene->hitchCandidate(true)==id);
+    bed.translate({.5f,0,0});
+    check(!scene->hitchCandidate(true)); // already past the ring
+    bed.translate({-.5f,0,0});
+    bed.tractor=1;
+    check(!scene->hitchCandidate(true));
+    bed.tractor.reset();
+    bed.supported=false;
+    check(!scene->hitchCandidate(true));
+    bed.supported=true;
+    const auto ring=bed.anchor(rig::eye).position;
+    bed.heading=.4f;
+    bed.translate(ring-bed.anchor(rig::eye).position);
+    check(!scene->hitchCandidate(true));
+    bed.heading=0;
+    bed.translate(ring-bed.anchor(rig::eye).position-Vec3{.02f,0,0});
+    t.speed=-.5f;
+    t.gearbox.currentGear=-1;
+    scene->advanceTruck(.008f,{});
+    check(!t.trailer);
+    for(int i=0;i<20 && !t.trailer;++i) scene->advanceTruck(.008f,{});
+    check(t.trailer==id && bed.tractor==0 && !t.parking);
+    check(length(bed.couplingGap)>.25f && !scene->toggleHitch());
+    t.parking=true;
+    for(int i=0;i<250;++i) scene->advanceTruck(.008f,{});
+    check(t.trailer==id && length(bed.couplingGap)==0);
+    check(scene->toggleHitch());
+    scene->advanceTruck(.016f,{});
+    check(!t.trailer && !bed.tractor);
+}
+
+// Exercise the actual yard layout and a loaded, slightly off-centre
+// approach. The previous 15 cm hitch would miss the ring throughout.
+static void checkYardHitch(const fs::path& directory) {
+    const auto doc=engine_document::load<float>(directory/"v8.xml");
+    auto engine=doc.assemble(doc.design);
+    const auto state=engine.getSceneState(doc.exhaustPipes,doc.tailpipes,true);
+    for(auto mount:{garage::Mount::timber,garage::Mount::bare,garage::Mount::crane}) {
+        auto scene=std::make_unique<Scene>();
+        auto& t=scene->truck;
+        t.install(directory/Car::stockDrawing);
+        t.fit(mount);
+        scene->build(state);
+        check(scene->trailers.size()==1 && scene->crates.size()==Scene::practiceCount);
+        auto& bed=scene->trailers.begin()->second;
+        auto& box=scene->crates.at(Scene::practiceFirst);
+        box.motion=bed.frame().world({{0,0,rig::floor+Body::half+.005f}});
+        const auto ring=bed.anchor(rig::eye).position;
+        const auto start=ring+linearalgebra::rotateZ(bed.heading)*(Vec3{.27f,.18f,0}-rig::pintle);
+        t.board();
+        t.x=start.x;t.y=start.y;t.heading=bed.heading;
+        t.settle(scene->truckSurface(t.x,t.y).height);
+        scene->setObserver(scene->truckPosition());
+        const auto gap=[&]{return length(t.anchor(rig::pintle).position-bed.anchor(rig::eye).position);};
+        for(int i=0;i<30;++i) scene->advanceTruck(1.f/60,{});
+        check(box.support==bed.id && !t.trailer && gap()>.30f);
+        t.speed=-.65f;
+        t.gearbox.currentGear=-1;
+        t.parking=false;
+        for(int i=0;i<30 && !t.trailer;++i) scene->advanceTruck(1.f/60,{.clutch=true});
+        check(t.trailer==bed.id && bed.tractor==0 && gap()>.15f);
+        scene->advanceTruck(1.f/60,{.park=true});
+        for(int i=0;i<120;++i) scene->advanceTruck(1.f/60,{});
+        check(t.parking && gap()<.03f && box.support==bed.id);
+        check(scene->toggleHitch());
+        for(int i=0;i<30;++i) scene->advanceTruck(1.f/60,{});
+        check(!t.trailer && !bed.tractor && box.support==bed.id);
+    }
+}
+
 int main(int argc,char** argv) try {
     const fs::path directory=argv[1];
+    checkReverseHitch(directory);
+    if(argc>2 && std::string_view(argv[2])=="--flatbed") checkYardHitch(directory);
     const auto path=fs::temp_directory_path()/("pt-trip-"+std::to_string(std::random_device{}()))/"state.json";
     auto scene=std::make_unique<Scene>();
     auto& e=*scene;
@@ -256,8 +354,11 @@ int main(int argc,char** argv) try {
         bed.heading+=.4f;
         check(!e.toggleHitch());
         bed.heading=t.heading;
-        bed.translate({.25f,0,0});
+        bed.translate({.31f,0,0});
         check(!e.toggleHitch());
+        bed.translate({-.06f,0,0});
+        check(e.toggleHitch() && t.trailer==trailerId);
+        check(e.toggleHitch() && !t.trailer);
         bed.translate({-.25f,0,0});
         bed.tractor=1;
         check(!e.toggleHitch());
@@ -329,8 +430,38 @@ int main(int argc,char** argv) try {
         t.crane.hook.position=sample.motion.p+Vec3{0,0,.37f};
         auto onDeck=e.craneTarget();
         check(onDeck && onDeck->point.z==.37f && e.toggleHook(onDeck) && t.trailer==trailerId);
-        check(e.toggleHook({}) && t.trailer==trailerId);
+        // The brake is locked only while operating the crane. Leaving the
+        // controls preserves the deployed boom and the attached crate.
+        check(e.toggleHook({}));
         e.crates.erase(9999);
+        auto& practice=e.crates[Scene::practiceFirst];
+        t.crane.hook.position=hook;
+        practice.motion.p=hook-Vec3{0,0,.37f};
+        check(e.toggleHook(e.craneTarget()));
+        const auto extension=t.crane.extension;
+        Car::Controls travel{};
+        travel.park=true;
+        e.advanceTruck(.008f,travel);
+        check(t.parking && t.crane.operating);
+        check(e.toggleCrane() && !t.crane.operating && !t.crane.secured);
+        e.advanceTruck(.008f,travel);
+        check(!t.parking && t.crane.attached() && t.crane.extension==extension);
+        t.speed=.5f;
+        const float initialX=t.x,initialY=t.y;
+        e.advanceTruck(.016f,{});
+        check(std::hypot(t.x-initialX,t.y-initialY)>.001f && !t.parking &&
+              t.crane.target.id==Scene::practiceFirst && !e.toggleCrane());
+        t.speed=t.sway=t.yaw=0;
+        t.parking=true;
+        check(e.toggleCrane() && t.crane.operating);
+        practice.motion=bed.frame().world({{-.60f,.4f,rig::floor+.305f}});
+        t.crane.hook.position=practice.motion.p+Vec3{0,0,.37f};
+        check(e.toggleHook({}) && t.trailer==trailerId);
+        for(int i=0;i<20;++i) e.stepCargo(.01f);
+        e.handovers(.1f,d);
+        check(e.crates.contains(Scene::practiceFirst) && practice.support==bed.id &&
+              !store.busy() && !s.jobs.at(id).crate && e.checkpoint==0);
+        e.crates.erase(Scene::practiceFirst);
         t.crane.reset();
         for(int i=0;i<60;++i) t.advance(.02f,{},level,{},nullptr,{},false,nullptr,&bed);
         check(e.toggleHitch());
@@ -338,7 +469,11 @@ int main(int argc,char** argv) try {
         t.settle(p.z);
     }
     t.fit(garage::Mount::timber);
-    check(std::abs(t.body.mass_kg-loaded)<.02f);
+    // The driving exercise now runs on the mapped surface, where the
+    // tyres can collect mud. Compare the same clean truck both times.
+    float mud=0;
+    for(auto& axle:t.axles) for(auto& wheel:axle.wheels) mud+=wheel.tire.mudMass();
+    check(std::abs(t.body.mass_kg-mud-loaded)<.02f);
     for(int k=0;k<4;++k) e.handovers(.1f,d);
     check(!store.busy());
     t.driving=false;
@@ -359,6 +494,42 @@ int main(int argc,char** argv) try {
     check(crate!=0 && s.jobs.at(id).cargo.carrier==e.occupiedCarrier());
     e.handovers(.02f,d);
     check(e.crates.contains(crate));
+    {
+        // Mix two recipients with a practice crate. Both the current job
+        // and the untracked job must use their own destination.
+        const auto other=Id(812345);
+        auto& second=s.jobs[other];
+        second=s.jobs.at(id);
+        second.recipient=original.sender;
+        second.crate=other;
+        auto& a=s.residents.at(original.recipient).home.street;
+        auto& b=s.residents.at(second.recipient).home.street;
+        auto firstAddress=a,secondAddress=b;
+        a="1111 EAST ROAD";
+        b="2222 WEST ROAD";
+        e.setObserver(e.truckPosition());
+        const auto carried=e.crates.at(crate);
+        e.crates[other].motion.p=carried.motion.p+Vec3{0,1,0};
+        e.crates[other].motion.q=linearalgebra::rotateZ(1.2f);
+        e.crates[Scene::practiceFirst].motion.p=carried.motion.p+Vec3{0,2,0};
+        std::vector<SceneVertex> stamped;
+        e.drawCargo(stamped);
+        auto matches=[&](unsigned digit) {
+            return std::ranges::count_if(stamped,[&](auto& v){
+                return v.material.w==-6.75f && v.part==digit*0x41041u;
+            });
+        };
+        check(matches(2)==24 && matches(3)==24);
+        e.crates.erase(other);
+        e.crates.erase(crate);
+        stamped.clear();
+        e.drawCargo(stamped);
+        check(!stamped.empty() && std::ranges::none_of(stamped,[](auto& v){return v.material.w==-6.75f;}));
+        e.crates.erase(Scene::practiceFirst);
+        s.jobs.erase(other);
+        a=firstAddress;b=secondAddress;
+        e.crates.emplace(crate,carried);
+    }
     Planning leg{d,s,2,id,crate,p};
     leg.run(*e.catalogue,false);
     check(!leg.line.empty() && leg.phase==crate && !currentRoute(guidance,s,{}));
@@ -384,6 +555,7 @@ int main(int argc,char** argv) try {
     std::vector<SceneVertex> vertices;
     e.drawCargo(vertices);
     check(vertices.size()>100);
+    e.setObserver({});
     if(argc>2 && std::string_view(argv[2])=="--flatbed") {
         for(int fps:{30,60,144}) {
             Car powered;
@@ -611,6 +783,52 @@ int main(int argc,char** argv) try {
     check(!e.boat.rig.winch.connected());
     e.boat.aboard=false;
     t.driving=true;
+    for(bool launch:{false,true}) {
+        t.driving=!launch;
+        e.boat.aboard=launch;
+        const auto key=trailerTag|89;
+        auto& bed=e.trailers[key];
+        bed.id=key;
+        bed.place(e.winchSource().position+Vec3{-8,0,-.8f},0);
+        auto eyes=[&] {
+            auto list=e.winchTargets();
+            std::erase_if(list,[](const auto& m){return m.anchor.kind!=Winch::Kind::trailer;});
+            return list;
+        };
+        bed.tractor=0;
+        check(eyes().empty());
+        bed.tractor.reset();
+        auto list=eyes();
+        check(list.size()==4 && e.connectWinch(list.front().anchor));
+        auto& drum=launch?e.boat.rig.winch:t.winch;
+        auto point=drum.target.point;
+        auto copy=drum;
+        copy.translate({20,30,0});
+        check(length(copy.target.point-point)<.001f);
+        auto end=e.winchEnd();
+        bed.translate({-.2f,0,0});
+        check(Vector3Distance(end,e.winchEnd())>0);
+        t.driving=launch;
+        e.boat.aboard=!launch;
+        check(eyes().empty() && !e.connectWinch(list.back().anchor));
+        t.driving=!launch;
+        e.boat.aboard=launch;
+        if(launch) e.advanceLaunch(.008f,{});
+        else e.advanceTruck(.008f,{});
+        // The first ground probe pays out enough slack for the terrain.
+        // Reel against the sampled path, then check both force and moment.
+        drum.paid-=.35f;
+        const auto vx=bed.velocity.x,yaw=bed.yaw;
+        if(launch) e.advanceLaunch(.008f,{});
+        else e.advanceTruck(.008f,{});
+        check(drum.connected() && drum.tension>0);
+        check(bed.velocity.x>vx && std::abs(bed.yaw-yaw)>.0001f);
+        e.disconnectWinch();
+        check(!drum.connected() && eyes().size()==4);
+        e.trailers.erase(key);
+    }
+    t.driving=true;
+    e.boat.aboard=false;
     body.motion.p=d.local(s.jobs.at(id).cargo.site);
     auto dest=d.local(s.client(s.jobs.at(id)).home.site);
     speak(dest);

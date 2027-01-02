@@ -6,8 +6,8 @@
 <body id="shade">
 <div id="garage">
     <div class="bay-title">VEHICLE BAY</div>
-    <div id="customize" class="key" action="customize">Customize truck bed</div>
-    <div id="flatbed" class="key" action="flatbed">Place flatbed trailer</div>
+    <div id="vehicles" class="key bay-tab" action="vehicles">VEHICLES</div>
+    <div id="customize" class="key bay-tab" action="customize">CUSTOMIZE TRUCK BED</div>
     <div id="spawn">
     <div id="model-list"/>
     <div class="palette"><div>BODY<br/><span id="body"/></div><div id="body-list" class="paints"/></div>

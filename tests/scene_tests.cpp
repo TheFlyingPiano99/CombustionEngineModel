@@ -4169,10 +4169,17 @@ int main(int argc, char** argv) try {
             bay->build(state);
             {
                 auto& t=bay->truck;
-                require(bay->placeFlatbed(),"Place a trailer on the supported yard");
+                require(bay->trailers.size()==1 && bay->crates.size()==3,"Automatic flatbed and practice crates");
                 require(bay->trailers.size()==1 && !bay->trailers.begin()->second.tractor,"Parked flatbed");
                 const auto trailerId=bay->trailers.begin()->first;
                 const auto parked=bay->trailers.at(trailerId).centre;
+                const auto ring=bay->trailers.at(trailerId).anchor(rig::eye).position;
+                require(std::abs(parked.y)>hangar::Hall::rampHalfWidth_m+1.1f &&
+                        ring.x<parked.x-2.f,"Side parking with outward drawbar");
+                for(auto& [key,box]:bay->crates)
+                    require(key>=Scene::practiceFirst && std::abs(box.motion.p.y)>std::abs(parked.y)+1.f,
+                            "Practice crates clear of the coupling approach");
+                bay->stepCargo(.016f);
                 bay->build(state);
                 auto picked=bay->pickTrailer({parked.x*u,parked.y*u,(parked.z+3)*u},{0,0,-1});
                 require(picked && picked->id==trailerId,"Pick the parked trailer deck");
@@ -4192,7 +4199,7 @@ int main(int argc, char** argv) try {
                 t.ignition=false;
                 bay->crates[706].motion.p=t.anchor({-1,0,1.4f}).position;
                 require(!bay->refit(rows[0],garage::Mount::bare),"Loose cargo blocks refitting");
-                bay->crates.clear();
+                bay->crates.erase(706);
                 require(bay->refit(rows[0],garage::Mount::bare) && t.body.mass_kg<before-100 &&
                     !t.hasBed() && t.roadDrive()==original && t.fuel==fuel && t.battery==charge &&
                     t.y==9.8f && t.heading==.6f,"Refit in place");
@@ -4207,7 +4214,8 @@ int main(int argc, char** argv) try {
                 bay->teleportWorkshop(home,directory/"canal-launch.xml");
                 bay->build(state);
                 require(t.hasCrane() && t.roadDrive()==original,"Crane retained on return");
-                require(bay->trailers.contains(trailerId),"Workshop retained parked trailer");
+                require(bay->trailers.size()==1 && bay->trailers.contains(trailerId) && bay->crates.size()==3,
+                        "Workshop retained its parked trailer and practice loads");
                 t.crane.broken=true;
                 require(bay->refit(bay->parkedTrucks().front(),garage::Mount::crane) &&
                         !t.crane.broken && t.crane.secured,"Repair stowed crane in bay");
