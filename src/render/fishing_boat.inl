@@ -171,6 +171,11 @@ std::optional<Scene::FlightHit> Scene::pickFlightTarget(Vector3 eye,Vector3 dire
         if(hit && (!closest || *hit<closest->distance))
             closest=FlightHit{FlightTarget::hangar,*hit};
     }
+    if(auto hit=pickTrailer(eye,direction);hit && (!closest || hit->distance<closest->distance)) {
+        auto owner=trailers.at(hit->id).tractor;
+        if(!owner) return {};
+        return FlightHit{FlightTarget::truck,hit->distance,*owner};
+    }
     return closest;
 }
 

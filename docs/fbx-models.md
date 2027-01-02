@@ -70,6 +70,33 @@ The offline builders live in `tools/models`. They are excluded from normal build
 
 `delivery-crate.fbx` uses metres with the origin at the centre of a 0.60 m cube. `Slats`, `Frame`, `Iron` and `Eyes` move together. The winch grips the middle of either iron bar at (±0.32, 0, 0.17) m. Preserve those locations and edit the timber colours in Paint. The 35 kg body and collision box are independent of cosmetic edits.
 
+## Truck equipment
+
+The T4 `Downpipe` contains both formed pipes in chassis metres. Keep their `ShaderAndBinding` bank indices 0 and 1. The upper ends follow the OM352 collectors above Z = 1.04 m and flex down to Z = 0.67 m. The lower bends clear the rails and meet `Exhaust` at X = 0.69 m. Match the 12 vertices of each open ring at a radius of 31 mm.
+
+Export the four related files together. For a local override, copy the complete model directory before replacing these files. The T4 uses +X forward, +Y left and +Z up in metres. See `src/car/equipment_layout.hpp` for the pivots. Preserve the case-sensitive object names and matching `SimulationPart` custom properties. The runtime supplies the motion, so keep each movable part at its own zero pivot.
+
+| File | Parts and motion |
+| --- | --- |
+| `truck.fbx` | `Body` carries the channels, lamp brackets and three gusseted supports under each running board. `Bed` holds the timber, bearers, stakes and tailgate hardware. `Pintle` takes the ring at (−3.38, 0, 0.49) and `PintleLatch` rotates about Y. |
+| `truck-crane.fbx` | `Base` sits on the chassis at (−1.66, 0, 0.925). `Turntable` rotates about Z. `SlewPinion` rotates on the offset spindle. `Boom` rises around the Y heel pin 0.86 m above the base. `ElevationGear` turns with the geared heel. |
+| Jib and hoist | `Extension` repeats for the two nested sections sliding along local +X. `ExtensionPinion` turns about Y with rack travel. `Drum` winds about Y at 0.126 m radius, `Wrap` repeats across its width and `BrakeLever` pivots about Y. `GuideSheave` and `TipSheave` turn on Y shafts with total and free line travel respectively. |
+| Free line | `Cable` spans a unit along +Z and stretches between guide or wire nodes. `HookBlock` starts at the end of the line. `Hook` swivels about Z at the throat 0.27 m lower. `Latch` hinges on Y. |
+| `flatbed-trailer.fbx` | `Frame` and `Deck` use the sprung datum under the floor centre. The floor is 3.00 × 1.948 m at Z = 0.88 m with a front stop. `Ring` sits at (2.72, 0, 0.49). `Leg` folds about Y. `Axle` rolls with the passive beam and `Wheel` spins around Y on both sides. `Spring` and `Damper` move with the beam while `Rod` follows the frame. |
+| `delivery-crate.fbx` | `Eyes` includes both end bars at (±0.32, 0, 0.17) and the central bail at (0, 0, 0.37). The bail offers a straight lift without changing the existing 35 kg body. |
+
+### Operating dimensions
+
+The boom telescopes from 2.46 to 6.86 m, slews ±1.56 radians about the rearward centre and elevates from 0.16 to 1.24 radians. On a straight rig, the trailer floor centre is 4.44 m aft of the spindle. At 0.5 radians elevation the maximum horizontal reach to the rope is 6.05 m. Measure to the outside tangent of the 104 mm head sheave, whose centre is 156 mm above the jib along the boom normal. A stock crate inset 0.30 m from the rear and side edges needs about 5.68 m. The load test sweeps a crate between clear ground and nine positions on this deck. Allow more clearance when turning or on a slope.
+
+The drive constants are estimates for an interwar conversion. Reflected torque and back EMF use factors 32, 92, 18 and 16 for slew, elevation, extension and payout respectively, in SI units at the output shaft or rack. Each winding uses 0.076 Ω and 81% geared efficiency. The hoist limits load at 1.4 kN or 5.6 kN·m and the line breaks at 6.3 kN. The circuit supplies actual current. Opening a contact sets the holding brake.
+
+Total payout includes both sliding sections. With 2 m extension and 5 m payout, 3 m hangs below the head. Extending another 0.5 m at locked drum leaves 2.5 m. Guide motion enters endpoint velocity, while the separate paid length rate accounts for line taken up inside the boom. Both attachment and release preserve payout and the free hook body.
+
+### Save compatibility
+
+The truck fleet, refits and trailers last for the workshop session. The delivery ledger retains parcel identity and a geographic checkpoint across restarts. A missing trailer falls back to ground at the checkpoint. Truck and boat records use version 1, vehicle records with rail bindings use version 2 and a trailer binding selects version 3 including any rail bindings. Before rolling back, unload every trailer onto stable ground, allow a checkpoint, exit normally and keep a backup. A build predating wagon support also requires wagons to be clear. Restore the matching models with the executable.
+
 ## Railway models
 
 All distances in the rail catalogue use metres. See [railway proportions](railway.md) for wheel centres and vehicle sizes. Use the same linear Paint, ShaderAndBinding and SimulationPart conventions as the other vehicles. Preserve separate rigid parts and their origins. The simulation computes animation from live joints.

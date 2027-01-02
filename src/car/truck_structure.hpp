@@ -13,17 +13,18 @@ inline constexpr vehicle_mass::Tank tank{{-.65f,0,.73f},{.48f,1.18f,.18f}};
 inline constexpr Vec3 driverSeat{.12f,.431f,1.53f};
 constexpr float steel=float(layout_mass::steel_kg_m3), timber=540, glass=2500;
 
-inline void members(auto emit) {
+inline void members(auto emit,bool bed=true,bool frame=true) {
     // Cross-section of a pressed U channel divided by its envelope.
     const auto channel=[](float web,float flange,float gauge) {
         return steel*gauge*(web+2*(flange-gauge))/(web*flange);
     };
     for(float side:{-1.f,1.f}) {
-        emit(Vec3{-.24f,side*.37f,.81f},Vec3{2.67f,.065f,.115f},channel(.23f,.13f,.009f),Finish::iron);
-        emit(Vec3{-1.75f,.63f*side,.987f},Vec3{1.334f,.052f,.069f},channel(.138f,.104f,.004f),Finish::iron);
+        if(frame) emit(Vec3{-.24f,side*.37f,.81f},Vec3{2.67f,.065f,.115f},channel(.23f,.13f,.009f),Finish::iron);
+        if(bed) emit(Vec3{-1.75f,.63f*side,.987f},Vec3{1.334f,.052f,.069f},channel(.138f,.104f,.004f),Finish::iron);
     }
-    for(float x:{-2.84f,-1.34f,.1f,1.1f,2.31f})
+    if(frame) for(float x:{-2.84f,-1.34f,.1f,1.1f,2.31f})
         emit(Vec3{x,0,.81f},Vec3{.08f,.48f,.09f},channel(.18f,.16f,.007f),Finish::iron);
+    if(!bed) return;
     for(int j=-5;j<=5;++j)
         emit(Vec3{-1.75f,j*.194f,1.078f},Vec3{1.35f,.096f,.041f},timber,j%3?Finish::oak:Finish::light);
     for(int j=0;j<4;++j) {
@@ -34,11 +35,14 @@ inline void members(auto emit) {
     }
 }
 
-inline vehicle_mass::Parts structure(float wheelbase,float pipeEnd) {
+inline vehicle_mass::Parts structure(float wheelbase,float pipeEnd,bool bed=true,bool frame=true) {
     vehicle_mass::Parts m;
     members([&](Vec3 c,Vec3 half,float density,Finish) {
         layout_mass::addBox(m,density,{c.x,c.y,c.z},{half.x,half.y,half.z});
-    });
+    },bed,frame);
+    if(bed) for(float side:{-1.f,1.f}) for(float x:{-.49f,-1.34f,-2.16f,-3.02f})
+        layout_mass::addBox(m,steel,{x,side*1.088f,1.37f},{.047f,.0025f,.405f});
+    if(!frame) return m;
     // Developed sheet areas and gauges (estimated, not solid render
     // volumes). Full dimensions here. Openings exclude the glazing.
     const auto sheet=[&](Vec3 c,Vec3 size,float density=steel) {
@@ -59,8 +63,6 @@ inline vehicle_mass::Parts structure(float wheelbase,float pipeEnd) {
         sheet({.31f,side*.86f,1.94f},{1.09f,.005f,.61f},glass);
         sheet({.31f,side*.97f,.65f},{1.5f,.29f,.004f});
         for(float x:{-.27f,.96f}) sheet({x,side*.85f,1.93f},{.055f,.012f,.75f});
-        for(float x:{-.49f,-1.34f,-2.16f,-3.02f})
-            sheet({x,side*1.088f,1.37f},{.094f,.005f,.81f}); // stakes
         // Tailpipes, silencers, hinges and lamp brackets. The radiator,
         // battery, lamp circuits and manifolds are already in the engine.
         layout_mass::addRod(m,steel*2*.0015f/.031f,{.79f,side*.486f,.506f},{pipeEnd,side*.486f,.506f},.031f);

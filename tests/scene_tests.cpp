@@ -4167,6 +4167,62 @@ int main(int argc, char** argv) try {
             bay->teleportWorkshop(home,directory/"canal-launch.xml");
             require(bay->truck.roadDrive()==original,"Returning must preserve the original T4 drive");
             bay->build(state);
+            {
+                auto& t=bay->truck;
+                require(bay->trailers.size()==1 && bay->crates.size()==3,"Automatic flatbed and practice crates");
+                require(bay->trailers.size()==1 && !bay->trailers.begin()->second.tractor,"Parked flatbed");
+                const auto trailerId=bay->trailers.begin()->first;
+                const auto parked=bay->trailers.at(trailerId).centre;
+                const auto ring=bay->trailers.at(trailerId).anchor(rig::eye).position;
+                require(std::abs(parked.y)>hangar::Hall::rampHalfWidth_m+1.1f &&
+                        ring.x<parked.x-2.f,"Side parking with outward drawbar");
+                for(auto& [key,box]:bay->crates)
+                    require(key>=Scene::practiceFirst && std::abs(box.motion.p.y)>std::abs(parked.y)+1.f,
+                            "Practice crates clear of the coupling approach");
+                bay->stepCargo(.016f);
+                bay->build(state);
+                auto picked=bay->pickTrailer({parked.x*u,parked.y*u,(parked.z+3)*u},{0,0,-1});
+                require(picked && picked->id==trailerId,"Pick the parked trailer deck");
+                auto before=t.body.mass_kg;
+                const auto fuel=t.fuel,charge=t.battery;
+                t.y=9.8f;
+                t.heading=.6f;
+                auto rows=bay->parkedTrucks();
+                require(rows.size()==1 && !t.nearBay() && bay->canParkInside(),"Rotated off-bay T4");
+                t.x=-25;
+                require(!bay->refit(rows[0],garage::Mount::bare) && !bay->canParkInside(),"Doorway overhang");
+                t.x=-30;
+                require(!bay->canParkInside(),"Ramp excluded");
+                t.x=Car::homeX;
+                t.ignition=true;
+                require(!bay->refit(rows[0],garage::Mount::bare),"Stop engine before refit");
+                t.ignition=false;
+                bay->crates[706].motion.p=t.anchor({-1,0,1.4f}).position;
+                require(!bay->refit(rows[0],garage::Mount::bare),"Loose cargo blocks refitting");
+                bay->crates.erase(706);
+                require(bay->refit(rows[0],garage::Mount::bare) && t.body.mass_kg<before-100 &&
+                    !t.hasBed() && t.roadDrive()==original && t.fuel==fuel && t.battery==charge &&
+                    t.y==9.8f && t.heading==.6f,"Refit in place");
+                require(!bay->refit(rows[0],garage::Mount::crane),"Stale selection");
+                bay->build(state);
+                require(bay->spawnInHangar({},directory),"Second timber T4");
+                auto both=bay->parkedTrucks();
+                require(both.size()==2 && bay->refit(both[0],garage::Mount::crane) && t.hasBed(),"Select parked T4 by slot");
+                bay->build(state);
+                bay->teleportWorkshop(home+1,directory/"canal-launch.xml");
+                require(!bay->refit(both[1],garage::Mount::bare),"Workshop mismatch");
+                bay->teleportWorkshop(home,directory/"canal-launch.xml");
+                bay->build(state);
+                require(t.hasCrane() && t.roadDrive()==original,"Crane retained on return");
+                require(bay->trailers.size()==1 && bay->trailers.contains(trailerId) && bay->crates.size()==3,
+                        "Workshop retained its parked trailer and practice loads");
+                t.crane.broken=true;
+                require(bay->refit(bay->parkedTrucks().front(),garage::Mount::crane) &&
+                        !t.crane.broken && t.crane.secured,"Repair stowed crane in bay");
+                bay=std::make_unique<Scene>();
+                bay->truck.install(directory/Car::stockDrawing);
+                bay->build(state);
+            }
             for(const auto model:{garage::Model::seven,garage::Model::balilla,garage::Model::saloon}) {
                 require(bay->spawnInHangar({model,7,5},directory) && bay->vehicleCount()==1 &&
                         bay->truck.livery.model==model && bay->truck.roadDrive(),
@@ -6647,6 +6703,14 @@ int main(int argc, char** argv) try {
                     require(batches[Scene::crossingCard].size()==2 && batches[Scene::crossingGate].empty(),
                             "Switch both gates to billboards beyond 1 km");
                     require(scene->setCrossingClosed(site.id,true),"A dispatcher must be able to request closure");
+                    auto trailerId=delivery::trailerTag|29;
+                    auto& crossingBed=scene->trailers[trailerId];
+                    crossingBed.id=trailerId;
+                    const auto foot=site.posts[0].foot;
+                    crossingBed.place({foot.x,foot.y,foot.z},0);
+                    scene->build(state,nullptr,6.f);
+                    require(!scene->crossingState(site.id).closed(),"Trailer protects crossing after tractor clears");
+                    scene->trailers.erase(trailerId);
                     scene->build(state,nullptr,6.f);
                     scene->selectScenery(eye,{});
                     require(scene->crossingState(site.id).closed() &&

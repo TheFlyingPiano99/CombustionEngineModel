@@ -2,9 +2,10 @@
 // Cache the coachwork in local space; only controls and running gear move.
 namespace {
 struct Coachwork {
-    Mesh body,panes;
+    Mesh body,panes,bed;
     static constexpr Vector4 green{.115f,.285f,.23f,-.41f}, dark{.047f,.136f,.115f,-.48f},
         brass{.77f,.58f,.29f,-.65f}, black{.045f,.043f,.041f,0}, iron{.12f,.135f,.14f,-.6f},
+        fastener{.32f,.345f,.365f,-.67f},
         oak{.45f,.235f,.10f,0}, leather{.34f,.134f,.058f,-.19f}, piping{.57f,.285f,.111f,-.27f};
     // Rounded rectangular sections. Local Z is the extrusion axis; turn
     // it forward for the radiator and bonnet. Tangents join each flat to
@@ -12,7 +13,7 @@ struct Coachwork {
     struct Section { float z,x,y,r; };
     static constexpr Matrix forward{0,0,1,0, 1,0,0,0, 0,1,0,0, 0,0,0,1};
     void press(Vector3 origin,Vector4 color,std::initializer_list<Section> sections,
-               Matrix turn=MatrixIdentity()) {
+               Matrix turn=MatrixIdentity(),float undersideGap=0) {
         constexpr int count=20;
         const auto point=[&](Vector3 p){return Vector3Add(origin,Vector3Transform(p,turn));};
         std::array<SceneVertex,count> lower{},upper{};
@@ -32,7 +33,16 @@ struct Coachwork {
             }
             for(int j=0;j<count;++j) {
                 const int k=(j+1)%count;
-                if(it!=sections.begin()) smoothQuad(body,lower[j],lower[k],upper[k],upper[j]);
+                // Leave the engine bay open between the folded lower
+                // bonnet lips so the downpipes can exit below the engine.
+                if(it!=sections.begin() && undersideGap>0 && k==3*count/4) {
+                    const auto lip=[&](SceneVertex v) {
+                        v.position.y=origin.y+std::copysign(undersideGap,v.position.y-origin.y);
+                        return v;
+                    };
+                    smoothQuad(body,lower[j],lip(lower[j]),lip(upper[j]),upper[j]);
+                    smoothQuad(body,lip(lower[k]),lower[k],upper[k],lip(upper[k]));
+                } else if(it!=sections.begin()) smoothQuad(body,lower[j],lower[k],upper[k],upper[j]);
                 if(it==sections.begin()) tri(body,point({0,0,it->z}),upper[k].position,upper[j].position,color);
                 if(it+1==sections.end()) tri(body,point({0,0,it->z}),upper[j].position,upper[k].position,color);
             }
@@ -46,6 +56,38 @@ struct Coachwork {
         constexpr Vector4 glass{.45f,.68f,.71f,-.11f};
         quad(panes,a,b,c,d,glass);
         quad(panes,d,c,b,a,glass);
+    }
+
+    void runningBoard(float side) {
+        press({.205f,side*.907f,0},iron,{{.649f,.826f,.183f,.099f},{.727f,.826f,.183f,.099f}});
+        for(int j=0;j<4;++j) {
+            const float y=side*(.903f+.045f*j);
+            tube(body,{-.53f,y,.73f},{.938f,y,.73f},.009f,.009f,steel,true,6);
+        }
+
+        // Brackets stay on the chassis. The channel bears against the
+        // underside of the step and drops clear of the rail's lower lip.
+        for(float x:{-.36f,.25f,.86f}) {
+            auto at=[&](float dx,float y,float z){return Vector3{x+dx,side*y,z};};
+            box(body,at(0,.442f,.729f),{.063f,.008f,.111f},iron);
+            box(body,at(0,.743f,.644f),{.046f,.295f,.006f},dark);
+            for(float sign:{-1.f,1.f}) {
+                box(body,at(sign*.04f,.742f,.626f),{.005f,.294f,.014f},dark);
+                for(float h:{.733f,.814f})
+                    tube(body,at(sign*.039f,.449f,h),at(sign*.039f,.465f,h),.014f,.014f,fastener,true,6);
+            }
+            // Triangular web from the mounting plate to the channel.
+            const auto inside=at(0,.521f,.701f);
+            for(float dx:{-.006f,.006f})
+                outwardTri(body,at(dx,.449f,.648f),at(dx,.449f,.834f),at(dx,.711f,.648f),inside,dark);
+            outwardQuad(body,at(-.006f,.449f,.834f),at(.006f,.449f,.834f),
+                        at(.006f,.711f,.648f),at(-.006f,.711f,.648f),inside,dark);
+            // Bolt heads recessed between the channel flanges.
+            for(float y:{.781f,.992f}) {
+                tube(body,at(0,y,.633f),at(0,y,.64f),.021f,.021f,iron,true,12);
+                tube(body,at(0,y,.619f),at(0,y,.634f),.015f,.015f,fastener,true,6);
+            }
+        }
     }
 
     void mudguard(float side) {
@@ -91,10 +133,10 @@ struct Coachwork {
             using Finish=truck_structure::Finish;
             const auto color=finish==Finish::iron?iron:finish==Finish::oak?oak:
                              finish==Finish::light?piping:Vector4{.392f,.189f,.081f,0};
-            box(body,{c.x,c.y,c.z},{half.x,half.y,half.z},color);
+            box(c.z>.93f?bed:body,{c.x,c.y,c.z},{half.x,half.y,half.z},color);
         });
         press({0,0,1.25f},green,{{.96f,.655f,.36f,.18f},{1.17f,.626f,.34f,.17f},
-              {2.28f,.51f,.257f,.136f},{2.38f,.51f,.25f,.13f}},forward);
+              {2.28f,.51f,.257f,.136f},{2.38f,.51f,.25f,.13f}},forward,.28f);
         bar({1,0,1.612f},{2.35f,0,1.504f},.014f,brass);
         press({0,0,1.103f},dark,{{2.30f,.526f,.424f,.132f},{2.43f,.555f,.44f,.14f},
               {2.50f,.53f,.419f,.125f}},forward);
@@ -156,9 +198,7 @@ struct Coachwork {
             castBox(body,{1.009f,s*1.17f,2.07f},{.027f,.08f,.123f},iron);
             box(body,{.978f,s*1.17f,2.07f},{.006f,.069f,.111f},steel);
 
-            press({.205f,s*.907f,0},iron,{{.649f,.826f,.183f,.099f},{.727f,.826f,.183f,.099f}});
-            for(int j=0;j<4;++j)
-                bar({-.53f,s*(.903f+.045f*j),.73f},{.938f,s*(.903f+.045f*j),.73f},.009f,steel,6);
+            runningBoard(s);
             mudguard(s);
             bar({2.27f,s*.5f,1.079f},{2.27f,s*.803f,1.162f},.041f,iron);
             bar({2.346f,s*.797f,1.2f},{2.376f,s*.797f,1.2f},.154f,brass,24);
@@ -172,7 +212,7 @@ struct Coachwork {
             // Door cards, pull straps and hand winders.
             box(body,{.316f,s*.81f,1.298f},{.55f,.015f,.289f},leather);
             bar({.097f,s*.772f,1.43f},{.361f,s*.772f,1.43f},.023f,piping);
-            for(float x:{.097f,.361f}) bar({x,s*.772f,1.43f},{x,s*.8f,1.43f},.021f,brass);
+            for(float x:{.097f,.361f}) bar({x,s*.772f,1.43f},{x,s*.8f,1.43f},.021f,fastener);
             bar({.573f,s*.779f,1.47f},{.504f,s*.775f,1.392f},.012f,steel);
             sphere(body,{.504f,s*.758f,1.392f},.026f,black,8,5);
         }
@@ -226,19 +266,36 @@ struct Coachwork {
                 const auto offset=Vector3Scale(axis,side);
                 bar(Vector3Add(base,offset),Vector3Add(p,offset),.021f,iron);
             }
-            bar(Vector3Subtract(p,axis),Vector3Add(p,axis),.017f,brass);
+            bar(Vector3Subtract(p,axis),Vector3Add(p,axis),.017f,fastener);
+        }
+        // Rear light stays and transverse channels stay with the chassis.
+        for(float x:{-2.67f,-1.7f,-.79f}) {
+            box(body,{x,0,.885f},{.058f,.71f,.032f},iron);
+            for(float s:{-1.f,1.f}) bar({x,s*.61f,.91f},{x,s*.61f,.934f},.023f,fastener,6);
+        }
+        for(float s:{-1.f,1.f}) {
+            bar({-2.84f,s*.38f,.76f},{-3.08f,s*.84f,.963f},.038f,iron);
+            bar({-2.67f,s*.63f,.885f},{-2.67f,s*.63f,.986f},.04f,iron);
+            bar({-2.67f,s*.63f,.885f},{-3.08f,s*.84f,.963f},.032f,iron);
+            box(body,{-3.01f,s*.37f,.643f},{.104f,.053f,.143f},iron);
+            bar({-3.09f,s*.37f,.58f},{-3.09f,s*.84f,.9f},.028f,iron);
+            for(float z:{.575f,.7f})
+                bar({-3.01f,s*.417f,z},{-3.01f,s*.435f,z},.019f,fastener,6);
+            box(body,{-3.104f,s*.847f,.956f},{.04f,.22f,.078f},iron);
         }
         // Steel bindings and tailgate hardware.
+        auto hardware=[&](Vector3 a,Vector3 b,float r,Vector4 color,int sides=8) {
+            tube(bed,a,b,r,r,color,true,sides);
+        };
         for(float s:{-1.f,1.f}) {
             for(float x:{-.49f,-1.34f,-2.16f,-3.02f}) {
-                box(body,{x,s*1.088f,1.37f},{.047f,.035f,.405f},dark);
-                for(float z:{1.195f,1.652f}) bar({x,s*1.12f,z},{x,s*1.137f,z},.02f,brass,6);
+                box(bed,{x,s*1.088f,1.37f},{.047f,.035f,.405f},dark);
+                for(float z:{1.195f,1.652f}) hardware({x,s*1.12f,z},{x,s*1.137f,z},.02f,fastener,6);
             }
-            box(body,{-3.104f,s*.847f,.956f},{.04f,.22f,.078f},iron);
-            box(body,{-3.11f,.703f*s,1.32f},{.018f,.046f,.213f},iron);
-            bar({-3.113f,.565f*s,1.119f},{-3.113f,.839f*s,1.119f},.035f,steel);
-            bar({-3.115f,.703f*s,1.45f},{-3.14f,.703f*s,1.45f},.023f,brass);
-            bar({-3.07f,1.039f*s,1.744f},{-.445f,1.039f*s,1.744f},.032f,dark);
+            box(bed,{-3.11f,.703f*s,1.32f},{.018f,.046f,.213f},iron);
+            hardware({-3.113f,.565f*s,1.119f},{-3.113f,.839f*s,1.119f},.035f,steel);
+            hardware({-3.115f,.703f*s,1.45f},{-3.14f,.703f*s,1.45f},.023f,fastener);
+            hardware({-3.07f,1.039f*s,1.744f},{-.445f,1.039f*s,1.744f},.032f,dark);
         }
     }
 

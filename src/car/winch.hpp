@@ -21,9 +21,9 @@ struct Winch {
         {2.64f,-1.13f,.61f},{0,-1.125f,.68f},{-2.67f,-1.07f,.88f},
         {2.1f,0,.54f},{0,0,.48f},{-2.45f,0,.54f}
     }};
-    enum class Kind { none, tree, truck, boat, post, crate };
+    enum class Kind { none, tree, truck, boat, post, crate, block, trailer };
     static bool vehicle(Kind k) { return k==Kind::boat || k==Kind::truck; }
-    float capacity=limit,density=kgPerMeter;
+    float capacity=limit,density=kgPerMeter, failure=breakingLoad, dampingFactor=14;
     float stiffnessLimit=1.6e6f; // N/m; softer for fibre lines and deck fittings
     struct Anchor {
         Kind kind=Kind::none;
@@ -76,10 +76,12 @@ struct Winch {
     void translate(Vec3 delta) {
         if(!connected()) return;
         origin+=delta;
-        if(!vehicle(target.kind) && target.kind!=Kind::crate) target.point+=delta;
+        if(target.kind==Kind::tree || target.kind==Kind::post) target.point+=delta;
         probeIn=0;
     }
-    bool reaches(float d) const { return d>=minimum && d<=capacity; }
+    // Subtracting two translated float endpoints at the limit can
+    // round a 20 m span up by one ULP. Payout remains hard-clamped.
+    bool reaches(float d) const { return d>=minimum && d<=std::nextafter(capacity,INFINITY); }
     void disconnect() {
         target={};
         trunk={};
@@ -155,7 +157,7 @@ struct Winch {
     }
 
     template<class Ground>
-    void sampleGround(float dt,Vec3 from,Vec3 to,const Ground& ground) {
+    void sampleGround(float dt,Vec3 from,Vec3 to,const Ground& ground,bool initialiseSlack=true) {
         if(target.kind==Kind::tree) to+=trunk.offset;
         const auto start=from-origin,end=to-origin;
         probeIn-=dt;
@@ -169,7 +171,7 @@ struct Winch {
             const float h=ground(p.x,p.y).height-origin.z+.008f;
             if(std::isfinite(h)) floor[i]=h;
         }
-        if(initial) {
+        if(initial && initialiseSlack) {
             const auto path=guide(start,end);
             nodes=previous=path.point;
             paid=std::min(capacity,std::max(paid,path.distance+.08f));
@@ -196,9 +198,9 @@ private:
         const float extension=distance-paid;
         const float separating=direction*rate-dot(a.velocity,path.first)-dot(b.velocity,path.last);
         const float stiffness=std::min(stiffnessLimit,3.2e6f/std::max(2.f,paid));
-        const float damping=std::min(12000.f,14*std::sqrt(stiffness));
+        const float damping=std::min(12000.f,dampingFactor*std::sqrt(stiffness));
         tension=extension>0 ? std::max(0.f,extension*stiffness+separating*damping) : 0;
-        if(tension>breakingLoad || !std::isfinite(distance)) {
+        if(tension>failure || !std::isfinite(distance)) {
             ++snaps;
             disconnect();
             return {};

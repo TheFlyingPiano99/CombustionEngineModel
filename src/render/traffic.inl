@@ -48,6 +48,8 @@ void Scene::updateRoadTraffic(float seconds) {
             input.player={bounds,Vector2Rotate({t.speed,t.sway},t.heading),t.body.mass_kg,i};
         }
     }
+    if(!remoteFlight() && !sailingFrame) for(auto& [id,b]:trailers)
+        input.obstacles.push_back({b.centre.x,b.centre.y,b.centre.z,std::cos(b.heading),std::sin(b.heading),1.5f,1,.54f,0});
     for(const auto& site:crossingSites) if(crossingState(site.id).active()) {
         for(const auto& post:site.posts) {
             const auto p=post.foot;

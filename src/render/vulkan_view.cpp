@@ -683,6 +683,10 @@ struct VulkanView::Impl {
     bool showroom=false,spawnFailed=false;
     garage::Livery order{};
     ui::VehicleBay bay;
+    std::vector<Scene::ParkedTruck> parked;
+    std::optional<Winch::Anchor> shownHook;
+    bool craneNeutral=true,driveNeutral=false;
+    double hitchHintUntil=0;
     bool garageAvailable() const {
         return !mainMenu && !profiling && !freeCamera && !planetMode && !scene.truck.driving &&
                !scene.boat.aboard && anchor==Anchor::engine && !browsing() && !truckDrawing.empty();
@@ -692,6 +696,7 @@ struct VulkanView::Impl {
         if(!showroom) {
             if(!((overlaysVisible && chrome.action() == "bay" && click) || uiInput.pressed[GLFW_KEY_B])) return false;
             showroom=true;
+            bay.customizing=false;
             spawnFailed=false;
             return true;
         }
@@ -700,6 +705,39 @@ struct VulkanView::Impl {
         const auto action = click ? bay.action() : std::string{};
         if(uiInput.pressed[GLFW_KEY_ESCAPE] || uiInput.pressed[GLFW_KEY_B] || action == "cancel") {
             showroom=false;
+            return true;
+        }
+        if(action=="vehicles") {
+            bay.customizing=false;
+            spawnFailed=false;
+            return true;
+        }
+        if(action=="customize") {
+            parked=scene.parkedTrucks();
+            bay.customizing=true;
+            bay.selected=0;
+            bay.trucks.clear();
+            for(auto& row:parked) bay.trucks.push_back(row.label);
+            if(!parked.empty()) bay.mount=parked.front().mount;
+            spawnFailed=false;
+            return true;
+        }
+        if(bay.customizing) {
+            if(parked.empty()) return true;
+            if(parked.front().workshop!=scene.getWorkshopLocationIndex()) {showroom=false;return true;}
+            for(size_t i=0;i<parked.size();++i) if(action=="parked"+std::to_string(i)) {
+                bay.selected=i;
+                bay.mount=parked[i].mount;
+                spawnFailed=false;
+            }
+            for(size_t i=0;i<garage::mountNames.size();++i) if(action=="mount"+std::to_string(i)) {
+                bay.mount=garage::Mount(i);
+                spawnFailed=false;
+            }
+            if(action=="order" || uiInput.pressed[GLFW_KEY_ENTER] || uiInput.pressed[GLFW_KEY_KP_ENTER]) {
+                showroom=spawnFailed=!scene.refit(parked[bay.selected],bay.mount);
+                bay.refitError=scene.refitError;
+            }
             return true;
         }
         for(int i=0;i<int(garage::catalogue.size());++i) if(action == "model"+std::to_string(i)) {
@@ -1637,9 +1675,41 @@ struct VulkanView::Impl {
         }
         const auto& hit=uiInput.pressed;
         const auto& key=uiInput.keys;
-        bool park=scene.atTruckBay() && hud.action() == "dock";
+        if(hit[GLFW_KEY_Z] && scene.toggleCrane()) {
+            driveNeutral=!t.crane.operating;
+            craneNeutral=true;
+            shownHook.reset();
+            selectingLine=false;
+            winding=mouseWinding=0;
+            advanceLiveTruck(seconds,{});
+            return;
+        }
+        if(t.crane.operating) {
+            Car::Controls controls;
+            controls.start=key[GLFW_KEY_P]; controls.stop=hit[GLFW_KEY_K]; controls.lamp=hit[GLFW_KEY_L];
+            Crane::Axes axes{key[GLFW_KEY_D]-key[GLFW_KEY_A],key[GLFW_KEY_W]-key[GLFW_KEY_S],
+                             key[GLFW_KEY_E]-key[GLFW_KEY_Q],key[GLFW_KEY_O]-key[GLFW_KEY_I]};
+            if(!craneNeutral) {
+                controls.crane=axes;
+                if(hit[GLFW_KEY_SPACE]) scene.toggleHook(shownHook);
+            }
+            if(axes==Crane::Axes{} && !key[GLFW_KEY_SPACE]) craneNeutral=false;
+            updateChase(truckCamera,advanceLiveTruck(seconds,controls),t.speed,orbit);
+            return;
+        }
+        if(driveNeutral) {
+            driveNeutral=key[GLFW_KEY_W] || key[GLFW_KEY_S] || key[GLFW_KEY_A] || key[GLFW_KEY_D] ||
+                         key[GLFW_KEY_Q] || key[GLFW_KEY_E] || key[GLFW_KEY_SPACE];
+            if(driveNeutral) {
+                advanceLiveTruck(seconds,{});
+                return;
+            }
+        }
+        if(hit[GLFW_KEY_H] && t.hasPintle())
+            hitchHintUntil=scene.toggleHitch()?0:glfwGetTime()+2.5;
+        bool park=scene.canParkInside() && hud.action() == "dock";
         if(park) uiInput.cursor=MOUSE_CURSOR_POINTING_HAND;
-        if(scene.atTruckBay() && ((click && park) || hit[GLFW_KEY_ENTER] || hit[GLFW_KEY_KP_ENTER])) {
+        if(scene.canParkInside() && ((click && park) || hit[GLFW_KEY_ENTER] || hit[GLFW_KEY_KP_ENTER])) {
             transferTruck(false,gui);
             return;
         }
@@ -1657,7 +1727,7 @@ struct VulkanView::Impl {
         controls.toggleAssist=hit[GLFW_KEY_V];
         controls.range=hit[GLFW_KEY_R]; controls.lamp=hit[GLFW_KEY_L];
         controls.park=hit[GLFW_KEY_SPACE]; controls.refuel=hit[GLFW_KEY_F] && scene.atTruckBay();
-        controls.winch=t.hasWinch() ? winding : 0;
+        controls.winch=t.hasWinch() && t.crane.secured && !t.trailer ? winding : 0;
         if(hit[GLFW_KEY_G]) scene.toggleNearestCrossing();
         const float step=advanceLiveTruck(seconds,controls);
         updateChase(truckCamera,step,t.speed,orbit);
@@ -1675,9 +1745,9 @@ struct VulkanView::Impl {
             gear>0 && gear<t.gearbox.highest && t.rpm>=2600 &&
                 t.roadDrive()->locked
                 ? (t.clutchAssist?"E: SHIFT UP":"SHIFT + E: SHIFT UP") : "";
-        std::snprintf(line,sizeof(line),"%.1f KM/H    %.0f RPM    %s    %s%s%s",t.speed*3.6f,t.rpm,
+        std::snprintf(line,sizeof(line),"%.1f KM/H    %.0f RPM    %s    %s%s%s%s",t.speed*3.6f,t.rpm,
             gearText.c_str(),!t.hasWinch()?"RWD":t.drive.locked?"LOW LOCK":"HIGH",
-            t.parking?"    PARK":t.braking?"    BRAKE":"",t.lights?"    LIGHTS":"");
+            t.parking?"    PARK":t.braking?"    BRAKE":"",t.lights?"    LIGHTS":"",t.trailer?"    HITCHED":"");
         hud.text("speed", line);
         std::snprintf(line,sizeof(line),"FUEL %.1f L    %.1f V    %.0f C    CLUTCH %s %.0f%%%s",
             t.fuel/.72f,t.volts,t.coolant,t.clutchAssist?"AUTO":"MANUAL",100*t.gearbox.clutchEngagement,
@@ -1688,7 +1758,38 @@ struct VulkanView::Impl {
             std::snprintf(line,sizeof(line),"SKIPPED %.2f S",drivingClock.skipped_s);
             hud.text("delay", line);
         }
-        if(t.hasWinch()) drawWinch();
+        auto& c=t.crane;
+        if(c.operating) {
+            shownHook=scene.craneTarget();
+            std::snprintf(line,sizeof(line),"SLEW %.0f   LIFT %.0f   JIB %.2f m   LINE %.2f m   %.0f N   %.1f V",
+                c.slew*RAD2DEG,c.elevation*RAD2DEG,c.extension,c.freeLength(),c.rope.tension,t.volts);
+            hud.text("speed",line);
+            hud.text("engine",c.needsNeutral?"RELEASE CRANE KEYS TO RESET":
+                c.unstable?"UNSTABLE   LOWER LOAD OR RETRACT":c.overload?"OVERLOAD   PAY OUT":
+                c.limited?"LIMIT   CHECK CLEARANCE AND PAYOUT":
+                c.aligned()?"Z   SECURE AND DRIVE":"Z   DRIVE WITH CRANE EXTENDED");
+            hud.text("warning",c.broken?"LINE BROKEN   REFIT AT HANGAR":c.attached()?"SPACE   RELEASE HOOK":
+                shownHook?"SPACE   ATTACH HOOK":"");
+            hud.text("keys","A/D  SLEW    W/S  RAISE/LOWER    Q/E  RETRACT/EXTEND    I/O  HOIST/PAY OUT");
+            hud.text("shortcuts","Z  CRANE MODE    P/K  START/STOP    L  LIGHTS    RIGHT DRAG  ORBIT");
+            return;
+        }
+        if(t.hasPintle() && *scene.hitchError && glfwGetTime()<hitchHintUntil) hud.text("warning",scene.hitchError);
+        else if(scene.hitchCandidate()) hud.text("warning",t.trailer?"H   PARK AND UNHITCH":"H   COUPLE FLATBED");
+        else if(!c.secured) hud.text("warning",t.parking ? "Z   RESUME CRANE    SPACE   RELEASE BRAKE" :
+            c.attached() ? "LOAD ATTACHED    PARK TO OPERATE CRANE" : "CRANE EXTENDED    PARK TO OPERATE CRANE");
+        else if(t.hasPintle() && !t.trailer && !t.winch.connected() && !scene.remoteFlight() && !scene.offshoreFrame()) {
+            const auto pintle=t.anchor(rig::pintle).position;
+            float gap=6;
+            for(const auto& [id,bed]:scene.trailers) if(!bed.tractor)
+                gap=std::min(gap,length(bed.anchor(rig::eye).position-pintle));
+            if(gap<6) {
+                std::snprintf(line,sizeof(line),"HITCH %.0f CM   REVERSE AT %.1f KM/H OR LESS   AUTO AT %.0f CM",
+                              100*gap,3.6f*Scene::autoHitchSpeed,100*Scene::hitchRange);
+                hud.text("warning",line);
+            } else if(t.hasCrane() && t.parking) hud.text("warning","Z   OPERATE CRANE");
+        }
+        if(t.hasWinch() && !t.trailer && c.secured) drawWinch();
         hud.text("keys", t.hasWinch() ? "W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    R  RANGE    SPACE  PARK" :
                                       "W/S  GAS/BRAKE    A/D  STEER    SHIFT  CLUTCH    Q/E  GEAR    SPACE  PARK");
         std::snprintf(line,sizeof(line),"P/K START/STOP   V CLUTCH ASSIST   L LIGHTS   F REFUEL   HOME RECOVER   %s   C FLY",
@@ -1970,6 +2071,10 @@ struct VulkanView::Impl {
             }
             return {};
         }
+        if(mainMenu || freeCamera || browsing() || cameraMotion.moving() || !glfwGetWindowAttrib(window.get(),GLFW_FOCUSED)) {
+            craneNeutral=true;
+            if(pendingDrive) pendingDrive->keys.crane={};
+        }
         if (windowWidth <= 0 || windowHeight <= 0 || !glfwGetWindowAttrib(window.get(), GLFW_FOCUSED)) {
             workshop_ui::Frame scope(consoleCanvas, uiInput);
             winding=mouseWinding=mouseRopeKey=0;
@@ -2170,10 +2275,10 @@ struct VulkanView::Impl {
                 return {};
             }
         }
-        const bool dockVisible=(scene.truck.driving && scene.atTruckBay()) ||
+        const bool dockVisible=(scene.truck.driving && scene.canParkInside() && !scene.truck.crane.operating) ||
                                (scene.boat.aboard && !scene.offshoreFrame() && scene.boat.nearDock());
         if (!freeCamera && (scene.truck.driving || scene.boat.aboard)) updateVehicleHud(dockVisible);
-        const bool winchClick=!freeCamera && cameraReady && ((scene.truck.driving && scene.truck.hasWinch()) || scene.boat.aboard) &&
+        const bool winchClick=!freeCamera && cameraReady && ((scene.truck.driving && scene.truck.hasWinch() && !scene.truck.trailer && scene.truck.crane.secured) || scene.boat.aboard) &&
                               lineInput(mouse,leftClick,leftHeld);
         if(!uiInput.escapeReserved && uiInput.pressed[GLFW_KEY_Y]) {
             if(uiInput.keys[GLFW_KEY_LEFT_SHIFT] || uiInput.keys[GLFW_KEY_RIGHT_SHIFT]) scene.recoverTrain();
@@ -2191,7 +2296,14 @@ struct VulkanView::Impl {
         if(!winchClick && !freeCamera && leftClick && cameraReady && !cameraMotion.moving() &&
            (scene.truck.driving || scene.boat.aboard) && !(dockVisible && hud.action() == "dock")) {
             const auto ray=pointerRay(windowMouse);
-            if(const auto hit=scene.pickOtherVehicle(ray.position,ray.direction)) {
+            const auto hit=scene.pickOtherVehicle(ray.position,ray.direction);
+            if(auto bed=scene.pickTrailer(ray.position,ray.direction);bed && (!hit || bed->distance<hit->distance)) {
+                scene.hitchError=scene.truck.trailer==bed->id?"PARK ON LEVEL GROUND AND PRESS H TO UNHITCH":
+                    "ALIGN THE PINTLE WITH THE RING, PARK AND PRESS H";
+                hitchHintUntil=glfwGetTime()+2.5;
+                return {};
+            }
+            if(hit) {
                 scene.takeControl(hit->target,hit->truckId);
                 glideToSelection(gui,hit->distance);
                 applyCursor();
@@ -2616,7 +2728,9 @@ struct VulkanView::Impl {
         if(scene.deliveries && !mainMenu) {
             workshop_ui::Frame scope(chromeCanvas,uiInput);
             contracts.wallet(*scene.deliveries,carousel.open,chromeWidth,chromeHeight);
-            if(scene.bedFull && !browsing()) inventory::Contracts::label("Truck bed full. Clear a space for the crate.",
+            if(scene.bedMissing && !browsing()) inventory::Contracts::label("Fit a wooden truck bed to collect this parcel.",
+                30,chromeHeight*.3f,21,chromeWidth-60,WHITE);
+            else if(scene.bedFull && !browsing()) inventory::Contracts::label("Truck bed full. Clear a space for the crate.",
                 30,chromeHeight*.3f,21,chromeWidth-60,WHITE);
         }
     }
@@ -2746,7 +2860,7 @@ struct VulkanView::Impl {
                     drawBoatHud();
                     drawWinch();
                 }
-                updateVehicleHud(scene.truck.driving ? scene.atTruckBay() : !scene.offshoreFrame() && scene.boat.nearDock());
+                updateVehicleHud(scene.truck.driving ? scene.canParkInside() && !scene.truck.crane.operating : !scene.offshoreFrame() && scene.boat.nearDock());
                 hud.render();
                 if(clientVisit.speaker && dialogue.active() && overlaysVisible)
                     dialoguePanel.draw(dialogue,chromeWidth,chromeHeight,chromeMouse(),false,clientVisit.speaker->face,clientVisit.speaker->woman);

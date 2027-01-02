@@ -2187,6 +2187,7 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
     boatStart = boatEnd = 0;
     truckEnd=0;
     truckDraws.clear();
+    trailerDraws.clear();
     boatDraws.clear();
     truckGlass.clear();
     lighting.vehicles.clear();
@@ -2320,8 +2321,9 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
     boatEnd = vertices.size();
     buildMoorings(vertices);
     mark(&BuildTimes::boats);
+    if(renderWorkshop && trailers.empty()) prepareYard();
     buildTrucks(vertices);
-    if(deliveries && !deliveries->disabled) drawCargo(vertices);
+    if(!crates.empty() || (deliveries && !deliveries->disabled)) drawCargo(vertices);
     mark(&BuildTimes::trucks);
     buildTraffic();
     mark(&BuildTimes::traffic);
@@ -2336,10 +2338,15 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
         boatStart=vertices.size();
         boatEnd+=boatStart;
         truckEnd+=boatStart;
-        for(auto* draws:{&boatDraws,&truckDraws}) for(auto& d:*draws) {
-            d.first+=boatStart;
-            d.end+=boatStart;
-        }
+        const auto relocate=[&](auto& draws) {
+            for(auto& d:draws) {
+                d.first+=boatStart;
+                d.end+=boatStart;
+            }
+        };
+        relocate(boatDraws);
+        relocate(truckDraws);
+        relocate(trailerDraws);
         vertices.insert(vertices.end(),standVertices.begin(),standVertices.end());
     }
     mark(&BuildTimes::machinery);
@@ -3192,7 +3199,11 @@ void Scene::carryTruck(float before) {
     const float dz=(groundHeight(p,nullptr)-before)/unitsPerMeter;
     // A receding surface cannot pull on the tires. Gravity handles
     // loss of support, regardless of how far the new ground is below.
-    if(dz>0 && std::isfinite(dz)) truck.translateGround(dz);
+    if(dz>0 && std::isfinite(dz)) {
+        truck.translateGround(dz);
+        truck.crane.translate({0,0,dz});
+        if(truck.trailer) trailers.at(truck.trailer).translate({0,0,dz});
+    }
 }
 
 namespace {
@@ -5540,7 +5551,7 @@ void Scene::advanceLaunch(float seconds,Launch::Controls controls) {
     if(!boat.aboard && !boat.tow && !boat.adrift) return;
     if(boat.aboard && !boat.tow && !boat.rig.winch.connected() &&
        !boat.rig.anchor.deployed() && !boat.rig.mooring.deployed()) recenterLaunch();
-    if(crates.empty()) return advancePair({Kind::boat,activeLaunch},seconds,{},controls);
+    if(!yardCargoActive()) return advancePair({Kind::boat,activeLaunch},seconds,{},controls);
     for(float left=std::min(seconds,.065f);left>0;) {
         const float h=std::min(left,.008f);
         advancePair({Kind::boat,activeLaunch},h,{},controls);
@@ -6468,9 +6479,14 @@ void Scene::teleportWorkshop(std::size_t index, const std::filesystem::path& sto
         }
     }
     // A bad destination drawing must leave the current vehicle and stand intact.
-    if(deliveries && current!=index) {
-        for(auto& [id,body]:crates) releaseCrate(id);
-        crates.clear();
+    if(current!=index) {
+        // Keep practice loads and their live fittings with the parked fleet.
+        // Mission cargo is restored separately from geographic checkpoints.
+        std::erase_if(crates,[&](const auto& entry) {
+            if(entry.first>=practiceFirst) return false;
+            releaseCrate(entry.first);
+            return true;
+        });
         previousDecks.clear();
         stationary.clear();
         directions.clear();
@@ -6486,7 +6502,10 @@ void Scene::teleportWorkshop(std::size_t index, const std::filesystem::path& sto
         std::swap(launches,next->launches);
         std::swap(activeLaunch,next->activeLaunch);
         std::swap(fleet,next->fleet);
+        std::swap(trailers,next->trailers);
+        crates.swap(next->practice);
         truckDraws.clear();
+        trailerDraws.clear();
         boatDraws.clear();
         fleet[0].mesh.clear();
         std::swap(sailingFrame,next->sailingFrame);
@@ -7431,6 +7450,7 @@ void Scene::buildLamp(std::vector<SceneVertex>& mesh, const SceneState<float>& s
 }
 
 #include "render/fishing_gear.inl"
+#include <random>
 #include "car/car.inl"
 void Scene::Lighting::addVehicle(VehicleLights rig) {
     if(rig.count) (rig.shadowStrength>0 ? vehicles : unshadowed).push_back(rig);
@@ -7440,6 +7460,7 @@ void Scene::Lighting::addVehicle(VehicleLights rig) {
 #include "render/grass.inl"
 #include "render/fishing_boat.inl"
 #include "render/truck_fleet.inl"
+#include "render/equipment.inl"
 #include "render/traffic.inl"
 #include "render/trains.inl"
 #include "render/delivery.inl"

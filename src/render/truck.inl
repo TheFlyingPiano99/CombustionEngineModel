@@ -126,7 +126,7 @@ Car::WaterEnvironment Scene::truckWater() {
 
 void Scene::advanceTruck(float seconds,Car::Controls keys) {
     if(!truck.driving || !truckInFrame() || !vehicleGroundReady(activeTruck)) return;
-    if(crates.empty()) return advanceTraffic(seconds,observer,true,keys);
+    if(!yardCargoActive()) return advanceTraffic(seconds,observer,true,keys);
     for(float left=std::min(seconds,.065f);left>0;) {
         const float h=std::min(left,.008f);
         advanceTraffic(h,observer,true,keys);
@@ -151,6 +151,8 @@ void Scene::stepTruck(size_t id,float seconds,Car::Controls keys) {
             if(t.water) t.water->translate(dx,dy);
             if(t.parkedClearance) t.translateGround(surface(t.x,t.y).height+*t.parkedClearance-t.body.z);
             t.winch.translate({dx,dy,t.body.z-beforeZ});
+            t.crane.translate({dx,dy,t.body.z-beforeZ});
+            if(t.trailer) trailers.at(t.trailer).translate({dx,dy,t.body.z-beforeZ});
         }
     }
     refreshBarriers({t.x,t.y},false);
@@ -159,16 +161,45 @@ void Scene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     const float before=t.time;
     const auto target=t.winch.target;
     Car::Tow tow;
-    const bool paired=Winch::vehicle(target.kind);
-    const bool moving=paired || target.kind==Kind::crate;
+    const bool moving=Winch::vehicle(target.kind) || target.kind==Kind::crate || target.kind==Kind::trailer;
     if(moving) tow.end=winchEndpoint(target);
-    t.advance(seconds,keys,surface,air,&water,barriers,nearRouteRail({t.x,t.y}),moving ? &tow : nullptr);
-    if(target.kind==Kind::crate && crates.contains(target.id)) {
-        auto& body=crates.at(target.id);
-        body.push(body.motion.q*target.point,tow.impulse);
+    if(id==activeTruck && !t.trailer && t.speed<0 && !trailers.empty()) {
+        if(auto candidate=hitchCandidate(true)) coupleTrailer(candidate);
     }
+    auto* trailer=t.trailer?&trailers.at(t.trailer):nullptr;
+    auto& hoist=t.crane;
+    hoist.impulse={};
+    if(!hoist.secured) {
+        hoist.obstacle=-1e6f;
+        // Limit a loose hook on the actual sprung support. A crate remains
+        // a separate dynamic body even on the driver's own trailer.
+        for(auto& d:cargoDecks()) {
+            auto h=d.frame.q.conjugate()*(hoist.hook.position-d.frame.p);
+            if(std::hypot(h.x,h.y)>4) continue;
+            for(auto& box:d.boxes) {
+                auto p=h-box.centre;
+                if(std::abs(p.x)>box.half.x || std::abs(p.y)>box.half.y || p.z<-box.half.z) continue;
+                h.z=box.centre.z+box.half.z;
+                hoist.obstacle=std::max(hoist.obstacle,(d.frame.p+d.frame.q*h).z);
+            }
+        }
+        auto h=linearalgebra::rotateZ(-t.heading)*(hoist.hook.position-t.anchor({}).position);
+        if(h.x>-3.24f && h.x<0 && std::abs(h.y)<1.02f)
+            hoist.obstacle=std::max(hoist.obstacle,t.body.z+1.15f);
+        if(trailer && h.x<-3.24f && h.x>-4.68f && std::abs(h.y)<.56f)
+            hoist.obstacle=std::max(hoist.obstacle,t.body.z+.7f);
+    }
+    const auto lift=hoist.target;
+    if(hoist.attached()) hoist.fitting=winchEndpoint(lift);
+    const auto prior=barriers.size();
+    for(auto& [key,bed]:trailers) if(key!=t.trailer && !remoteFlight() && !sailingFrame)
+        barriers.push_back({bed.centre.x,bed.centre.y,bed.centre.z,std::cos(bed.heading),std::sin(bed.heading),1.5f,1,.52f,0});
+    t.advance(seconds,keys,surface,air,&water,barriers,nearRouteRail({t.x,t.y}),moving ? &tow : nullptr,trailer);
+    barriers.resize(prior);
+    if(trailer) trailerContact(*trailer);
+    applyLineImpulse(lift,hoist.impulse,seconds,&hoist);
+    applyLineImpulse(target,tow.impulse,tow.elapsed);
     waterSpray[1].collect(t.splashes);
-    if(paired && tow.elapsed>0 && inbound(target)) inbound(target)->worldForce=tow.impulse*(1/tow.elapsed);
     if(target.kind!=Kind::none) finishLine(t.winch,target);
     if(!t.driving) rememberParkedTruck(id);
     shakeTree(t.vegetationImpact);
@@ -183,6 +214,7 @@ void Scene::rememberParkedTruck(size_t id) {
 }
 
 #include "render/winch_drum.inl"
+#include "render/equipment_draw.inl"
 
 static Vector3 lensTint(Car::Lamp kind) {
     if(kind==Car::Lamp::head) return {1,.81f,.49f};
@@ -311,6 +343,12 @@ void Scene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) {
     };
     const size_t start=mesh.size();
     model.append(mesh,"Body");
+    if(t.hasPintle()) {
+        model.append(mesh,"Pintle");
+        model.append(mesh,"PintleLatch",{-3.255f,0,.563f},MatrixRotateY(t.trailer?0.f:.83f));
+    }
+    if(t.hasBed()) model.append(mesh,"Bed");
+    if(t.hasCrane()) drawCrane(mesh,t,attitude);
     for(size_t j=start;j<mesh.size();++j) applyPaint(mesh[j]);
     vehicleControls(mesh,t,model);
     panes=model.require("Glass");
@@ -361,11 +399,17 @@ void Scene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) {
         }
     }
     model.append(mesh,"Exhaust");
+    const auto& downpipe=model.require("Downpipe");
+    std::array<Vector3,2> displacement;
     for(int i=0;i<2;++i) {
         const auto port=t.collectors[i];
         const auto from=motor({port[0],port[1],port[2]});
-        const auto rim=tailpipeRim(t.hasWinch(),t.exhaustX(),i);
-        stretch(mesh,model.require("Downpipe"),from,exhaustJoint(t.hasWinch(),rim));
+        if(t.hasWinch()) displacement[i]=Vector3Subtract(from,collectorSeats[i]);
+        else stretch(mesh,downpipe,from,exhaustJoint(false,tailpipeRim(false,t.exhaustX(),i)));
+    }
+    if(t.hasWinch()) for(auto v:downpipe) {
+        flexDownpipe(v,displacement.at(v.part));
+        mesh.push_back(v);
     }
     place(start,attitude,{t.x,t.y,b.z});
 

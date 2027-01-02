@@ -64,7 +64,7 @@ std::vector<delivery::Deck> Scene::cargoDecks(bool presentation) const {
     for(size_t id=0;id<fleet.size();++id) {
         auto p=truckLocal(id);
         auto& t=truckAt(id);
-        if(!p || !t.hasWinch()) continue;
+        if(!p || !t.hasBed()) continue;
         auto a=t.anchor({});
         a.position.x=p->x; a.position.y=p->y;
         auto turn=rotateZ(t.heading);
@@ -79,6 +79,9 @@ std::vector<delivery::Deck> Scene::cargoDecks(bool presentation) const {
         result.push_back({carrierId(true,id),{a.position,a.velocity,turn*Vec3{b.rollRate,-b.pitchRate,b.yaw},
             turn*rotateY(-b.pitch)*rotateX(b.roll)},delivery::launchDeck(),{},{},true});
     }
+    for(auto& [id,bed]:trailers) if((!remoteFlight() && !sailingFrame) ||
+            (bed.tractor && *bed.tractor==activeTruck && truckInFrame()))
+        result.push_back({id,bed.frame(),Flatbed::boards});
     if(trainWorker) {
         if(presentation) {
             if(auto frame=trainWorker->frame(railRevision))
@@ -94,7 +97,11 @@ void Scene::releaseCrate(delivery::Id id) {
         auto& target=drumFor(owner).target;
         if(target.kind==Kind::crate && target.id==id) releaseLine(owner);
     };
-    for(size_t i=0;i<fleet.size();++i) release({Kind::truck,i});
+    for(size_t i=0;i<fleet.size();++i) {
+        auto& crane=truckAt(i).crane;
+        if(crane.target.kind==Kind::crate && crane.target.id==id) crane.release();
+        release({Kind::truck,i});
+    }
     for(size_t i=0;i<launches.size();++i) release({Kind::boat,i});
 }
 
@@ -108,19 +115,30 @@ void Scene::handovers(float seconds,const delivery::District& district) {
         auto at=Vector3Scale(boat.aboard?boatPosition():truckPosition(),1.f/unitsPerMeter);
         return length(p-delivery::Vec3{at.x,at.y,at.z})<4500;
     };
-    bedFull=false;
+    bedFull=bedMissing=false;
+    const auto collecting=truck.hasBed()?occupiedCarrier():0;
+    if(pickupTruck!=collecting) {
+        stationary.clear();
+        pickupTruck=collecting;
+    }
     std::erase_if(stationary,[&](auto& entry){
         return std::ranges::none_of(ids,[&](auto id){return s.jobs.at(id).attempt==entry.first;});
     });
     std::erase_if(crates,[&](auto& pair) {
+        if(pair.first>=practiceFirst) return false;
         for(auto id:ids) if(s.jobs.at(id).crate==pair.first) {
+            if(rigWaiting(truck,pair.first,pair.second)) return false;
             auto p=district.local(s.jobs.at(id).cargo.site);
             if(nearby(p) && length(p-pair.second.motion.p)<10 && mappedCoverage(p.x,p.y)) return false;
         }
         releaseCrate(pair.first);
         return true;
     });
-    if(ids.empty()) {previousDecks.clear();return;}
+    if(ids.empty()) {
+        checkpoint=0;
+        if(crates.empty()) previousDecks.clear();
+        return;
+    }
     auto decks=cargoDecks();
     for(auto id:ids) {
         auto& o=s.jobs.at(id);
@@ -131,6 +149,14 @@ void Scene::handovers(float seconds,const delivery::District& district) {
         if(o.crate) {
             auto& saved=o.cargo;
             if(!crates.contains(o.crate)) {
+                if(delivery::trailer(saved.carrier)) {
+                    auto carrier=std::ranges::find(decks,saved.carrier,&delivery::Deck::id);
+                    if(carrier!=decks.end())
+                        saved.site=district.geographic(carrier->frame.world({saved.local}).p);
+                    else if(trailers.contains(saved.carrier) || std::ranges::any_of(berths,[&](auto& berth){
+                        return berth && berth->trailers.contains(saved.carrier);
+                    })) continue;
+                }
                 if(delivery::wagon(saved.carrier)) {
                     // A missing model or stale receipt is not a rejected binding.
                     auto state=trainWorker?trainWorker->control():nullptr;
@@ -165,7 +191,7 @@ void Scene::handovers(float seconds,const delivery::District& district) {
             }
             auto& b=crates.at(o.crate);
             auto ex=b.motion.q*delivery::Vec3{1,0,0};
-            bool ready=b.grounded && length(b.motion.v)<.1f && length(b.motion.w)<.15f &&
+            bool ready=!rigWaiting(truck,o.crate,b) && b.grounded && length(b.motion.v)<.1f && length(b.motion.w)<.15f &&
                 delivery::inside(site,stop.heading,b.motion.p,.6f,.6f,std::atan2(ex.y,ex.x));
             elapsed=ready?elapsed+delta:0;
             if(elapsed>=.5f && !store.busy()) {
@@ -179,9 +205,10 @@ void Scene::handovers(float seconds,const delivery::District& district) {
                 delivery::inside(site,stop.heading,{truck.x+truck.spec().centre*std::cos(truck.heading),
                     truck.y+truck.spec().centre*std::sin(truck.heading),truck.body.z},
                     truck.spec().length,truck.spec().width,truck.heading);
-            elapsed=parked?elapsed+delta:0;
+            if(parked && !truck.hasBed()) bedMissing=true;
+            elapsed=parked && truck.hasBed()?elapsed+delta:0;
             if(elapsed<.5f || store.busy()) continue;
-            for(auto& d:decks) if(d.id==occupiedCarrier()) {
+            for(auto& d:decks) if(d.id==collecting && d.id==occupiedCarrier() && truck.hasBed()) {
                 for(float x:{-1.75f,-1.03f,-2.47f}) for(float y:{0.f,-.66f,.66f}) {
                     delivery::Vec3 local{x,y,1.419f};
                     auto pose=d.frame.world({local});
@@ -198,24 +225,37 @@ void Scene::handovers(float seconds,const delivery::District& district) {
             }
         }
     }
-    if(crates.empty()) checkpoint=0;
+    if(crates.empty() || crates.begin()->first>=practiceFirst) checkpoint=0;
     else checkpoint+=seconds;
-    if(checkpoint>5 && !crates.empty() && !store.busy()) {
+    if(checkpoint>5 && !store.busy()) {
         checkpoint=0;
         store.commit(s);
     }
 }
 
+bool Scene::yardCargoActive() const {
+    // Distant stationary practice boxes must not force a short simulation
+    // clock on a driver across town. Keep supported and hooked loads awake.
+    for(const auto& [id,b]:crates) {
+        if(id<practiceFirst) return true;
+        if(remoteFlight() || sailingFrame) continue;
+        const auto p=b.motion.p;
+        if(b.support || !b.grounded || (truck.driving && std::hypot(p.x-truck.x,p.y-truck.y)<35) ||
+           std::hypot(p.x-observer.x/unitsPerMeter,p.y-observer.y/unitsPerMeter)<60) return true;
+    }
+    return false;
+}
+
 void Scene::stepCargo(float seconds) {
-    if(!deliveries || crates.empty() || !(seconds>0)) return;
-    auto district=deliveryDistrict();
+    if(!(seconds>0) || !yardCargoActive()) return;
     auto decks=cargoDecks();
     // A window can be withdrawn between the input and presentation steps.
     // Leave the last geographic checkpoint intact until coverage returns.
     std::erase_if(crates,[&](auto& entry) {
+        if(entry.first>=practiceFirst || rigWaiting(truck,entry.first,entry.second)) return false;
         auto p=entry.second.motion.p;
         auto support=entry.second.support;
-        bool hidden=delivery::wagon(support) && std::ranges::find(decks,support,&delivery::Deck::id)==decks.end();
+        bool hidden=(delivery::wagon(support) || delivery::trailer(support)) && std::ranges::find(decks,support,&delivery::Deck::id)==decks.end();
         if(!hidden && mappedCoverage(p.x,p.y)) return false;
         releaseCrate(entry.first);
         return true;
@@ -238,6 +278,8 @@ void Scene::stepCargo(float seconds) {
     std::map<delivery::Id,delivery::Surface> surfaces;
     float speed=1;
     for(auto& [id,b]:crates) {
+        if(id>=practiceFirst && (remoteFlight() || sailingFrame)) continue;
+        if(rigWaiting(truck,id,b)) continue;
         auto p=b.motion.p;
         auto g=truckSurface(p.x,p.y,p.z);
         auto& surface=surfaces[id];
@@ -255,6 +297,7 @@ void Scene::stepCargo(float seconds) {
         for(size_t i=0;i<decks.size();++i)
             decks[i].frame=delivery::interpolate(initial[i],next[i].frame,float(k)/steps);
         for(auto it=crates.begin();it!=crates.end();++it) {
+            if(!surfaces.contains(it->first)) continue;
             auto& b=it->second;
             // Keep the loaded body close to the origin throughout the solve.
             // Reconstruct relative displacement independently of map precision.
@@ -276,12 +319,18 @@ void Scene::stepCargo(float seconds) {
         }
         for(auto it=crates.begin();it!=crates.end();++it)
             for(auto other=std::next(it);other!=crates.end();++other)
-                it->second.collide(other->second);
-        if(crates.size()>1) for(auto& [id,b]:crates) if(b.support)
+                if(surfaces.contains(it->first) && surfaces.contains(other->first))
+                    it->second.collide(other->second);
+        if(crates.size()>1) for(auto& [id,b]:crates) if(b.support && surfaces.contains(id))
             for(auto& d:decks) if(b.support==d.id) b.relative=d.frame.local(b.motion);
     }
     for(auto& d:decks) {
         if(delivery::wagon(d.id)) continue; // Railway worker consumes payload mass on its next tick.
+        if(delivery::trailer(d.id)) {
+            auto& bed=trailers.at(d.id);
+            bed.impulse(d.impulse,d.moment-cross(d.frame.q*Flatbed::cg,d.impulse));
+            continue;
+        }
         auto index=size_t(d.id&((delivery::Id(1)<<47)-1));
         auto apply=[&](auto& vehicle,auto& body,auto& vertical,float mass,delivery::Vec3 inertia,delivery::Vec3 centre) {
             if(mass<=0 || std::min({inertia.x,inertia.y,inertia.z})<=0) return;
@@ -303,37 +352,86 @@ void Scene::stepCargo(float seconds) {
             apply(t,t.body,t.body.vz,t.body.mass_kg,t.body.inertia,t.body.cg);
         }
     }
+    if(!deliveries || deliveries->disabled || crates.begin()->first>=practiceFirst) return;
+    auto district=deliveryDistrict();
     for(auto& [id,o]:deliveries->state.jobs) if(o.crate && crates.contains(o.crate)) {
         auto& b=crates.at(o.crate);
         o.cargo={district.geographic(b.motion.p),b.support,b.relative.p,b.support?b.relative.q:b.motion.q};
     }
 }
 
+// One quad per four letters. Keep the stamp clear of the recovery bars
+// and just outside the diagonal braces, even on a tilted or carried load.
+static void stampCargo(Mesh& mesh,const delivery::Motion& m,const delivery::Resident& to) {
+    using linearalgebra::Vec3;
+    const auto name=to.name();
+    const auto& home=to.home;
+    const std::string_view lines[]={name,home.street,home.district,home.city};
+    float top=.12f;
+    for(auto line:lines) {
+        std::vector<unsigned> words;
+        for(size_t i=0;i<line.size();) {
+            unsigned word=0;
+            for(int j=0;j<4 && i<line.size();++j) word|=traffic::nextGlyph(line,i)<<(6*j);
+            words.push_back(word);
+        }
+        words.resize(std::max(size_t(4),words.size()));
+        const float width=.44f/float(words.size());
+        for(Vec3 n:{Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,1,0},Vec3{0,-1,0}}) {
+            const Vec3 right{-n.y,n.x,0},normal=m.q*n;
+            const auto origin=n*(n.x==0 ? .302f : .287f);
+            float left=-.22f;
+            for(auto word:words) {
+                auto corner=[&](float x,float z) {
+                    auto p=m.p+m.q*(origin+right*(left+x*width)+Vec3{0,0,top+(z-1)*.06f});
+                    mesh.push_back({meters(p.x,p.y,p.z),{normal.x,normal.y,normal.z},
+                                    {2*x-1,1.6f*z-.7f,0,-6.75f},word});
+                };
+                corner(0,0);corner(1,0);corner(1,1);
+                corner(0,0);corner(1,1);corner(0,1);
+                left+=width;
+            }
+        }
+        top-=.06f;
+    }
+}
+
 void Scene::drawCargo(Mesh& mesh) {
-    const auto& s=deliveries->state;
-    const auto d=deliveryDistrict();
-    for(auto& [id,o]:s.jobs) if(o.attempt) {
-        const auto& stop=s.client(o).home;
-        auto p=d.local(stop.site);
-        if(length(p)>750) continue;
-        const auto color=o.crate?Vector4{1,.37f,.14f,.22f}:Vector4{.12f,.93f,.62f,.22f};
-        auto point=[&](float x,float y) {
-            auto v=Vector2Rotate({x,y},stop.heading);
-            auto z=truckSurface(p.x+v.x,p.y+v.y,p.z+1).height;
-            return meters(p.x+v.x,p.y+v.y,z+.04f);
-        };
-        for(int i=0;i<9;++i) {
-            float x=i-4.5f;
-            quad(truckGlass,point(x,-2),point(x+1,-2),point(x+1,2),point(x,2),color);
+    if(deliveries && !deliveries->disabled) {
+        const auto& s=deliveries->state;
+        const auto d=deliveryDistrict();
+        for(auto& [id,o]:s.jobs) if(o.attempt) {
+            const auto& stop=s.client(o).home;
+            auto p=d.local(stop.site);
+            if(length(p)>750) continue;
+            const auto color=o.crate?Vector4{1,.37f,.14f,.22f}:Vector4{.12f,.93f,.62f,.22f};
+            auto point=[&](float x,float y) {
+                auto v=Vector2Rotate({x,y},stop.heading);
+                auto z=truckSurface(p.x+v.x,p.y+v.y,p.z+1).height;
+                return meters(p.x+v.x,p.y+v.y,z+.04f);
+            };
+            for(int i=0;i<9;++i) {
+                float x=i-4.5f;
+                quad(truckGlass,point(x,-2),point(x+1,-2),point(x+1,2),point(x,2),color);
+            }
         }
     }
     if(crates.empty()) return;
     auto frames=cargoDecks(true);
     for(auto& [id,b]:crates) {
+        if(id>=practiceFirst && (remoteFlight() || sailingFrame)) continue;
         static const auto& model=fbx::asset("delivery-crate");
         auto m=b.motion;
         if(b.support) for(auto& deck:frames)
             if(deck.id==b.support) m=deck.frame.world(b.relative);
+        if(!truckInMeshRange(observer,meters(m.p.x,m.p.y,m.p.z))) continue;
+        if(id<practiceFirst && deliveries && !deliveries->disabled) {
+            const auto& state=deliveries->state;
+            for(const auto& [job,o]:state.jobs) if(o.crate==id) {
+                stampCargo(mesh,m,state.client(o));
+                break;
+            }
+        }
         auto q=m.q;
         auto pose=QuaternionToMatrix({q.x,q.y,q.z,q.w});
         for(auto part:{"Slats","Frame","Iron","Eyes"}) for(auto v:model.require(part)) {

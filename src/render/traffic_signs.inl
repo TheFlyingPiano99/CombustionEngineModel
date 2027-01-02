@@ -18,16 +18,20 @@ inline unsigned glyph(unsigned cp) {
     return i==lower.npos ? 0u : unsigned(i)+40;
 }
 
+inline unsigned nextGlyph(std::string_view text,size_t& i) {
+    unsigned cp=static_cast<unsigned char>(text[i++]);
+    if(cp>=128) {
+        int more=cp<224 ? 1 : cp<240 ? 2 : 3;
+        cp&=127u>>(more+1);
+        while(more-- && i<text.size()) cp=cp*64+(text[i++]&63);
+    }
+    return glyph(cp);
+}
+
 inline Vector4 payload(Sign::Kind kind,std::string_view text) {
     unsigned words[4]{},n=0;
     for(size_t i=0;i<text.size() && n<16;) {
-        unsigned cp=static_cast<unsigned char>(text[i++]);
-        if(cp>=128) {
-            int more=cp<224 ? 1 : cp<240 ? 2 : 3;
-            cp&=127u>>(more+1);
-            while(more-- && i<text.size()) cp=cp*64+(text[i++]&63);
-        }
-        words[n/4]|=glyph(cp)<<(6*(n%4));
+        words[n/4]|=nextGlyph(text,i)<<(6*(n%4));
         ++n;
     }
     if(!text.empty() && !(words[0]|words[1]|words[2]|words[3])) return {}; // unsupported script

@@ -170,6 +170,11 @@ void Scene::advanceCrossings(float dt) {
             occupied|=std::abs(dy*c-dx*s+hingeOffset)<half+.16f &&
                       std::abs(dx*c+dy*s-.5f*p.length)<.5f*p.length+3.4f;
         }
+        if(gate.requested && !gate.closed()) for(auto& [id,b]:trailers) for(auto& p:site->posts) {
+            const float dx=b.centre.x-p.foot.x,dy=b.centre.y-p.foot.y,c=std::cos(p.yaw),s=std::sin(p.yaw);
+            occupied|=std::abs(dy*c-dx*s+hingeOffset)<2.1f &&
+                std::abs(dx*c+dy*s-.5f*p.length)<.5f*p.length+2.1f;
+        }
         gate.advance(dt,occupied);
         if(before!=gate.travel) {
             barrierCenter.reset();

@@ -95,6 +95,7 @@ void Car::install(engine_document::Document doc,garage::Livery finish,Timing tim
             doc.layout.wires.push_back({junction,bulb.device,
                 {origin,{-.51f,.31f,.18f},{socket[0],.31f,-.14f},socket},area,pin,pin});
     }
+    crane={};
     winch={};
     if(hasWinch()) {
         winch.device=devices.size();
@@ -110,7 +111,7 @@ void Car::install(engine_document::Document doc,garage::Livery finish,Timing tim
     diesel=doc.diesel.has_value();
     body.tankCapacity_kg=assembly.getFuelTankCapacity_kg();
     body.hasDrum=hasWinch();
-    body.dry=hasWinch() ? truck_structure::structure(base,pipeEnd) : vehicle_mass::Parts{};
+    body.dry=hasWinch() ? truck_structure::structure(base,pipeEnd,false) : vehicle_mass::Parts{};
     body.tank=truck_structure::tank;
     vehicle_mass::attach(body.dry,vehicle_mass::engine(*assembly.getBlockMassProperties(),
                          *motorLayout,doc.design.pistonMass_kg),{motorX(),0,motorZ()});
@@ -121,12 +122,40 @@ void Car::install(engine_document::Document doc,garage::Livery finish,Timing tim
         vehicle_mass::box(body.dry,.36f*rest,{-.18f*base,0,.73f},{.86f*base,.87f*car.width,car.height-.54f});
         vehicle_mass::box(body.dry,.14f*rest,{-.4f*base,0,.52f},{.44f*base,.8f*car.width,.4f});
     }
+    // Reserve terminals on the live bus after weighing the permanent
+    // assembly. The removable crane mass includes its harness and relays.
+    if(hasWinch()) {
+        for(size_t i=0;i<4;i++) {
+            auto& device=crane.devices[i];
+            device=devices.size();
+            LayoutPoint<float> socket{-1.66f-engineX,.12f*float(i)-.18f,.92f-engineZ};
+            devices.push_back({ElectricDeviceRole::accessoryLoad,socket,{.02f,.02f,.02f}});
+            for(auto pin:{DevicePin::a,DevicePin::b})
+                doc.layout.wires.push_back({junction,device,
+                    {origin,{-.51f,.31f,-.19f},{socket[0],.31f,-.19f},socket},35e-6f,pin,pin});
+        }
+    }
+    body.permanent=body.dry;
     engine.reset(new cycle::PredictiveDrive(std::move(doc),*assembly.getBlockMassProperties(),
                                                timing==Timing::interactive,assembly.getCycleGeometry()));
     fuel=float(engine->state().tank_kg());
     battery=engine->circuit().getStatus().batteryCharge;
+    fit(finish.mount);
     settle(0);
     park();
+}
+
+void Car::fit(garage::Mount mount) {
+    if(!hasWinch()) return;
+    if(engine) for(auto device:crane.devices) engine->circuit().setAccessoryMotor(device,Crane::resistance,0,false);
+    crane.reset();
+    livery.mount=mount;
+    body.equipment=hasBed()?truck_structure::structure(0,0,true,false):vehicle_mass::Parts{};
+    if(hasCrane()) body.equipment=crane.mass();
+    body.load(fuel,driving,winch.paid);
+    body.weigh(axles,spec().wheelbase);
+    coasting=true;
+    quietSeconds=0;
 }
 
 Winch::End Car::anchor(Vec3 point) const {
@@ -195,6 +224,8 @@ void Car::park() {
 }
 
 void Car::leave() {
+    crane.operating=false;
+    if(engine && hasCrane()) crane.contacts(engine->circuit(),{});
     // Release the pedals, not the gear lever, transfer case or handbrake.
     // A push can back-drive this engine even after the driver gets out.
     coasting=true;
@@ -363,9 +394,16 @@ Car::ContactFrame Car::prepareContacts(const Surface& surface,const WaterEnviron
 }
 
 void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
-                  const WaterEnvironment* environment,std::span<const Barrier> barriers,bool fineContact,Tow* tow) {
+                  const WaterEnvironment* environment,std::span<const Barrier> barriers,bool fineContact,Tow* tow,Flatbed* flatbed) {
     vegetationImpact={};
     if(!engine || (!driving && !coasting) || !(dt>0)) return;
+    if(crane.operating) {
+        parking=true;
+        k.park=k.range=k.toggleAssist=false;
+        k.throttle=k.steer=0;
+        k.winch=k.shift=0;
+    }
+    if(flatbed || !crane.secured) k.winch=0;
     if(driving) {
         if(k.start && !drowned) ignition=true;
         if(k.stop) ignition=false;
@@ -407,6 +445,20 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
         circuit.setLoadSwitch(ElectricDeviceRole::coolantPump,ignition && coolant>95);
     }
     switchLamps(driving && k.brake>0);
+    if(hasCrane()) {
+        crane.unstable=std::abs(body.roll)>.23f || std::abs(body.pitch)>.28f;
+        body.equipment=crane.mass();
+        if(!crane.secured) {
+            auto p=crane.hook.position;
+            crane.ground=surface(p.x,p.y).height;
+            const auto local=linearalgebra::rotateZ(-heading)*(p-anchor({}).position);
+            auto allowed=crane.clearPath(k.crane,local,flatbed!=nullptr);
+            crane.obstructed=allowed!=k.crane;
+            k.crane=allowed;
+            crane.rope.sampleGround(dt,anchor(crane.tip()).position,p+Vec3{0,0,rig::block},surface,false);
+        }
+    }
+    if(flatbed) flatbed->probe(surface);
     body.load(float(engine->state().tank_kg()),driving,winch.paid);
     body.weigh(axles,spec().wheelbase);
     auto frame=prepareContacts(surface,environment);
@@ -468,7 +520,15 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
                     engine->circuit().setAccessoryMotor(winch.device,Winch::armature,winch.backEmf(cmd),cmd!=0);
                 }
             }
+            if(hasCrane()) {
+                crane.contacts(engine->circuit(),k.crane);
+                auto head=anchor(crane.tip());
+                head.velocity+=linearalgebra::rotateZ(heading)*(tilt()*crane.tipRate);
+                crane.swing(step_s,head);
+            }
+            hitchForce=flatbed?flatbed->advance(step_s,anchor(rig::pintle),heading,braking):Vec3{};
             step(step_s,k,frame,Winch::fairlead,pull.source);
+            if(hasCrane()) crane.move(step_s,engine->circuit(),engine->circuit().busVoltage());
             if(winch.connected()) {
                 const float current=engine->circuit().motorDraw(winch.device);
                 winch.wind(step_s,cmd,cmd ? current : 0);
@@ -487,7 +547,7 @@ void Car::advance(float dt,Controls k,const Surface& surface,Atmosphere air,
     if(!driving) {
         // Only sleep a braked, settled chassis on dry support. A free
         // roller, falling vehicle or flooded truck still needs its solver.
-        const bool quiet=!ignition && !lights && !winch.connected() && !incoming &&
+        const bool quiet=crane.secured && !flatbed && !ignition && !lights && !winch.connected() && !incoming &&
             parking && !water && speed==0 && sway==0 && yaw==0 &&
             std::abs(body.vz)<.008f && std::hypot(body.rollRate,body.pitchRate)<.008f &&
             std::ranges::all_of(axles,[](const auto& a) {
@@ -582,6 +642,10 @@ void Car::waterForces(float dt,const std::array<Ground,4>& ground,const Surface&
         {-1.68f,.36f,.18f,1.42f,.18f,.76f,.91f,.76f}
     };
     for(auto part:sections) for(float side:{-1.f,1.f}) {
+        if(part.x==-1.75f && hasWinch() && !hasBed()) {
+            if(!hasCrane()) continue;
+            part={rig::spindle.x,.925f,1.22f,1.1f,.82f,.42f,.74f,.35f};
+        }
         if(!hasWinch()) {
             part.x*=spec().wheelbase/wheelbase;
             part.length*=spec().length/5.94f;
@@ -824,6 +888,9 @@ void Car::step(float dt,Controls keys,ContactFrame& contactFrame,Vec3 eye,Vec3 p
     const float brake=std::max(parking && driving ? 1.f : 0.f,keys.brake)*(drive.rearOnly ? .5f*mass*spec().radius*9.81f : 6800)/diff;
     float shaftTorque=clutch*ratio+torque/diff;
     shaftTorque-=std::clamp(shaftTorque+shaftSpeed*inertia/dt,-brake,brake);
+    auto external=[&](Vec3 point,Vec3 f) {apply(pose*point-cg,{c*f.x+s*f.y,c*f.y-s*f.x,f.z});};
+    if(trailer) external(rig::pintle,hitchForce);
+    if(!crane.secured) external(crane.tip(),crane.reaction);
     if(dot(pull,pull)>0) apply(pose*eye-cg,{c*pull.x+s*pull.y,c*pull.y-s*pull.x,pull.z});
     if(incoming) {
         const auto f=incoming->worldForce;
@@ -1077,9 +1144,10 @@ Car::Chassis Car::chassisBounds(const linearalgebra::Mat3& pose) const {
     // Rotating a box down to the road would bury its downhill corner
     // and make the uphill bumper strike piers underneath the deck.
     const float base=hasWinch() ? Chassis::base : .21f,roof=spec().height;
-    const auto centreOffset=pose*Vec3{spec().centre,0,.5f*(base+roof)};
+    const float overhang=hasCrane() && crane.secured ? .98f:0;
+    const auto centreOffset=pose*Vec3{spec().centre-.5f*overhang,0,.5f*(base+roof)};
     const auto extent=[&](int row) {
-        return .5f*spec().length*std::abs(pose.m[row])+.5f*spec().width*std::abs(pose.m[row+3])+.5f*(roof-base)*std::abs(pose.m[row+6]);
+        return .5f*(spec().length+overhang)*std::abs(pose.m[row])+.5f*spec().width*std::abs(pose.m[row+3])+.5f*(roof-base)*std::abs(pose.m[row+6]);
     };
     return {{centreOffset.x,extent(0),extent(1)},centreOffset.y,
             body.z+centreOffset.z-extent(2),body.z+centreOffset.z+extent(2)};

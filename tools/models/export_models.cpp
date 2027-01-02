@@ -21,6 +21,7 @@ using fbx::Parts;
 #include "passenger.inl"
 #include "winch.inl"
 #include "vehicles.inl"
+#include "equipment.inl"
 #include "railway.inl"
 
 Parts compassParts();
@@ -53,6 +54,8 @@ void generate(const std::filesystem::path& directory) {
     for(unsigned i=0;i<std::size(trains::fleet);++i)
         save(std::string(trains::fleet[i].model),rail_art::vehicle(trains::Type(i)));
     save("rail-station",rail_art::scenery());
+    save("truck-crane",equipment::crane());
+    save("flatbed-trailer",equipment::trailer());
     Parts crate;
     const Vector4 oak{.54f,.277f,.092f,.06f},sun{.70f,.40f,.156f,.04f},end{.34f,.153f,.051f,.1f};
     box(crate["Slats"],{},{.268f,.268f,.268f},end);
@@ -77,6 +80,11 @@ void generate(const std::filesystem::path& directory) {
             tube(crate["Eyes"],{side*.28f,h,.17f},{side*.32f,h,.17f},.009f,.009f,steel);
         tube(crate["Eyes"],{side*.32f,-.04f,.17f},{side*.32f,.04f,.17f},.009f,.009f,steel);
     }
+    // A forged lifting bail above the centre of mass supplements the
+    // side recovery bars. The throat can approach vertically between loads.
+    for(float side:{-1.f,1.f})
+        tube(crate["Eyes"],{0,.073f*side,.28f},{0,.073f*side,.37f},.011f,.011f,steel);
+    tube(crate["Eyes"],{0,-.073f,.37f},{0,.073f,.37f},.011f,.011f,steel);
     save("delivery-crate",crate);
     save("compass",compassParts());
     save("map",mapParts());

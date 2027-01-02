@@ -4,8 +4,58 @@ static Vector3 lensTint(Car::Lamp kind) {
     return {1,.023f,.009f};
 }
 
+// Roll each exhaust down ahead of the front crossmember, then turn
+// out under the rail. The two collectors share one side of the engine.
+void truckDownpipe(Mesh& mesh,unsigned bank,Vector3 joint) {
+    const auto port=collectorSeats[bank];
+    const Vector3 upper=bank?Vector3{1.425f,-.246f,1.018f}:Vector3{1.277f,-.171f,.992f};
+    const Vector3 lower=bank?Vector3{1.344f,.193f,.524f}:Vector3{1.277f,-.161f,.524f};
+    const auto socket=exhaustSocket(joint);
+    // Sweep from the socket towards the engine. Start with the same
+    // polygon phase as the straight exhaust to avoid a split seam.
+    constexpr int sides=12;
+    std::array<SceneVertex,sides> previous;
+    Vector3 radial{0,0,-1},last{1,0,0};
+    bool first=true;
+    auto ring=[&](Vector3 centre,Vector3 tangent) {
+        radial=Vector3RotateByQuaternion(radial,QuaternionFromVector3ToVector3(last,tangent));
+        last=tangent;
+        auto across=Vector3CrossProduct(tangent,radial);
+        std::array<SceneVertex,sides> next;
+        for(int i=0;i<sides;++i) {
+            float a=tau*i/sides;
+            auto n=Vector3Add(Vector3Scale(radial,std::cos(a)),Vector3Scale(across,std::sin(a)));
+            next[i]={Vector3Add(centre,Vector3Scale(n,tailpipeRadius)),n,steel,bank};
+        }
+        if(!first) for(int i=0;i<sides;++i) {
+            int j=(i+1)%sides;
+            smoothQuad(mesh,previous[i],previous[j],next[j],next[i]);
+        }
+        previous=next;
+        first=false;
+    };
+    auto bend=[&](Vector3 entry,Vector3 corner,Vector3 exit,int steps) {
+        for(int step=0;step<=steps;++step) {
+            float t=float(step)/steps;
+            auto a=Vector3Lerp(entry,corner,t),b=Vector3Lerp(corner,exit,t);
+            ring(Vector3Lerp(a,b,t),Vector3Normalize(Vector3Subtract(b,a)));
+        }
+    };
+    auto towards=[](Vector3 p,Vector3 q,float distance) {
+        return Vector3Add(p,Vector3Scale(Vector3Normalize(Vector3Subtract(q,p)),distance));
+    };
+    bend(socket,joint,towards(joint,lower,.10f),5);
+    // Cross under the sump and above the propeller shaft on the far bank.
+    const Vector3 middle=bank?Vector3{1.415f,-.172f,.752f}:Vector3Lerp(lower,upper,.55f);
+    bend(towards(lower,joint,.145f),lower,towards(lower,middle,.145f),8);
+    if(bank) bend(towards(middle,lower,.088f),middle,towards(middle,upper,.088f),5);
+    else ring(middle,Vector3Normalize(Vector3Subtract(upper,lower)));
+    bend(towards(upper,middle,.085f),upper,towards(upper,port,.085f),7);
+    ring(port,Vector3Normalize(Vector3Subtract(port,upper)));
+}
+
 void vehicleParts(Parts& parts,const Car& t) {
-    constexpr auto paint=Coachwork::green,trim=Coachwork::brass,iron=Coachwork::iron;
+    constexpr auto paint=Coachwork::green,fastener=Coachwork::fastener,iron=Coachwork::iron;
     const auto& coach=[&]() -> const Coachwork& {
         if(t.hasWinch()) { static const Coachwork truckBody; return truckBody; }
         return Passenger::stock(t.livery.model);
@@ -19,7 +69,16 @@ void vehicleParts(Parts& parts,const Car& t) {
         const auto d=Coachwork::dark;
         if(m.w==d.w && m.x==d.x && m.y==d.y) v.part=wingPaint;
     }
-    if(t.hasWinch()) Coachwork::controls(parts);
+    if(t.hasWinch()) {
+        Coachwork::controls(parts);
+        parts["Bed"]=coach.bed;
+        auto& p=parts["Pintle"];
+        box(p,{-3.22f,0,.46f},{.13f,.106f,.043f},iron);
+        tube(p,{-3.38f,0,.414f},{-3.38f,0,.55f},.037f,.031f,fastener);
+        tube(p,{-3.38f,0,.415f},{-3.25f,0,.415f},.046f,.046f,iron);
+        box(parts["PintleLatch"],{-.065f,0,0},{.097f,.037f,.018f},iron);
+        tube(parts["PintleLatch"],{0,-.055f,0},{0,.055f,0},.023f,.023f,fastener);
+    }
     else {
         Passenger::paint(body,0,t);
         Passenger::controls(parts["Instruments"],t,false,&parts);
@@ -49,17 +108,24 @@ void vehicleParts(Parts& parts,const Car& t) {
     const auto link=[&](const char* name,float r,Vector4 color) {
         tube(parts[name],{},{0,0,1},r,r,color,true,8);
     };
-    link("Downpipe",t.hasWinch() ? .035f : .016f,steel);
+    if(!t.hasWinch()) link("Downpipe",.016f,steel);
     auto& exhaust=parts["Exhaust"];
     for(int i=0;i<2;++i) {
         const auto rim=tailpipeRim(t.hasWinch(),t.exhaustX(),i);
         const auto joint=exhaustJoint(t.hasWinch(),rim);
-        const float radius=t.hasWinch() ? tailpipeRadius : .016f;
-        tube(exhaust,joint,rim,radius,radius,steel,true,8);
-        if(t.hasWinch())
+        if(t.hasWinch()) {
+            truckDownpipe(parts["Downpipe"],i,joint);
+            tube(exhaust,exhaustSocket(joint),rim,tailpipeRadius,tailpipeRadius,steel,false,12);
+            tube(exhaust,Vector3Add(rim,{.012f,0,0}),rim,tailpipeRadius+.002f,tailpipeRadius+.002f,
+                 steel,false,12,.004f);
+            tube(exhaust,Vector3Add(rim,{.042f,0,0}),Vector3Add(rim,{.038f,0,0}),
+                 tailpipeRadius,tailpipeRadius,Coachwork::black,true,12);
             tube(exhaust,{-.47f,rim.y,rim.z},{-1.23f,rim.y,rim.z},.093f,.093f,iron,true,8);
-        else if(i==0)
-            tube(exhaust,{-.3f,.20f,.24f},{-.77f,.20f,.24f},.062f,.062f,iron,true,8);
+        } else {
+            tube(exhaust,joint,rim,.016f,.016f,steel,true,8);
+            if(i==0)
+                tube(exhaust,{-.3f,.20f,.24f},{-.77f,.20f,.24f},.062f,.062f,iron,true,8);
+        }
     }
     link("Axle",t.hasWinch()?.064f:.035f,iron);
     link("Differential",t.hasWinch()?.161f:.095f,iron);
@@ -99,7 +165,7 @@ void vehicleParts(Parts& parts,const Car& t) {
             for(int j=0;j<6;++j) {
                 const float angle=tau*j/6;
                 box(wheel,{.152f*std::cos(angle),side*(width+.041f),-.152f*std::sin(angle)},
-                    {.017f,.012f,.017f},trim,MatrixRotateY(angle));
+                    {.017f,.012f,.017f},fastener,MatrixRotateY(angle));
             }
             for(auto i=hub;i<wheel.size();++i) {
                 if(wheel[i].position.y!=0) wheel[i].part=widen;

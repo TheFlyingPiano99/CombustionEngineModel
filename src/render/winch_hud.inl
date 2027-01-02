@@ -15,7 +15,7 @@
 
     void updateVehicleHud(bool dock) {
         const bool boat = scene.boat.aboard;
-        const bool winch = boat || scene.truck.hasWinch();
+        const bool winch = boat || (scene.truck.hasWinch() && scene.truck.crane.secured && !scene.truck.trailer);
         const bool attached = winch && scene.activeWinch().connected();
         hud.show("dock", dock);
         hud.show("winch", winch);
@@ -214,6 +214,7 @@
             char hint[64];
             if(selectingLine) {
                 const char* target=hover && hover->anchor.kind==Winch::Kind::crate ? "CRATE EYE" :
+                                   hover && hover->anchor.kind==Winch::Kind::trailer ? "TRAILER EYE" :
                                    hover && hover->anchor.kind==Winch::Kind::boat ? "BOAT CLEAT" :
                                    hover && hover->anchor.kind==Winch::Kind::truck ? "TRUCK TOW POINT" :
                                    "RING OR VEHICLE";

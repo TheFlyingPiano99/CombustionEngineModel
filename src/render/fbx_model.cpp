@@ -3,6 +3,7 @@
 #include "common/paths.hpp"
 #include "workshop/scene_units.hpp"
 #include <ufbx.h>
+#include "car/equipment_layout.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <memory>
@@ -54,6 +55,11 @@ Model load(const std::filesystem::path& path) {
             throw std::runtime_error(path.string()+": "+name+": "+reason);
         };
         if(name.empty() || result.parts.contains(name)) fail("missing or duplicate mesh name");
+        if(file=="truck-crane.fbx" || file=="flatbed-trailer.fbx") {
+            auto* tag=ufbx_find_prop(&node->props,"SimulationPart");
+            if(!tag || std::string_view(tag->value_str.data,tag->value_str.length)!=name)
+                fail("expected matching SimulationPart");
+        }
         const ufbx_vertex_vec4* paint=nullptr;
         const ufbx_vertex_vec2* binding=nullptr;
         for(auto& set:mesh->color_sets)
@@ -91,6 +97,9 @@ Model load(const std::filesystem::path& path) {
         if(out.empty()) fail("empty mesh");
     }
     if(result.parts.empty()) throw std::runtime_error(path.string()+": no meshes");
+    if(file=="truck-crane.fbx") for(auto part:rig::craneParts) result.require(part);
+    if(file=="flatbed-trailer.fbx") for(auto part:rig::trailerParts) result.require(part);
+    if(file=="truck.fbx") for(auto part:{"Bed","Pintle","PintleLatch"}) result.require(part);
     return result;
 }
 

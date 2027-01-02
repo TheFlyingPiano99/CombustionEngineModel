@@ -8,7 +8,7 @@ namespace SimulatorSandbox {
 // moments refer to the whole vehicle, not just the suspended structure.
 struct CarBody {
     using Vec3=linearalgebra::Vec3;
-    vehicle_mass::Parts dry, sprung;
+    vehicle_mass::Parts permanent, dry, sprung, equipment;
     float tankCapacity_kg=0;
     struct RunningGear {
         float mass;
@@ -25,6 +25,8 @@ struct CarBody {
     Vec3 seat=truck_structure::driverSeat;
     vehicle_mass::Tank tank=truck_structure::tank;
     void load(float fuel,bool driver,float paid=0) {
+        dry=permanent;
+        dry.add(equipment);
         sprung=vehicle_mass::crewed(dry,seat,driver);
         tank.addFuel(sprung,fuel,tankCapacity_kg);
         if(hasDrum) vehicle_mass::box(sprung,(Winch::limit-paid)*Winch::kgPerMeter,Winch::drum,{.19f,.42f,.19f});

@@ -42,6 +42,24 @@ The traffic worker runs at 30 Hz and the renderer interpolates between poses. Ca
 
 With `--debug-fps`, the `[traffic]` line reports the resident population, close and lighter 3D cars submitted for colour rendering, their triangle count, billboards, and the total size of the traffic instance upload including shadows.
 
+### Changing the T4 bed
+
+Park fully inside the hall, anywhere clear of the doors, walls and test stand. Press **Space** to set the brake and **K** to cut the engine. Once the truck settles, press **Enter** to return to the workshop. Use **B → Customize truck bed**, choose the truck by its number, paint and parking coordinates, then select **Wooden bed**, **Bare chassis** or **Crane**. **Apply** or **Enter** changes the selected truck in place. **Esc** cancels. Clear the deck, wait for any delivery save, disconnect recovery lines, park the trailer and secure the crane before a refit. Refuelling still uses the original bay.
+
+Only the wooden bed can collect a delivery automatically. Stop in the pickup area with the brake set for half a second. Each of the nine spaces takes one crate. To move it onto a flatbed, bring a second T4 with a crane. Each mission crate has a stamp on all four sides showing the recipient, street, district and city. The stamp stays with the crate when you change the tracked delivery.
+
+### Hitching and loading
+
+1. Find the flatbed beside the landward driveway at each workshop. Three unmarked crates alongside it are for practice. You can lift and load them without accepting a job. The drawbar points away from the hangar. Face the T4 the same way, drive past the ring and reverse the rear pintle up to it. All three T4 bed options have a pintle.
+2. Stow the crane and disconnect any recovery line. Align within about 15° and reverse slowly at **3.6 km/h or less**. The hitch closes automatically within **30 cm** of the ring. Look for **HITCHED** on the HUD. For manual coupling, stop within the same range, set the parking brake with **Space** and press **H**. To unhitch, park on level ground and press **H** again. The rear recovery winch stays unavailable while towing.
+3. For loading, line up straight on level ground. Keep the hitch closed. Park the wooden truck alongside with its load behind the crane cab. On the crane truck press **Z**, then release the keys before operating the motors.
+4. Use **A/D** to slew, **W/S** to raise or lower the boom, **Q/E** to retract or extend and **I/O** to hoist or pay out. Pay out before extending a fully hoisted line. Orbit with right drag to check the hook. Bring the throat within 20 cm of the top bail for a level lift. Side bars allow off-centre lifts.
+5. Press **Space** when the fitting prompt appears. Raise the parcel clear of the stakes, slew over the flatbed and let the swing die away. Lower until the deck carries the weight, then press **Space** again to release. Use the same controls to unload onto clear ground. The delivery still requires a settled parcel at the destination.
+6. To drive with the boom extended or a load hanging from the hook, press **Z** to leave crane mode. Release the controls, then press **Space** to release the parking brake. Accelerate and turn gently. The load can swing and the cable can break. Stop, set the brake and press **Z** to resume lifting.
+7. To stow the crane, release the load, centre the boom, lower it to the stop, retract and hoist. Press **Z** when the HUD offers to secure it. For a snapped line, nest and secure the boom, return to the hangar and apply the crane mount again to re-reeve it.
+
+The four 12 V accessory motors share the T4 battery and generator. **P/K** and **L** still operate the engine and lights. See [mechanical dimensions and the asset workflow](docs/fbx-models.md#truck-equipment) for limits and recovery.
+
 ## Driving the 1937 Danube T4
 
 When driving falls behind, the simulator skips excess wall time and shows the total as **SKIPPED**. The wheels and engine stay synchronized. Pulling an unpowered truck backward in a forward gear can turn the crank backward. See [live driving performance](docs/engines/driving-performance.md) and [frame timing and background audio](docs/engines/driving-continuity.md). The live T4 uses two cells per duct and adaptive steps up to 500 µs. The chase camera skips off-screen workshop effects and panel updates. The workshop view restores them.
@@ -76,7 +94,10 @@ In **free camera** (**C**), descend to within 15 m of dry land and face the dire
 | Right drag, wheel | Orbit and zoom the chase camera |
 | Tab, C | Inventory, free flight (detaches controls, not physics) |
 | M, N | Toggle the folding map or pocket compass if carried |
-| Enter, Home | Park in the hangar bay and return to the workshop; recover when stopped or flooded to the original spawn point (inside the hangar for its own truck) |
+| Enter | Park fully inside the hangar and return to the workshop |
+| Home | Recover a stopped or flooded truck at its spawn point |
+| H | Manually couple or release a flatbed while parked. Slow reverse couples automatically within 30 cm. |
+| Z | Enter or leave crane mode while parked. Stow when nested and unloaded. |
 
 Both ranges have seven forward gears and reverse. With the clutch locked and no wheel slip, **LOW LOCK** gives 1.87 times the engine rpm at the same speed in the same gear. In **HIGH**, direct fourth runs at about 2,070 rpm at 60 km/h. Fifth, sixth and seventh are overdrives (0.84, 0.72 and 0.62), bringing that down to about 1,740, 1,490 and 1,280 rpm respectively.
 
@@ -97,7 +118,7 @@ Local shadows fade over the last 20% of their own range. Beyond that point, the 
 | Stock truck lamps | Mesh distance (normally 500 m) |
 | AI car lamps and workshop exhaust flames | No shadow passes |
 
-**Rear winch.** While driving or sailing, press **B** or click **WINCH** to select a target (press **B** again to cancel), turn the camera with the right mouse button and click an empty ring within 20 m of the rear rollers. A truck can tow a boat and a boat can tow a truck. Click a blue ring to choose an exact fitting, or click the hull or chassis to hook the reachable fitting nearest the click. A taut line bends the hooked trunk toward the vehicle. Increasing the pull can shake the crown and shed leaves, just like a vehicle impact. Holding a steady load lets the crown settle. Other trucks have a front and rear tow point, three on each side and three under the frame when tipped over. Boats have bow and stern eyes and two cleats on each side. Both winches can also grab wooden river posts. Each vehicle can be in one vehicle-to-vehicle tow at a time. Hold **I** (reel in) or **O** (pay out), or hold the matching on-screen control; release to hold the line. Press **X** or click the **X** at the attachment or **DETACH** to stow it. Use the parking brake to hold the pulling truck, or release it to recover yourself against a tree. Attaching to another truck releases its parking brake but does not change its gear.
+**Rear winch.** While driving or sailing, press **B** or click **WINCH** to select a target (press **B** again to cancel), turn the camera with the right mouse button and click an empty ring within 20 m of the rear rollers. A truck can tow a boat and a boat can tow a truck. Click a blue ring to choose an exact fitting, or click the hull or chassis to hook the reachable fitting nearest the click. A taut line bends the hooked trunk toward the vehicle. Increasing the pull can shake the crown and shed leaves, just like a vehicle impact. Holding a steady load lets the crown settle. Other trucks have a front and rear tow point, three on each side and three under the frame when tipped over. Boats have bow and stern eyes and two cleats on each side. Both winches can also grab wooden river posts or any of the four eyes on a free, unhitched flatbed. Press **B** and click an eye to pull from that point. Detach the cable before hitching. Each vehicle can be in one vehicle-to-vehicle tow at a time. Hold **I** (reel in) or **O** (pay out), or hold the matching on-screen control; release to hold the line. Press **X** or click the **X** at the attachment or **DETACH** to stow it. Use the parking brake to hold the pulling truck, or release it to recover yourself against a tree. Attaching to another truck releases its parking brake but does not change its gear.
 
 The [32-link steel line](src/car/winch.hpp) has gravity, bending resistance and ground contact. Axial tension is computed separately from the slack-line constraints so stiffness and the 47 kN breaking load do not depend on the iteration count. The gauge shows deployed length, tension and DC current. The motor reels about 0.15 m/s with 12 V at its terminals and no line load. Pull and speed depend on battery voltage, cable tension and losses in the motor and its copper supply and return. Using the winch with the engine off can drain the battery. A snapped line disconnects automatically; the next hookup starts with a fresh line.
 

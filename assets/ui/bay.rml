@@ -6,15 +6,26 @@
 <body id="shade">
 <div id="garage">
     <div class="bay-title">VEHICLE BAY</div>
+    <div id="vehicles" class="key bay-tab" action="vehicles">VEHICLES</div>
+    <div id="customize" class="key bay-tab" action="customize">CUSTOMIZE TRUCK BED</div>
+    <div id="spawn">
     <div id="model-list"/>
     <div class="palette"><div>BODY<br/><span id="body"/></div><div id="body-list" class="paints"/></div>
     <div class="palette"><div>WINGS<br/><span id="wing"/></div><div id="wing-list" class="paints"/></div>
+    </div>
+    <div id="equipment" class="hidden">
+        <div id="empty">Park a T4 fully inside the hangar and apply the brake.</div>
+        <div id="parked-list"/>
+        <div id="mount-list"/>
+    </div>
     <div id="note">REPLACES ONLY THE VEHICLE PARKED IN THE BAY</div>
     <div id="failure">BAY BLOCKED OR ENGINE UNAVAILABLE</div>
     <div class="key" id="cancel" action="cancel">CANCEL  [ESC]</div>
     <div class="key selected" id="order" action="order">SPAWN VEHICLE  [ENTER]</div>
 </div>
 <div class="hidden">
+    <div id="parked-prototype" class="key model" action="parked"/>
+    <div id="mount-prototype" class="key model" action="mount"/>
     <div id="model-prototype" class="key model" action="model"><span field="name"/><span class="description" field="description"/></div>
     <div id="body-prototype" class="paint" action="body"/>
     <div id="wing-prototype" class="paint" action="wing"/>

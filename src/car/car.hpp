@@ -1,5 +1,7 @@
 #pragma once
 #include "car/car_body.hpp"
+#include "car/crane.hpp"
+#include "car/trailer.hpp"
 #include "car/catalogue.hpp"
 #include "mechanics/vehicle_rotation.hpp"
 #include "car/manual_gear.hpp"
@@ -38,6 +40,7 @@ public:
         int shift=0;
         bool start=false, stop=false, clutch=false, range=false, lamp=false, park=false, refuel=false;
         bool toggleAssist=false;
+        Crane::Axes crane{};
         int winch=0; // +1 haul, -1 pay out
     };
     static constexpr float homeX=-17, homeY=0, wheelbase=3.36f;
@@ -55,6 +58,13 @@ public:
     float motorZ() const { return hasWinch() ? engineZ : spec().radius+.16f; }
     float exhaustX() const { return hasWinch() ? pipeEnd : spec().centre-.5f*spec().length; }
     float rideRadius() const { return hasWinch() ? Tire::loadedRadius_m : spec().radius-.018f; }
+    bool hasBed() const { return hasWinch() && livery.mount==garage::Mount::timber; }
+    bool hasCrane() const { return hasWinch() && livery.mount==garage::Mount::crane; }
+    bool hasPintle() const { return livery.model==garage::Model::truck; }
+    void fit(garage::Mount mount);
+    Crane crane;
+    delivery::Id trailer=0;
+    Vec3 hitchForce{};
     Winch winch;
     std::optional<float> parkedClearance; // preserve an overturned pose across terrain rebases
     std::optional<Winch::Tow> incoming;
@@ -148,7 +158,7 @@ public:
     bool resolveBarriers(std::span<const Barrier> barriers);
     void advance(float dt,Controls keys,const Surface& surface,Atmosphere air={},
                  const WaterEnvironment* environment=nullptr,std::span<const Barrier> barriers={},
-                 bool fineContact=false,Tow* tow=nullptr);
+                 bool fineContact=false,Tow* tow=nullptr,Flatbed* flatbed=nullptr);
 private:
     void clutchLocked(bool locked);
     struct WaterLoad {
