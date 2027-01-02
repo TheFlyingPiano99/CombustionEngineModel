@@ -182,13 +182,6 @@ void Scene::rememberParkedTruck(size_t id) {
     fleet[id].mesh.clear();
 }
 
-Matrix Scene::ShadowBeam::shadowMatrix(bool relative) const {
-    const Vector3 origin=relative ? Vector3{} : position;
-    const auto view=MatrixLookAt(origin,Vector3Add(origin,axis),up);
-    const auto projection=MatrixPerspective(2*halfAngle,1.,near_m*unitsPerMeter,reach);
-    return MatrixMultiply(view,projection);
-}
-
 #include "render/winch_drum.inl"
 
 static Vector3 lensTint(Car::Lamp kind) {
@@ -200,7 +193,8 @@ static Vector3 lensTint(Car::Lamp kind) {
 static Scene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<const Car::Bulb> bulbs,
                                             float shadowStrength) {
     Scene::VehicleLights rig{center};
-    for(const auto& bulb:bulbs) {
+    for(uint32_t mount=0;mount<bulbs.size();++mount) {
+        const auto& bulb=bulbs[mount];
         if(bulb.light<.003f) continue;
         const bool front=bulb.kind==Car::Lamp::head;
         const bool reverse=bulb.kind==Car::Lamp::reverse;
@@ -211,19 +205,19 @@ static Scene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<c
         const auto origin=Vector3Add(lens,Vector3Scale(outward,.025f));
         const float intensity=front?6.f:reverse?2.45f:tail?.38f:1.75f;
         const float reach=(front?48.f:reverse?12.f:tail?4.f:7.f)*unitsPerMeter;
-        rig.radius=std::max(rig.radius,reach+Vector3Length(origin)*unitsPerMeter);
-        rig.faces[rig.count++]={
-            Vector3Add(rig.center,Vector3Scale(Vector3Transform(origin,attitude),unitsPerMeter)),
-            Vector3Transform(axis,attitude),Vector3Transform({0,0,1},attitude),
-            Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
-            (front?29.f:reverse?50.f:65.f)*DEG2RAD,front,{}};
+        rig.addBeam(attitude,Vector3Scale(origin,unitsPerMeter),axis,
+                    Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
+                    (front?29.f:reverse?50.f:65.f)*DEG2RAD,front);
+        rig.faces[rig.count-1].mount=mount;
     }
     rig.shadowStrength=shadowStrength;
     return rig;
 }
 
-void Scene::collectTruckLights(const Car& t,float shadowStrength) {
-    lighting.addVehicle(carLights(meters(t.x,t.y,t.body.z),truckAttitude(t),t.bulbs,shadowStrength));
+void Scene::collectTruckLights(const Car& t,float shadowStrength,size_t id) {
+    auto rig=carLights(meters(t.x,t.y,t.body.z),truckAttitude(t),t.bulbs,shadowStrength);
+    rig.id=uint64_t(id)*2+2;
+    lighting.addVehicle(rig);
 }
 
 

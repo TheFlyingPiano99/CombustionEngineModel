@@ -4,6 +4,8 @@
 #include "ui/navigation_map.hpp"
 #include "ui/dialogue_ui.hpp"
 #include "render/camera_motion.hpp"
+#include "render/railway_map.hpp"
+#include "render/train_inspection.hpp"
 #include "render/inventory_compass.hpp"
 #include "render/inventory.hpp"
 #include "render/contracts.hpp"
@@ -28,6 +30,83 @@ using namespace SimulatorSandbox;
 namespace {
     void require(bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
+    }
+
+    void trainInspection() {
+        constexpr float u=test_stand::unitsPerMeter;
+        trains::Atlas atlas;
+        atlas.train=trains::Atlas::Locomotive{7,{110,0,2},0};
+        auto& engine=*atlas.train;
+        const Vector3 eye{1,-2,3};
+        workshop::TrainInspection camera(7,eye,{1,0,0});
+        workshop::CameraPose pose;
+        require(camera.advance(atlas,0,pose) && Vector3Distance(eye,pose.eye)<.001f,"inspection cut");
+        for(int i=0;i<180;++i) {
+            engine.position.x+=.1f;
+            require(camera.advance(atlas,1.f/60,pose),"lost moving target");
+            if(i==30) require(pose.eye.x>eye.x && pose.eye.x<engine.position.x*u,"no moving glide");
+        }
+        auto attached=[&] {
+            auto goal=Vector3Scale(Vector3Add(engine.position,{0,0,2.1f}),u);
+            require(Vector3Distance(pose.focus,goal)<.001f,"inspection failed to follow current pose");
+            return Vector3Subtract(pose.eye,pose.focus);
+        };
+        auto arm=attached();
+        engine.position.x-=3;
+        require(camera.advance(atlas,.05f,pose) && Vector3Distance(arm,attached())<.001f,
+                "reversing swapped the inspection anchor");
+        engine.heading=PI*.5f;
+        require(camera.advance(atlas,.05f,pose) && Vector3Distance(arm,attached())>10,"curve ignored");
+        auto last=pose;
+        require(camera.advance({},.05f,pose) && Vector3Distance(pose.eye,last.eye)<.001f,"revision gap");
+        engine.service=8;
+        require(!camera.advance(atlas,.05f,pose) && Vector3Distance(pose.eye,last.eye)<.001f,
+                "inspection jumped to another service");
+        atlas.train.reset();
+        require(!camera.advance(atlas,.05f,pose),"lost train remained selected");
+    }
+
+    void railwayMap() {
+        inventory::RailwayMap symbols;
+        trains::Atlas atlas;
+        atlas.train=trains::Atlas::Locomotive{42,{0,0,0},0};
+        atlas.stations=std::make_shared<std::vector<trains::Atlas::Stop>>(
+            std::initializer_list<trains::Atlas::Stop>{{{},"South"}});
+        workshop_ui::Canvas canvas;
+        workshop_ui::Input input;
+        workshop_ui::Frame frame(canvas,input);
+        world::chart::View view{world::chart::project({}),12,1440,900};
+        auto draw=[&] {
+            canvas.start(1440,900);
+            symbols.draw(view,atlas,false,[](Vector3){return world::Geodetic{};});
+        };
+        auto click=[&](Vector2 point,float drag=0.f) {
+            input.buttons[0]=input.clicked[0]=true;
+            require(!symbols.controls(input,point,point),"train selected on press");
+            input.clicked[0]=false;
+            symbols.controls(input,point,{point.x+drag,point.y});
+            input.buttons[0]=false;
+            return symbols.controls(input,point,point);
+        };
+        draw();
+        require(!canvas.vertices.empty() && click({720,420})==42,"train at station not selectable");
+        require(!click({720,480}) && !click({720,420},12),"station or drag started inspection");
+        view.move(80,0);
+        view.zoomAt(1,720,450);
+        draw();
+        require(!click({720,420}) && click({880,420})==42,"rail pin pan and zoom");
+        input.buttons[0]=input.clicked[0]=true;
+        symbols.controls(input,Vector2{880,420},{880,420});
+        view.move(35,0);
+        draw();
+        input.buttons[0]=input.clicked[0]=false;
+        require(symbols.controls(input,Vector2{880,420},{880,420})==42,"lost moving pin during click");
+        atlas.train.reset();
+        draw();
+        require(!canvas.vertices.empty() && !click({915,420}),"stale train selectable");
+        view.move(2000,0);
+        draw();
+        require(canvas.vertices.empty(),"rail pin outside viewport");
     }
 
     void catalogSky() {
@@ -758,6 +837,10 @@ namespace {
         require(std::abs(firstScale(5)-.95f)<.0001f && std::abs(firstScale(180)-1.025f)<.0001f,
                 "Bound the response to extreme frame rates");
 
+        require(view_settings::Scenery{}.minimumFps==70 &&
+                firstScale(65,70)<1 && firstScale(70,70)==1 && firstScale(72,70)==1 &&
+                firstScale(80,70)>1,"Adaptive scenery must recover only above the 70 FPS target");
+
         performance::AdaptiveRange adaptive;
         auto tick=start;
         adaptive.presented(40,tick);
@@ -1321,7 +1404,7 @@ namespace {
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=true;
         ControlInput fps,release;
         require(gui.readWorkshopMenus(fps) && fps.viewSettings &&
-                std::abs(fps.viewSettings->scenery.minimumFps-37)<2,
+                std::abs(fps.viewSettings->scenery.minimumFps-42)<2,
                 "World keeps only the FPS slider after the workshop controls");
         pointer.buttons[GLFW_MOUSE_BUTTON_LEFT]=pointer.clicked[GLFW_MOUSE_BUTTON_LEFT]=false;
         gui.readWorkshopMenus(release);
@@ -1717,6 +1800,8 @@ namespace {
 int main() {
     try {
         catalogSky();
+        railwayMap();
+        trainInspection();
         {
             std::ifstream input(ENGINE_SKY_DIR "/lroc_color_2k.jpg", std::ios::binary);
             const std::vector<unsigned char> bytes(std::istreambuf_iterator<char>{input}, {});

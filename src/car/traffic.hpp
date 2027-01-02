@@ -11,6 +11,7 @@
 
 namespace SimulatorSandbox {
 
+namespace trains { struct Network; }
 namespace traffic {
 // Sparse grid for road segments, spawn checks and moving neighbours.
 template<class T> struct Grid {
@@ -37,6 +38,7 @@ struct Roads {
         std::vector<float> along;
     };
     struct Segment { int lane; size_t index; };
+    std::shared_ptr<const trains::Network> rail;
     std::vector<Lane> lanes;
     std::vector<std::vector<int>> exits;
     std::vector<float> cumulative;

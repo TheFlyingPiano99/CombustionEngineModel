@@ -40,7 +40,7 @@ void main() {
 
     uint word=0u,first=block*1024u+lane*32u;
     for(uint i=first;i<min(first+32u,grid.w);++i) {
-        vec4 sphere=sources[i].sphere;
+        vec4 sphere=lightBounds(i);
         vec3 p=sphere.xyz-lighting.lightEye.xyz;
         float r=sphere.w+.025*lighting.unit;
         if(depth) {

@@ -13,6 +13,7 @@ namespace SimulatorSandbox::performance {
         std::uint64_t committed, peakCommitted, resident;
     };
     std::optional<ProcessMemory> processMemory() noexcept;
+    std::optional<double> residentMiB();
 #ifdef _WIN32
     bool installProcessLimit() noexcept;
 #endif
@@ -51,7 +52,7 @@ namespace SimulatorSandbox::performance {
             // Proportional to the fractional miss at the active edge of the
             // neutral band. Recover more slowly: the window still contains
             // frames rendered at the previous, cheaper settings.
-            const double recoveryFps=responsive ? 62 : 60;
+            const double recoveryFps=responsive ? minimumFps+2 : 60;
             if(fps<minimumFps-(responsive ? 1 : 0)) {
                 const double deficit=(minimumFps-fps)/minimumFps;
                 scale=std::max(minScale,scale-float(std::min(.05,.08*deficit)));

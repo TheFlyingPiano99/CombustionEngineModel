@@ -1,4 +1,4 @@
-# Procedurally Enchanced Road and Railway Placement
+# Procedural Road and Railway Placement
 
 The program uses a procedural system to interpret the road and railway network fetched from an online database
 and adds mesh-based roads and railways, that follow continuous smooth curves.
@@ -31,7 +31,9 @@ Start route preload with terrain detail in the main menu and reuse the work on e
 
 Curve the first visible texture of every road and railway bend, even while neighbouring tiles are loading. Sample the horizontal curve from the original vectors. Keep those vectors for joining tile seams. F8 reads the same terrain strokes across the entire preloaded area as soon as the textures are visible.
 
-Build the lightweight traffic graph across that area using the road curves, compatible shared nodes and the existing terrain triangles. A destination must be reachable and at least 2 km from the actual spawn in a straight line. Preserve directions, access restrictions and separate levels. Substitute fitted portions of the same ways and their detected connections. A distant graph edge alone cannot suppress ground paint or support a wheel.
+Build the lightweight traffic graph across that area using road and rail curves, compatible shared nodes and the existing terrain triangles. Publish the road lanes and directed rail paths together through `trafficNetwork()`. Keep the two modes separate. The 2 km minimum straight-line trip distance applies to ambient road traffic. Preserve direction, access restrictions and separate levels. Replace district intervals with locally resolved geometry and contacts at the same source parameters. A distant graph edge alone cannot suppress ground paint or support a wheel.
+
+At a turnout, connect the terminating branch to the through track at the fitted switch position. Recheck the branch tip against the final through-track position, grade, tangent and bank after the height solve. A second crossing of those same ways does not inherit the switch. Trains continue straight across a diamond. Road vehicles remain on their lanes through a level crossing.
 
 Use three separate worker threads. Each publishes completed results into a separate cache that other threads can read safely. Start all three stages with terrain preload in the main menu and continue during travel regardless of F8.
 
@@ -47,7 +49,7 @@ A camera window is the horizontal disk centred on the camera position sampled fo
 
 Use dedicated Vulkan upload workers for the first district, individual finished 100 m tiles and camera-driven refreshes. Give each lane a shared reference to the immutable geometry, the camera position and the memory limits. Each lane selects the 750 m disk, remaps visible indices, selects nearby member instances and writes a new host-visible, coherent Vulkan buffer. The full district keeps the fitted corners, faces and materials. Avoid storing a second expanded copy of every sleeper, girder and guardrail.
 
-Use Vulkan instancing for the four fitted sections of each railway sleeper and for the other solid rail and bridge members. Store the eight fitted corners and material once per section in the CPU geometry cache and the selected GPU buffer. The vertex shader draws the same 36 corners for each instance in the colour and shadow passes. Preserve winding, rail depth priority, the coverage layer and the 0.65 m spacing along the rail. A 112-byte instance replaces 36 expanded 44-byte vertices (1,584 bytes). Keep non-prismatic faces and paint in their triangle streams.
+Use Vulkan instancing for the four fitted sections of each railway sleeper and for the other solid rail and bridge members. Store the eight fitted corners and material once per section in the CPU geometry cache and the selected GPU buffer. The colour pass generates 36 vertices for every visible instance. Shadow passes use the same vertex pattern for elevated rails and structural members. Skip sleepers, clips, ground-level rails, road and track surfaces at grade, and road markings when selecting shadow casters. These surfaces still receive shadows. Preserve winding, rail depth priority, the coverage layer and the 0.65 m spacing along the rail. A 112-byte instance replaces 36 expanded 44-byte vertices (1,584 bytes). Keep non-prismatic faces and paint in their triangle streams.
 
 Use three independent Vulkan upload lanes with the same camera-aware scheduler as geometry generation. Submit the complete eligible set together. Each free lane atomically claims one unclaimed source, selecting the closest occupied 100 m distance band. Below 100 m, use exact distance. In each subsequent band, prefer visible work and then use distance. Refresh waiting priorities as the camera moves or turns. One source can have only one owner. Lanes can finish in any order and claim again without a screen refresh. Serialize only memory admission and allocation. Give each transfer a private buffer and write to it independently.
 
@@ -132,9 +134,11 @@ Use this layout for curved terrain textures until the corresponding 3D mesh is a
 
 
 4. Trace the loaded network with smooth curves.
-The curves should also contain a smoothly changing up-vector which is garanteed to be perpendicular to the curve.
-This vector should be sampled from the underllaying terrain geometry's calculated normal vector.
-With the curves the type of the road should also be stored (road / railway / type of road).
+Fit railway curves in the original route generator, including when train services are disabled. Keep the mode, source identity and source parameter at each sample. Use the same horizontal fit for first tile paint, district paths and terrain sampling. Separate the road and rail entries in the curve cache, even when their source coordinates coincide.
+
+For each railway knot, bisect the incoming and outgoing directions. Limit the cubic handle by the shorter adjacent chord and by the allowed lateral departure divided by the sine of the turn from the chord to the handle. The cubic control point lies one third of the handle length from the knot. This allows longer handles through shallow bends. Keep the existing road fit.
+
+Measure distance along the sampled 3D centreline. For uneven railway samples, weight each unit chord by the length of the opposite chord when estimating the tangent. Between samples, evaluate a quintic Hermite curve with shared position, tangent and normal acceleration at each ordinary join. This makes curvature continuous through reverse bends. Keep the vertical acceleration zero where a local height correction meets level rail. At each sample project the terrain normal perpendicular to the tangent, then apply the bank limit in step 5. Retain the source distance offset and neighbouring samples when clipping a window.
 
 
 5. Enforce cross-slope limit
@@ -321,9 +325,13 @@ Index the published pavement triangles in a 2 m spatial hash using signed horizo
 Continuous 3D mesh should be formed along the curves. For roads this should be a ribbon (with possibly a middle line painted on). For railways this contains the two parallel rails, the sleepers underneath and the railway embankment.
 The rails and their sleepers should correctly sit on the top of the previously created triangulated embankment surface.
 The width of the road and railway should keep the regulatory values and could possibly be influenced by data read from the road network database.
-Railway intersections should crrectly form railway points. So the two pairs of the rails should merge into a single pair.
+**Standard gauge through curves.** Generate the rail heads and webs procedurally from the solved running plane. For centre `C`, unit tangent `T` and perpendicular banked up-vector `U`, use the lateral unit vector `L = normalize(U × T)`. The two inner running faces pass through `C − 0.7175 L` and `C + 0.7175 L` in metres. Extend each head 70 mm outwards. Measure the 1,435 mm gauge across the banked track plane. A horizontal map projection shortens this distance on a bank.
+
+Split each span at its midpoint if it exceeds 0.65 m or if either inner face departs from its chord by more than 0.35 mm at the quarter, half or three-quarter points. Share the end ring between adjacent spans. Check the finished mesh by cutting the two inner triangle edges with a plane perpendicular to travel at intermediate distances. Their separation must be within 1 mm of nominal. This is a mesh accuracy target. Keep the source geometry even where a tight bend calls for further local correction.
+
+At railway points, the branches share a single pair of running rails on the common approach. Use the same track frame for the wheel paths and the steel. Load the sleeper and fastening sections from `rail-station.fbx` and fit them to the formation. The rail cross-section and its sweep are independent of FBX.
 The elevation of the roads must follow the ribbons projected on the curves with smooth interpolation between the elevation sampled from the ribbons associated with the curves participating in the intersection.
-The road-railway intersections should create rails embeded in the road.
+Embed the rails in the road at level crossings.
 At a level crossing, keep the railway's height and bank continuous. Bring the road surface flush with the tops of both rails so that a tyre crosses without a step.
 Space sleepers every 0.65 m along each continuous source alignment. Retain the distance from the original start when clipping into camera windows. Carry that spacing through crossings and turnouts, omitting only shared or embedded bays. Seat the timber on the actual formation even where the ballast rises slightly.
 

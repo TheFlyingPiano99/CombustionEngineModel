@@ -821,6 +821,13 @@ int run(int argc, char** argv) {
         auto simulatorView = std::make_unique<VulkanView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             resources / "engines" / "canal-launch.xml", baseline,
             !avatarOptions.standOnly,avatarOptions.visibleBenchmark);
+        if (baseline && std::getenv("ENGINE_TEST_RENDER_REFERENCE")) {
+            auto state=engine.getSceneState(profile.exhaustPipes,profile.tailpipes,false);
+            state.model=profile.model;
+            const auto directory=std::getenv("ENGINE_TEST_REFERENCE_DIR");
+            simulatorView->captureReference(std::move(state),gui,directory && *directory ? directory : "reference");
+            return 0;
+        }
         if (!baseline && !avatarOptions.liveEntry) simulatorView->openDeliveries(userData / "deliveries.json");
         if (avatarOptions.liveEntry) simulatorView->testLiveTruckEntry(avatarOptions.checkRecovery);
         simulatorView->setChartSource([&terrainCache](auto k,auto& out) {
@@ -1226,7 +1233,10 @@ int run(int argc, char** argv) {
         const bool waitForTraffic=compareViews && !inspectRoutes &&
             std::string_view(std::getenv("ENGINE_TEST_WORKSHOP_COMPARE"))=="loaded";
         std::optional<double> comparisonStart;
-        struct Window { double seconds=0; unsigned frames=0; };
+        struct Window {
+            double seconds=0;
+            std::vector<float> durations;
+        };
         std::array<Window,2> windows{};
         if (baseline) std::puts("baseline,wall_s,frame_ms,stand_sim_s,stand_skip_s,stand_backlog_s,"
             "stand_busy_s,stand_steps,stand_rpm,road_sim_s,road_skip_s,road_backlog_s,road_busy_s,"
@@ -2052,17 +2062,29 @@ int run(int argc, char** argv) {
                         const double begin=i ? 28. : 4.;
                         if(elapsed>=begin && elapsed<begin+15.) {
                             windows[i].seconds+=frameTime_s;
-                            ++windows[i].frames;
+                            windows[i].durations.push_back(frameTime_s);
                         }
                     }
                     // A cross-district replay includes the wider mesh and
                     // its sliced GPU upload before the five camera views.
                     const bool travel=inspectRoutes && std::getenv("ENGINE_TEST_ROUTE_TRAVEL");
-                    if(elapsed>=(travel?200:44)) {
+                    // A cold district may finish after the timing windows. Keep the
+                    // hidden readback running until the publication sequence is saved.
+                    if(inspectRoutes && elapsed>=240 && simulatorView->routeCapturePending())
+                        throw std::runtime_error("Route replay timed out before the district capture completed");
+                    if(elapsed>=(travel?200:44) && (!inspectRoutes || !simulatorView->routeCapturePending())) {
                         for(unsigned i=0;i<2;++i) {
-                            const auto& w=windows[i];
-                            std::fprintf(stderr,"[comparison] %s frames=%u seconds=%.4f fps=%.3f\n",
-                                i ? "outside" : "workshop",w.frames,w.seconds,w.seconds>0 ? w.frames/w.seconds : 0.);
+                            // Compute percentiles after the replay without per-frame
+                            // diagnostic readbacks or per-frame logging.
+                            auto& w=windows[i];
+                            std::ranges::sort(w.durations);
+                            const auto frames=w.durations.size();
+                            auto percentile=[&](size_t percent) {
+                                return frames ? 1000.*w.durations[(frames*percent-1)/100] : 0.;
+                            };
+                            std::fprintf(stderr,"[comparison] %s frames=%zu seconds=%.4f fps=%.3f p95_ms=%.3f p99_ms=%.3f\n",
+                                i ? "outside" : "workshop",frames,w.seconds,w.seconds>0 ? frames/w.seconds : 0.,
+                                percentile(95),percentile(99));
                         }
                         break;
                     }

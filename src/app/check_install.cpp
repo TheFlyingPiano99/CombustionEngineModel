@@ -3,7 +3,7 @@
 #include "ui/rml_document.hpp"
 #include <stdexcept>
 #include "character/character_model.hpp"
-#include "render/fbx_model.hpp"
+#include "railway/models.hpp"
 
 namespace SimulatorSandbox {
 
@@ -19,7 +19,7 @@ void paths::checkResources() {
             ui::Document document(file.generic_string().c_str());
             document.update(1280, 800, {});
         }
-        if (file.extension() == ".fbx") fbx::load(file);
+        if (file.extension() == ".fbx") trains::validateParts(fbx::load(file));
         if (file.filename()=="catalogue.xml") (void)delivery::Catalogue(file);
         if (file.extension() == ".vrm") {
             const auto model = character::Model::load(file);

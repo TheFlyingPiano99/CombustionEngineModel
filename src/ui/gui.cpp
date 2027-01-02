@@ -922,7 +922,7 @@ namespace {
                     }},
             });
             rows.push_back({DialogKind::slider, "MINIMUM FPS", format("%.0f", settings.scenery.minimumFps),
-                settings.scenery.minimumFps, 15, 60,
+                settings.scenery.minimumFps, 15, 70,
                 [](Settings& s, ControlInput&, float v) { s.scenery.minimumFps=v; }, 1});
             return rows;
         }

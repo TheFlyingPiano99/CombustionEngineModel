@@ -194,6 +194,32 @@ int main(int argc,char** argv) {
     write(fresh,spawned);
     auto previous=spawned.jobs.at(4).cargo.carrier;
     {Store recovered(fresh);check(recovered.state.jobs.at(4).cargo.carrier!=previous);}
+    spawned.jobs.at(4).cargo.carrier=railTag | (Id(2)<<32) | 4;
+    write(fresh,spawned);
+    {Store recovered(fresh);check(recovered.state.jobs.at(4).cargo.carrier==spawned.jobs.at(4).cargo.carrier);}
+    auto& order=spawned.jobs.at(4);
+    auto savedCrate=order.crate;
+    order.cargo.local={.7f,.36f,1.4f};
+    order.cargo.orientation={0,0,.6f,.8f};
+    write(fresh,spawned);
+    {
+        Store restored(fresh);
+        auto& current=restored.state.jobs.at(4);
+        check(!restored.disabled && current.crate==savedCrate && current.cargo.local.x==.7f &&
+              current.cargo.orientation.z==.6f && current.cargo.carrier==order.cargo.carrier);
+    }
+    for(Id slot:{Id(1)<<48,(Id(1)<<48)|(Id(1)<<47)}) {
+        order.cargo.carrier=slot;
+        write(fresh,spawned);
+        Store legacy(fresh);
+        auto& job=legacy.state.jobs.at(4);
+        check(!legacy.disabled && job.crate==savedCrate && job.cargo.carrier==slot);
+        check(std::count_if(legacy.state.jobs.begin(),legacy.state.jobs.end(),
+              [&](auto& item){return item.second.crate==savedCrate;})==1);
+    }
+    order.cargo.carrier=railTag|4;
+    write(fresh,spawned);
+    check(read(fresh).jobs.at(4).cargo.carrier==((Id(1)<<48)|(Id(1)<<47)));
     auto saved=path.parent_path()/"people";
     write(saved,people);
     auto restored=read(saved);

@@ -58,6 +58,28 @@ void alignments() {
     require(end && end->at(0).position.xy()==other[0] && road->stations.back().position.xy()==bend.front(),
             "nearby road ends were snapped");
 }
+void railwayTransitions() {
+    Attributes rail{};
+    rail.mode=Mode::rail;
+    std::array bend{XY{-40,0},XY{-23,0},XY{-9,2},XY{9,-2},XY{23,0},XY{40,0}};
+    // Identical control points must leave roads on their historical cubic.
+    auto road=fit(Attributes{},bend,plane(.025,.045)).value();
+    for(size_t i=1;i<road.stations.size();++i) {
+        const auto& a=road.stations[i-1];
+        const auto& b=road.stations[i];
+        const auto midpoint=(a.position+b.position)*.5+(a.tangent-b.tangent)*((b.distance-a.distance)/8);
+        require(length(road.at(.5*(a.distance+b.distance)).position-midpoint)<1e-8,"road lost cubic fit");
+    }
+    auto track=fit(rail,bend,plane(.025,.045)).value();
+    for(auto& knot:track.stations) {
+        const double s=knot.distance,h=1e-6;
+        if(s<h || s>track.length()-h) continue;
+        auto left=track.at(s-h),right=track.at(s+h);
+        require(length(left.tangent+right.tangent-knot.tangent*2)<h*1e-3,"rail curvature discontinuity");
+        require(length(left.up-right.up)<1e-5 && length(left.position-right.position)<3*h,
+                "rail bank or position step");
+    }
+}
 void banks() {
     const auto slope=plane(.65,.45);
     Settings settings;
@@ -598,6 +620,12 @@ void turnouts() {
         require(!plan.failure && plan.turnouts.size()==1 && !plan.refitted.empty() &&
                 plan.refitted.front().closest<plan.branchTest.hits.size() &&
                 plan.original.front().closest<plan.tested.hits.size(),"turnout lost hit references");
+        auto solved=transitions(plan,plane(),5);
+        require(!solved.failure && solved.turnouts.size()==1 && solved.curves.size()==2,"lost tight turnout");
+        auto through=solved.curves[1].at(solved.turnouts[0].throughDistance);
+        auto& tip=start?solved.curves[0].stations.front():solved.curves[0].stations.back();
+        require(length(through.position-tip.position)<1e-8 && std::abs(dot(through.tangent,tip.tangent))>.999999 &&
+                dot(through.up,tip.up)>.999999,"final turnout frame");
         const auto joins=fitTurnouts(set,tested,group(tested));
         require(joins.size()==1 && joins.front().atStart==start && joins.front().through==1,"missing turnout");
         const auto& p=start ? set[0].stations.front() : set[0].stations.back();
@@ -789,7 +817,7 @@ void networkTests() {
 }
 void routeCurveTests() {
     frameRepairs();
-    alignments(); banks(); clearance(); spanTests(); profiles(); contacts(); grouping(); staggeredLanes(); bridgeJunctions(); approaches(); turnouts();
+    alignments(); railwayTransitions(); banks(); clearance(); spanTests(); profiles(); contacts(); grouping(); staggeredLanes(); bridgeJunctions(); approaches(); turnouts();
     revalidation();
     networkTests();
 }

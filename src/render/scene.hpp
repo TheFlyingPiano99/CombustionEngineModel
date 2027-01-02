@@ -14,12 +14,17 @@ namespace SimulatorSandbox::world::routes { struct RouteFocus; }
 #include <optional>
 #include <random>
 #include <span>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 #include "render/scene_vertex.hpp"
+#include "railway/upload.hpp"
+#include "railway/atlas.hpp"
+#include "render/pipeline/admission.hpp"
+#include "render/pipeline/frame.hpp"
 #include "character/character_animation.hpp"
 #include "editor/engine_editor.hpp"
 #include "engine/scene_state.hpp"
@@ -51,6 +56,7 @@ namespace SimulatorSandbox::world::routes { struct RouteFocus; }
 
 namespace SimulatorSandbox {
 
+namespace trains { struct Network; struct Simulation; template<class> class Worker; }
 namespace traffic { struct Roads; struct Scenery; class Worker; }
 
 /*
@@ -77,11 +83,7 @@ struct MovingPart {
 };
 
 // A skinned vertex of the engineer's avatar in scene units, with its texture coordinate.
-struct CharacterVertex {
-    Vector3 position;
-    Vector3 normal;
-    float u, v;
-};
+using CharacterVertex=render::SkinVertex;
 
 namespace route_inspection {
 struct TileMap;
@@ -100,6 +102,7 @@ struct Statistics {
 };
 }
 class Scene {
+    friend struct ReferenceScene;
 public:
     std::shared_ptr<delivery::Store> deliveries;
     std::shared_ptr<const delivery::Catalogue> catalogue;
@@ -122,7 +125,9 @@ public:
     float checkpoint=0;
     bool bedFull=false;
     void handovers(float seconds,const delivery::District&);
-    std::vector<delivery::Deck> cargoDecks() const;
+    std::vector<delivery::Deck> cargoDecks(bool presentation=false) const;
+    uint64_t loadSerial=0;
+    std::map<delivery::Id,delivery::Id> loadCarriers;
     void stepCargo(float dt);
     void releaseCrate(delivery::Id id);
     void drawCargo(std::vector<SceneVertex>& mesh);
@@ -136,6 +141,7 @@ public:
                               std::function<std::size_t()> processAvailable={},bool fullWindow=false);
     void routeUploadStatus(std::size_t allocated,bool deferred);
     void setRouteCacheBudget(std::size_t bytes);
+    std::uint64_t routeOriginRevision() const { return routeEpoch; }
     std::shared_ptr<const route_inspection::Snapshot> routeCandidate() const;
 #ifdef ENGINE_ROUTE_PREVIEW
     void previewRouteCase(std::shared_ptr<const route_inspection::Snapshot> fixture);
@@ -297,7 +303,7 @@ public:
     struct RainSurface { float height_m; bool water; };
     RainSurface rainSurfaceAt(float east_m, float north_m) const;
     float rainIntensity() const;
-    double weatherSeconds() const { return world::weatherUnixNow(); }
+    double weatherSeconds() const { return worldClock().isFrozen() ? worldClock().unixSeconds() : world::weatherUnixNow(); }
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return std::as_const(*terrainStorage); }
@@ -312,7 +318,7 @@ public:
                       bridgeDeck, bridgePier, bridgeSteel, bridgeGuard, stoneGuard, stoneArch, stoneWall, bridgeSlab, bridgeRail, roadStripe,
                       deckCard, guardCard, stoneGuardCard, pierCard, steelCard, trackBed, trackCrossing,
                       crossingGate, crossingCard, signPost, signCard, hangarCard, truckCard, boatCard,
-                      sevenCard, balillaCard, saloonCard,
+                      sevenCard, balillaCard, saloonCard, tankCard, coachCard, coveredCard, openCard, stakeCard,
                       grassClose, grassTuft, grassCard, grassFarEdge, grassFar, lodCount };
     // Only these models have billboard geometry in the colour pass.
     static constexpr bool farBillboard(size_t kind) {
@@ -342,7 +348,16 @@ public:
     world::CrossingGate crossingState(CrossingId id) const;
     bool setCrossingClosed(CrossingId id,bool close);
     void toggleNearestCrossing();
-    struct Instance { Vector4 positionAngle, sizeTint; };
+    bool benchmarkWithoutTrains=false;
+    std::shared_ptr<trains::Upload> trainUpload;
+    std::shared_ptr<const trains::Slice> trainSlice;
+    std::optional<trains::Atlas> railwayAtlas() const;
+    void detachTrainUpload();
+    void throwNearestPoint() {pickedLever.reset();++pointCommand;}
+    bool pickPointLever(Vector3 eye,Vector3 direction);
+    void recoverTrain() {++recoveryCommand;}
+    std::string takeRailMessage() {return std::exchange(railMessage,{});}
+    using Instance=render::Instance;
     // Two 3D meshes per design. Each rigid part uses the existing 32-byte
     // instance layout: translation + lamp flags, then a unit quaternion.
     static constexpr int trafficDesigns=saloonCard-sevenCard+1;
@@ -400,15 +415,17 @@ public:
         // plus one yaw-independent overhead image.
         static constexpr int trafficStart=objectStart+(sevenCard-hangarCard)*views;
         static constexpr int trafficBearings=24,trafficViews=3*trafficBearings+1;
-        static constexpr int frames=trafficStart+(saloonCard-sevenCard+1)*trafficViews;
-        static int trafficView(Vector3 toEye,float yaw) {
+        static constexpr int trainStart=trafficStart+(saloonCard-sevenCard+1)*trafficViews;
+        static constexpr int trainBearings=16,trainViews=3*trainBearings+1;
+        static constexpr int frames=trainStart+(stakeCard-tankCard+1)*trainViews;
+        static int trafficView(Vector3 toEye,float yaw,int sectors=trafficBearings) {
             constexpr float turn=6.283185307f;
             const float tilt=std::atan2(std::max(0.f,toEye.z),std::hypot(toEye.x,toEye.y));
             const int ring=int(std::round(tilt*12/turn));
-            if(ring>=3) return trafficViews-1;
+            if(ring>=3) return 3*sectors;
             const float bearing=std::atan2(toEye.x,-toEye.y)-yaw;
-            const int sector=int(std::round(bearing*trafficBearings/turn))%trafficBearings;
-            return ring*trafficBearings+(sector+trafficBearings)%trafficBearings;
+            const int sector=int(std::round(bearing*sectors/turn))%sectors;
+            return ring*sectors+(sector+sectors)%sectors;
         }
         static constexpr int layers=fullLayers+(frames-fullLayers+7)/8;
         static_assert(layers<=256);
@@ -440,7 +457,7 @@ public:
         Vector3 centre{};
         float radius=0,halfHeight=0;
     };
-    using CardSources=std::array<std::shared_ptr<const CardSource>,saloonCard-hangarCard+1>;
+    using CardSources=std::array<std::shared_ptr<const CardSource>,stakeCard-hangarCard+1>;
     const CardSources& cardSources() const { return captures; }
     static PlantAtlas foliageAtlas(const std::array<std::vector<SceneVertex>,lodCount>& models,
                                    float lightUp,const CardSources& objects={});
@@ -588,6 +605,9 @@ public:
     // end with the moving parts (getPropellerVertexStart() to getMeshVertexCount()).
     struct BuildTimes {
         double setup{},terrain{},roads{},machinery{},boats{},trucks{},traffic{},hangar{},effects{},lighting{};
+        double railway{},simulation{},geometry{};
+        const char* detail="none";
+        uint64_t railTick{},railUpdates{};
     };
     // Vulkan retains the building and indexes the stand plume. Snapshot
     // callers still receive a triangle list. Views expire at the next build.
@@ -628,47 +648,25 @@ public:
     // the model's vertex array, so the model's indices, primitives and materials draw them.
     const character::Model* getCharacterModel() const { return avatar.get(); }
     const std::vector<CharacterVertex>& getCharacterVertices() const { return characterVertices; }
+    // After the skin job joins, return the previous frame's storage for reuse.
+    void takeCharacterPose(std::vector<CharacterVertex>& pose) { pose.swap(characterVertices); }
     // The engineer's chest, in scene units, for a camera looking at her.
     Vector3 getEngineerFocus() const;
     // The flow obstacle's centre in scene units, or nothing while it is out of the flow.
     std::optional<Vector3> getFlowObstacleFocus() const;
 
     // A light in scene units: its colour is its brightness, range the distance where it has fallen to half.
-    struct PointLight {
-        Vector3 position{};
-        Vector3 color{};
-        float range = 1;
-    };
-    struct ShadowBeam {
-        Vector3 position,axis,up,color;
-        float reach,halfAngle;
-        bool headlight;
-        Vector4 shadowTile; // xy: pixel origin, z: side, w: depth array layer
-        float near_m=.045f;
-        Matrix shadowMatrix(bool relative=false) const;
-    };
-    struct VehicleLights {
-        static constexpr uint32_t side=1024;
-        Vector3 center{};
-        float radius=0; // conservative influence sphere, including lens offsets
-        bool lantern=false;
-        uint32_t count=0;
-        std::array<ShadowBeam,8> faces{};
-        float shadowStrength=1;
-        uint32_t layer() const { return uint32_t(faces.front().shadowTile.w); }
-    };
+    using PointLight=render::Point;
+    using ShadowBeam=render::Beam;
+    using VehicleLights=render::Rig;
     /*
         The light of the last build, in scene units: the hangar's hanging lamp (a spotlight down its shade, its
         brightness the ground power loop's - see SceneState::hangarLampLight), the flames at the exhaust
         outlets, the individual vehicle lamps and the hall bounds.
     */
     struct Lighting {
-        // Camera cutoffs only; beam lengths and physical falloff stay local.
-        static constexpr float drawScale=4.f;
-        static constexpr float trafficDistance_m=48*drawScale;
+        // Only shadow maps have independent camera cutoffs.
         static constexpr float lanternShadow_m=120,workshopShadow_m=80;
-        static constexpr float lanternDistance_m=lanternShadow_m*drawScale;
-        static constexpr float workshopDistance_m=workshopShadow_m*drawScale;
         static float rangeFade(float distance,float limit) {
             return std::clamp((limit-distance)/(.2f*limit),0.f,1.f);
         }
@@ -683,8 +681,7 @@ public:
         // Only the first group needs atlas space or caster selection.
         std::vector<VehicleLights> vehicles,unshadowed;
         void addVehicle(VehicleLights rig);
-        void addTraffic(const traffic::Pose& car,Vector3 eye);
-        uint32_t vehicleLayerCount() const { return vehicles.empty() ? 0u : vehicles.back().layer()+1; }
+        void addTraffic(const traffic::Pose& car);
         Vector3 hallMin{}, hallMax{};
     };
     const Lighting& getLighting() const { return lighting; }
@@ -802,7 +799,17 @@ private:
     const Launch& launchAt(size_t id) const { return id==activeLaunch ? boat : *launches[id].parked; }
     Car& truckAt(size_t id) { return id==activeTruck ? truck : *fleet[id].parked; }
     const Car& truckAt(size_t id) const { return id==activeTruck ? truck : *fleet[id].parked; }
-    void collectTruckLights(const Car& t,float shadowStrength);
+    float buildingCardRange(const view_settings::Scenery& ranges) const {
+        return std::min(buildingRadiusLimit(),ranges.buildingReach()*test_stand::unitsPerMeter);
+    }
+    float vehicleCardRange(const view_settings::Scenery& ranges) const {
+        return std::min(cameraRadius(),buildingCardRange(ranges));
+    }
+    bool cardInRange(SceneryLod card,Vector3 eye,Vector3 position,float reach) const {
+        return captures[card-hangarCard] && Vector3DistanceSqr(eye,position)<reach*reach;
+    }
+    void collectLantern(const Launch& vessel,size_t id);
+    void collectTruckLights(const Car& t,float shadowStrength,size_t id);
     void buildTruck(std::vector<SceneVertex>& mesh,const Car& t,std::vector<SceneVertex>& panes,bool portrait=false);
     bool boatInMeshRange(Vector3 eye,const Launch& b) const;
     bool boatInMeshRange(Vector3 eye) const { return boatInMeshRange(eye,boat); }
@@ -810,7 +817,16 @@ private:
     void buildTrucks(std::vector<SceneVertex>& mesh);
     void updateRoadTraffic(float seconds);
     void buildTraffic();
+    void buildTrains(double dt,BuildTimes* times);
+    std::unique_ptr<trains::Worker<trains::Simulation>> trainWorker;
+    std::weak_ptr<const trains::Network> lastRail;
+    uint64_t railRevision=0,pointCommand=0,recoveryCommand=0;
+    std::optional<Vector3> pickedLever;
+    std::string railMessage;
+    std::set<CrossingId> trainHolds,manualHolds;
     void selectTrafficCards(Vector3 eye,float reach);
+    struct TrainCard {Vector3 p;float yaw;int type;};
+    std::vector<TrainCard> trainCards;
     std::vector<TrafficDraw> trafficDraws;
     std::unique_ptr<traffic::Worker> trafficWorker;
     std::shared_ptr<const traffic::Scenery> trafficScenery;
@@ -1070,6 +1086,8 @@ private:
     std::unique_ptr<CFD_simulation> hallAir;
     std::uint64_t hallAirFollows = 0;    // the instance of the stand's airflow whose propeller loads drive it
     std::vector<SceneVertex> hangarStatic;
+    // The plate vertices are the first range in hangarServices.
+    size_t wallPlateCount=0;
     std::uint64_t hangarRevision = 0;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;

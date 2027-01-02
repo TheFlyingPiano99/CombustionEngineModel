@@ -37,6 +37,17 @@ struct Curve {
     double sourceOffset=0; // metres preceding this window on the original alignment
     double length() const { return stations.back().distance; }
     Station at(double distance) const;
+    // Inverse of the piecewise-linear source mapping used by at().
+    // A clipped span must never snap a train to its nearest endpoint.
+    std::optional<double> distanceAtSource(double parameter) const {
+        if(stations.empty() || !(parameter>=stations.front().sourceParameter &&
+                                parameter<=stations.back().sourceParameter)) return {};
+        auto it=std::ranges::lower_bound(stations,parameter,{},&Station::sourceParameter);
+        if(it->sourceParameter==parameter) return it->distance;
+        const auto& a=it[-1];
+        return std::lerp(a.distance,it->distance,(parameter-a.sourceParameter)/
+                         (it->sourceParameter-a.sourceParameter));
+    }
 };
 
 struct PlanSample {

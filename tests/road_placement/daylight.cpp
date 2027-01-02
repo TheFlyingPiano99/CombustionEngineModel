@@ -18,6 +18,8 @@ void RouteFrameProbe::loadCases(const std::filesystem::path& root) {
         for(const auto& face:data.fixture.ground) for(const auto& p:face)
             snapshot.details.push_back({{float(p.x)*u,float(p.y)*u,(datum+float(p.z))*u},
                                         {0,0,1},{.29f,.42f,.22f,0}});
+        // The extra fixture terrain replaces the game's solid ground.
+        snapshot.detailCasters.resize(snapshot.details.size()/3,1);
         const auto add=[&](std::string suffix,float x,float y,float z,Vector3 direction) {
             views.push_back({data.snapshot,{x*u,y*u,(datum+z)*u},direction,name+"-"+suffix});
         };

@@ -1257,7 +1257,7 @@ inline void paintLand(MapTile& tile,Ground& ground,const Feature& feature,int& b
     fill(tile.cover,readPaths(feature.geometry,feature.extent,budget),cover,budget);
 }
 
-using ProjectPath=void(*)(TileKey,Path&);
+using ProjectPath=void(*)(TileKey,Path&,bool rail);
 inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Ground& ground,bool detailOnly,
                   bool footprintsOnly=false,ProjectPath project=nullptr) {
     visitLayer(input,[&](auto name) {
@@ -1341,7 +1341,7 @@ inline void layer(MapTile& tile, Reader input, int& budget, Routes& routes,Groun
             auto flow=feature.flow;
             flow.motorway=kind=="motorway"; // trunks have the same mesh width, not the same rules
             for (auto& path:paths) {
-                if(project) project(tile.key,path);
+                if(project) project(tile.key,path,rail);
                 const unsigned first=Routes::header+unsigned(routes.segments.size());
                 routes.add(tile,path,width,rail,bridge,budget,0,{.unpaved=!rail && dirt},feature.routeLayer,flow);
                 const unsigned end=Routes::header+unsigned(routes.segments.size());

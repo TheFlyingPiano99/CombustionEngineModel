@@ -39,7 +39,7 @@
         return int(down(row.inKey))-int(down(row.outKey));
     }
     float lineHint=0;
-    const char* lineMessage="";
+    std::string lineMessage;
 
     const LineMarker* closestMarker(Vector2 mouse) const {
         const LineMarker* best=nullptr;

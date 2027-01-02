@@ -1,0 +1,13 @@
+llvmpipe (LLVM 19.1.7, 256 bits) driver=1 timestamp_ns=1 warmup=3 pairs=24
+empty intersections/pixel: current=0 summary=0 fine=0 candidates=0
+empty matched 2073600 pixels, peak R=0
+small intersections/pixel: current=2 summary=1 fine=0.100247 candidates=0.100247
+small matched 2073600 pixels, peak R=0.0243061
+partial intersections/pixel: current=141 summary=5 fine=3.9187 candidates=7.58031
+partial matched 2073600 pixels, peak R=0.0243114
+sparse intersections/pixel: current=512 summary=16 fine=7.12444 candidates=27.8193
+sparse matched 2073600 pixels, peak R=0.0305107
+shuffled intersections/pixel: current=512 summary=16 fine=270.592 candidates=27.8193
+shuffled matched 2073600 pixels, peak R=0.0305107
+overlap intersections/pixel: current=512 summary=16 fine=512 candidates=16384
+overlap matched 1024 pixels, peak R=0.240527

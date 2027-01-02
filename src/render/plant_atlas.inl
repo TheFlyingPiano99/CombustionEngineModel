@@ -366,9 +366,11 @@ Scene::PlantAtlas Scene::foliageAtlas(const std::array<Mesh,lodCount>& models,fl
         for(const auto& v:src->mesh)
             mesh.push_back({v.position,v.normal,v.material.x,v.material.y,float(i!=0 && v.material.w==-18),v.material.z});
         const int car=int(i)-(sevenCard-hangarCard);
-        const int first=car<0 ? Atlas::objectStart+int(i)*Atlas::views : Atlas::trafficStart+car*Atlas::trafficViews;
-        const int bearings=car<0 ? Atlas::bearings : Atlas::trafficBearings;
-        const int views=car<0 ? Atlas::views : Atlas::trafficViews;
+        const int train=car-trafficDesigns;
+        const int first=train>=0 ? Atlas::trainStart+train*Atlas::trainViews :
+            car<0 ? Atlas::objectStart+int(i)*Atlas::views : Atlas::trafficStart+car*Atlas::trafficViews;
+        const int bearings=train>=0 ? Atlas::trainBearings : car<0 ? Atlas::bearings : Atlas::trafficBearings;
+        const int views=train>=0 ? Atlas::trainViews : car<0 ? Atlas::views : Atlas::trafficViews;
         for(int view=0;view<views;++view) {
             const int frame=first+view;
             auto* p=result.pixels.data()+Atlas::layer(frame)*Atlas::layerPixels+Atlas::offset(frame);

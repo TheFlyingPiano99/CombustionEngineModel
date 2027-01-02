@@ -41,8 +41,33 @@ struct RouteFrustum {
 struct DrawRanges {
     struct Group { Vector3 centre,half; uint32_t end; };
     std::vector<Group> groups;
+    struct Span { uint32_t first,end; };
+    std::vector<Span> casters;
+
+    // Coalesce in upload order. Shadow views reuse the colour buffer and
+    // skip all group tests on an entirely ground-level range.
+    void addCaster(uint32_t first,uint32_t count) {
+        if(!casters.empty() && casters.back().end==first) casters.back().end+=count;
+        else casters.push_back({first,first+count});
+    }
+    void routeVisible(const RouteFrustum& view,bool shadow,auto draw) const {
+        if(!shadow) return visible(view,draw);
+        if(casters.empty()) return;
+        auto it=casters.begin();
+        visible(view,[&](uint32_t first,uint32_t count) {
+            const uint32_t limit=first+count;
+            while(it!=casters.end() && it->first<limit) {
+                const auto start=std::max(first,it->first);
+                const auto end=std::min(limit,it->end);
+                if(start<end) draw(start,end-start);
+                if(it->end>limit) break;
+                ++it;
+            }
+        },casters.front().first,casters.back().end);
+    }
 
     void build(size_t count,size_t stride,auto visit) {
+        groups.clear();
         groups.reserve((count+stride-1)/stride);
         for(size_t first=0;first<count;first+=stride) {
             Vector3 lo{INFINITY,INFINITY,INFINITY},hi{-INFINITY,-INFINITY,-INFINITY};
@@ -57,14 +82,18 @@ struct DrawRanges {
         }
     }
 
-    void visible(const RouteFrustum& view,auto draw) const {
-        uint32_t first=0,end=0;
+    // A shadow pass can start or end inside a group. Keep the row
+    // restriction even if an adjacent group also intersects this frustum.
+    void visible(const RouteFrustum& view,auto draw,uint32_t first=0,uint32_t limit=UINT32_MAX) const {
+        auto end=first;
         for(const auto& g:groups) {
+            if(g.end<=first) continue;
             if(!view.intersects(g.centre,g.half)) {
                 if(end>first) draw(first,end-first);
                 first=g.end;
             }
-            end=g.end;
+            end=std::min(g.end,limit);
+            if(end==limit) break;
         }
         if(end>first) draw(first,end-first);
     }
@@ -92,6 +121,12 @@ inline bool canUpload(std::uint64_t allocation,std::uint64_t processFree,
     return allocation<=processFree && deviceUsed<=deviceLimit && allocation<=deviceLimit-deviceUsed;
 }
 
+// Adjacent 16 m refreshes often differ by just a few primitives. Bound
+// reserve space by the immutable source, with no overflow near SIZE_MAX.
+inline size_t refreshCapacity(size_t used,size_t available) {
+    return used>=available ? used : used+std::min(used/8,available-used);
+}
+
 // One allocation contains the indexed wearing surface, non-contact
 // triangles and the exact index stream addressed by Drawing::contact.
 struct Upload {
@@ -113,6 +148,15 @@ struct Upload {
     size_t detailCount() const {return slice?slice->detailCount:source->details.size();}
     size_t prismCount() const {return slice?slice->prismCount:source->prisms.size();}
     size_t indexCount() const {return slice?slice->indexCount:source->drawing.indices.size();}
+    // A compact snapshot materializes its facets only during selection.
+    // Include them in reserve limits without changing the raw copy offsets.
+    size_t sourceDetails() const {
+        return source->details.size()+(source->compactDetails ? route_inspection::detailVertexCount(*source->product) : 0);
+    }
+    size_t sourceBytes() const {
+        return (source->drawing.vertices.size()+sourceDetails())*sizeof(SceneVertex)+
+               source->drawing.indices.size()*sizeof(uint32_t)+source->prisms.size()*sizeof(route_inspection::Prism);
+    }
     // Keep triangles crossing the disk edge and compact their referenced
     // vertices. Neither the collision drawing nor the F8 snapshot is edited.
     void select(Vector2 eye,float units,const Slice* previous=nullptr) {
@@ -120,10 +164,10 @@ struct Upload {
         // repeatedly reallocating and copying tens of MB on the upload worker.
         auto next=std::make_shared<Slice>();
         if(previous) {
-            next->vertices.reserve(previous->vertexCount);
-            next->indices.reserve(previous->indexCount);
-            next->details.reserve(previous->detailCount);
-            next->prisms.reserve(previous->prismCount);
+            next->vertices.reserve(refreshCapacity(previous->vertexCount,source->drawing.vertices.size()));
+            next->indices.reserve(refreshCapacity(previous->indexCount,source->drawing.indices.size()));
+            next->details.reserve(refreshCapacity(previous->detailCount,sourceDetails()));
+            next->prisms.reserve(refreshCapacity(previous->prismCount,source->prisms.size()));
         }
         slice=std::move(next);
         slice->centre=eye;
@@ -145,6 +189,8 @@ struct Upload {
         for(size_t i=0;i+2<mesh.indices.size();i+=3) {
             auto point=[&](size_t k){return mesh.vertices[mesh.indices[i+k]].position;};
             if(!touches(point(0),point(1),point(2))) continue;
+            if(!source->raisedFaces.empty() && source->raisedFaces[i/3])
+                slice->pavement.addCaster(uint32_t(slice->indices.size()),3);
             // Count actual selected faces, including those from a combined
             // district. A partially intersecting disk may select no faces.
             if(source->cell) slice->tiles.insert(source->centre);
@@ -162,19 +208,30 @@ struct Upload {
                 slice->indices.push_back(remap[id]);
             }
         }
-        if(source->compactDetails)
-            route_inspection::selectDetails(*source,slice->details,eye,reach);
+        if(source->compactDetails) {
+            std::vector<uint8_t> casters;
+            route_inspection::selectDetails(*source,slice->details,casters,eye,reach);
+            for(size_t i=0;i<casters.size();++i)
+                if(casters[i]) slice->trim.addCaster(uint32_t(3*i),3);
+        }
         const auto& d=source->details;
-        for(size_t i=0;i+2<d.size();i+=3)
-            if(touches(d[i].position,d[i+1].position,d[i+2].position))
-                slice->details.insert(slice->details.end(),d.begin()+i,d.begin()+i+3);
-        for(const auto& part:source->prisms) {
+        for(size_t i=0;i+2<d.size();i+=3) {
+            if(!touches(d[i].position,d[i+1].position,d[i+2].position)) continue;
+            if(!source->detailCasters.empty() && source->detailCasters[i/3])
+                slice->trim.addCaster(uint32_t(slice->details.size()),3);
+            slice->details.insert(slice->details.end(),d.begin()+i,d.begin()+i+3);
+        }
+        for(size_t i=0;i<source->prisms.size();++i) {
+            const auto& part=source->prisms[i];
             const auto& corners=part.corners;
             const auto x=std::ranges::minmax(corners,{},&Vector3::x);
             const auto y=std::ranges::minmax(corners,{},&Vector3::y);
             const float dx=std::clamp(eye.x,x.min.x,x.max.x)-eye.x;
             const float dy=std::clamp(eye.y,y.min.y,y.max.y)-eye.y;
-            if(dx*dx+dy*dy<=reach*reach) slice->prisms.push_back(part);
+            if(dx*dx+dy*dy>reach*reach) continue;
+            if(!source->prismCasters.empty() && source->prismCasters[i])
+                slice->structures.addCaster(uint32_t(slice->prisms.size()),1);
+            slice->prisms.push_back(part);
         }
         slice->prismCount=slice->prisms.size();
         slice->vertexCount=slice->vertices.size();

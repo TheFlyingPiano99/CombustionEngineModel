@@ -1,4 +1,5 @@
 #include "fbx_writer.hpp"
+#include "railway/stock.hpp"
 #include "render/scene.hpp"
 #include "mechanics/propeller.hpp"
 #include "workshop/workshop_layout.hpp"
@@ -20,6 +21,7 @@ using fbx::Parts;
 #include "passenger.inl"
 #include "winch.inl"
 #include "vehicles.inl"
+#include "railway.inl"
 
 Parts compassParts();
 Parts mapParts();
@@ -48,6 +50,9 @@ void generate(const std::filesystem::path& directory) {
         }
         ++files;
     };
+    for(unsigned i=0;i<std::size(trains::fleet);++i)
+        save(std::string(trains::fleet[i].model),rail_art::vehicle(trains::Type(i)));
+    save("rail-station",rail_art::scenery());
     Parts crate;
     const Vector4 oak{.54f,.277f,.092f,.06f},sun{.70f,.40f,.156f,.04f},end{.34f,.153f,.051f,.1f};
     box(crate["Slats"],{},{.268f,.268f,.268f},end);

@@ -18,10 +18,11 @@ inline mvt::Path tilePath(TileKey key,std::span<const PlanSample> plan) {
 
 // First paint can precede neighbourhood assembly. Keep the source bytes
 // intact so joining tile seams never fits a curve through sampled strokes.
-inline void projectTileCurve(TileKey key,mvt::Path& path) {
+inline void projectTileCurve(TileKey key,mvt::Path& path,bool rail) {
     if(key.zoom!=generalZoom || path.size()<3) return;
     constexpr double scale=1<<(elevationZoom-generalZoom);
     Way way{};
+    way.attributes.mode=rail?Mode::rail:Mode::road;
     way.points.reserve(path.size());
     for(auto p:path) {
         XY q{(key.x+double(p.x)/MapTile::side)*scale,(key.y+double(p.y)/MapTile::side)*scale};

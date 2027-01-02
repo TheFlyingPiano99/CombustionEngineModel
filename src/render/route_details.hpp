@@ -1,54 +1,38 @@
 #pragma once
 #include "render/route_draw.hpp"
+#include "render/fbx_model.hpp"
+#include "render/route_steel.hpp"
 
 namespace SimulatorSandbox {
 
 namespace route_draw {
-constexpr double gauge=trackGauge,headWidth=railHeadWidth,pitch=.65,sleeperHeight=.075;
-enum class Kind { timber,web,steel,foundation,girder,pier,guard };
-struct Detail {
-    Kind kind;
-    size_t route;
-    std::array<Vec,4> top,bottom;
+// The route renderer uses compact prisms. Read each box from its FBX
+// rest shape once, then seat the timber in four sections on the pavement.
+struct TieProfile {
+    struct Box {
+        Vec lo,hi;
+        Vector4 colour;
+        Box(const fbx::Triangles& vertices,size_t first) {
+            const auto v=vertices.at(first);
+            lo=hi={v.position.x,v.position.y,v.position.z};
+            colour=v.material;
+            for(size_t i=first;i<first+36;++i) {
+                auto p=vertices.at(i).position;
+                lo={std::min(lo.x,double(p.x)),std::min(lo.y,double(p.y)),std::min(lo.z,double(p.z))};
+                hi={std::max(hi.x,double(p.x)),std::max(hi.y,double(p.y)),std::max(hi.z,double(p.z))};
+            }
+        }
+    };
+    Box tie;
+    std::vector<Box> clips;
+    explicit TieProfile(const fbx::Model& model):tie(model.require("Sleeper"),0) {
+        const auto& parts=model.require("Clip");
+        for(size_t i=0;i<parts.size();i+=36) clips.emplace_back(parts,i);
+    }
 };
-struct Details {
-    std::vector<Detail> parts;
-    void prism(Kind kind,size_t route,Vec a,Vec b,Vec c,Vec d,double depth) {
-        Vec down{0,0,-depth};
-        parts.push_back({kind,route,{a,b,c,d},{a+down,b+down,c+down,d+down}});
-    }
-    void beam(Kind kind,size_t route,Vec a,Vec b,double width,double depth) {
-        const auto side=unit(cross({0,0,1},b-a),{1,0,0})*(.5*width);
-        prism(kind,route,a-side,b-side,b+side,a+side,depth);
-    }
-};
-struct RailRing {
-    std::array<Vec,2> inner,outer;
-    Vec middle;
-};
-inline RailRing ringAt(const Station& p) {
-    auto side=cross(p.up,p.tangent);
-    RailRing result;
-    result.middle=p.position;
-    for(int k=0;k<2;++k) {
-        const double sign=k?1:-1;
-        result.inner[k]=p.position+side*(sign*.5*gauge);
-        result.outer[k]=p.position+side*(sign*(.5*gauge+headWidth));
-    }
-    return result;
-}
-
-// Keep one through pair. The terminating branch already has the
-// through tangent, bank and position from fitTurnouts.
-inline void steel(Details& out,size_t route,const RailRing& a,const RailRing& b) {
-    for(int k=0;k<2;++k) {
-        auto i=a.inner[k],j=b.inner[k],p=a.outer[k],q=b.outer[k];
-        if(!k) {std::swap(i,p); std::swap(j,q);}
-        out.prism(Kind::steel,route,i,j,q,p,.034);
-        const Vec drop{0,0,.034};
-        out.beam(Kind::web,route,(i+p)*.5-drop,(j+q)*.5-drop,.018,
-                 headAboveBed-.034-sleeperHeight);
-    }
+inline const TieProfile& tieProfile() {
+    static const TieProfile definition(fbx::asset("rail-station"));
+    return definition;
 }
 template<class Vertex>
 std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolution& network,
@@ -61,34 +45,54 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
     std::vector<size_t> owner(sections.size(),sheets.size());
     for(size_t i=0;i<sheets.size();++i)
         for(auto id:sheets[i].sections) owner[id]=i;
+    std::vector<std::vector<SwitchLeg>> switches(network.curves.size());
+    for(const auto& turnout:network.turnouts) {
+        SwitchLayout layout(turnout,network.curves);
+        if(!layout.fitted) continue;
+        for(auto& leg:layout.legs) {
+            switches[leg.route].push_back(leg);
+            checkRail(out,network.curves[leg.route],leg);
+        }
+#if !ENGINE_RAILWAY
+        blades(out,network.curves,layout,0);
+#endif
+    }
     for(size_t id=0;id<network.curves.size();++id) {
         auto& curve=network.curves[id];
         if(curve.source.mode!=Mode::rail) continue;
         std::vector<double> knots;
         for(auto& station:curve.stations) knots.push_back(station.distance);
         for(auto& t:network.turnouts) if(t.through==id) knots.push_back(t.throughDistance);
+        for(auto& leg:switches[id]) for(double run:{leg.heel,leg.wing,leg.nose,leg.nose+leg.taper})
+            knots.push_back(std::clamp(leg.distance(run),0.,curve.length()));
         std::ranges::sort(knots);
         for(size_t i=1;i<knots.size();++i) {
             double from=knots[i-1],to=knots[i];
             if(to-from<1e-8) continue;
-            auto a=curve.at(from),b=curve.at(to);
-            const double angle=std::acos(std::clamp(dot(cross(a.up,a.tangent),cross(b.up,b.tangent)),-1.,1.));
-            const int n=std::max(1,int(std::ceil(std::max((to-from)/pitch,angle/.035))));
-            auto prev=ringAt(a);
-            for(int j=1;j<=n;++j) {
-                auto next=ringAt(curve.at(std::lerp(from,to,double(j)/n)));
-                steel(out,id,prev,next);
-                prev=next;
+            int mask=3;
+            for(auto& leg:switches[id]) {
+                double mid=(from+to)*.5;
+                if(leg.blade(mid) || leg.slot(mid)) mask&=~(1<<leg.face());
             }
+            railSpans(curve,from,to,[&](double lo,double hi,RailRing a,RailRing b) {
+                for(auto& leg:switches[id]) {
+                    frog(a,leg,lo);
+                    frog(b,leg,hi);
+                }
+                steel(out,id,a,b,mask);
+            });
         }
         // Split the timber across its width to seat it on the actual
         // banked mesh at both rail seats and at the ends. Embedded bays
         // hide the sleeper and web below the common wearing surface.
         // Keep the 65 cm grid anchored to the source when a window moves.
-        const auto firstTie=std::ceil((curve.sourceOffset+.12)/pitch-.5);
+        const auto& profile=tieProfile();
+        const auto& shape=profile.tie;
+        const double depth=shape.hi.z-shape.lo.z;
+        const auto firstTie=std::ceil((curve.sourceOffset-shape.lo.x)/pitch-.5);
         for(double tie=firstTie;;++tie) {
             const double s=(tie+.5)*pitch-curve.sourceOffset;
-            if(s+.12>=curve.length()) break;
+            if(s+shape.hi.x>=curve.length()) break;
             auto at=curve.at(s);
             bool common=false;
             for(auto& t:network.turnouts) if(t.branch==id) {
@@ -101,14 +105,18 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
                 if(length(at.position-near.position)<2.58) common=true;
             }
             if(common) continue;
-            double extent=std::min(1.29,at.halfWidth-.02);
+            double extent=std::min(shape.hi.y,at.halfWidth-.02);
+            // Continue the host timber under both paths while the branch
+            // has no separate tie. The widened formation limits its span.
+            for(auto& leg:switches[id]) if(leg.run(s)>=0 && leg.run(s)<leg.nose+1)
+                extent=std::min(at.halfWidth-.02,shape.hi.y+.49);
             constexpr double axis=(gauge+headWidth)*.5;
             if(extent<=axis) return {};
             const double offsets[]{-extent,-axis,0.,axis,extent};
             Vec seats[2][5];
             bool embedded=false;
             for(int r=0;r<2;++r) {
-                const double distance=s+(r?.12:-.12);
+                const double distance=s+(r?shape.hi.x:shape.lo.x);
                 auto station=curve.at(distance);
                 std::optional<size_t> sheet;
                 if(!sheets.empty()) {
@@ -133,13 +141,22 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
                     }
                     // Small ballast variations are normal on a bank. Omit
                     // only bays where the timber would intersect the rail head.
-                    embedded|=contact->height+sleeperHeight>p.z-.034;
-                    seats[r][k]={p.x,p.y,contact->height+sleeperHeight};
+                    embedded|=contact->height+depth>p.z-.034;
+                    seats[r][k]={p.x,p.y,contact->height+depth};
                 }
             }
             if(embedded) continue;
             for(int k=0;k<4;++k) out.prism(Kind::timber,id,seats[0][k],seats[1][k],
-                                         seats[1][k+1],seats[0][k+1],sleeperHeight);
+                                         seats[1][k+1],seats[0][k+1],depth);
+            for(const auto& clip:profile.clips) {
+                auto corner=[&](double x,double y) {
+                    const int k=y<0?1:3;
+                    Vec seat=seats[0][k]+(seats[1][k]-seats[0][k])*((x-shape.lo.x)/(shape.hi.x-shape.lo.x));
+                    return seat+cross(at.up,at.tangent)*(y-offsets[k])+Vec{0,0,clip.hi.z};
+                };
+                out.prism(Kind::clip,id,corner(clip.lo.x,clip.lo.y),corner(clip.hi.x,clip.lo.y),
+                    corner(clip.hi.x,clip.hi.y),corner(clip.lo.x,clip.hi.y),clip.hi.z-clip.lo.z);
+            }
         }
     }
     return out;

@@ -2,8 +2,11 @@
 #include "delivery/publication.hpp"
 #include "electrical/workshop_power.hpp"
 #include "render/scene.hpp"
+#include "render/forward_plus.hpp"
 #include "render/route_preload_worker.hpp"
 #include "car/traffic.hpp"
+#include "railway/runtime.hpp"
+#include "railway/models.hpp"
 #include "render/sky_lighting.hpp"
 #include "render/sun_shadows.hpp"
 #include "workshop/workshop_layout.hpp"
@@ -1992,7 +1995,11 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
     // Outside the existing interior range no cloth, cables or stand
     // particles will be drawn. Keep the engine and weather clocks live.
     const float workshopDistance=Vector3Length(observer)/unitsPerMeter;
+    // Only the live renderer supplies a view cone. Keep the public mesh
+    // snapshot complete, including when a caller has set an inspection eye.
+    const bool cameraCull=workshopDraw && frameSeconds>=0 && !planetOverview;
     const bool background=(road && outsideView({},4.f)) ||
+        (cameraCull && workshopDistance>16 && outsideView({},16.f)) ||
         (frameSeconds>=0 && workshopDistance>=Lighting::workshopShadow_m);
     const float propellerDiameter_m = state.propellerDiameter_m > 0 ? state.propellerDiameter_m : 2.1f;
     if (!sampled || state.time_s < previous.time_s || !engineer
@@ -2249,6 +2256,7 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
             if(cablesJob.valid()) cablesJob.get();
             hangarServices.clear();
             wallPlateMesh(hangarServices,plates,hall.floor_m);
+            wallPlateCount=hangarServices.size();
             buildHangar(hangarServices,state);
             // Both the rake and the exhaust use the same ring topology.
             // Build a single indexed stream in their original blend order.
@@ -2301,9 +2309,14 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
     }
     // Only cull a solitary docked launch. Moving boats, tow lines and
     // the dock still participate in the world independently of the view.
-    if(!road || launches.size()!=1 || !boat.layout || boat.aboard || boat.adrift || boat.tow ||
-       boat.rig.winch.connected() || !outsideView(boatPosition(),12.f))
+    if((!road && !cameraCull) || launches.size()!=1 || !boat.layout || boat.aboard || boat.adrift || boat.tow ||
+       boat.rig.winch.connected() || boat.rig.mooring.deployed() || boat.rig.anchor.deployed() ||
+       !outsideView(boatPosition(),12.f)) {
         buildLaunches(vertices);
+    } else if(renderBoat && !launches[activeLaunch].distant) {
+        // The hull is outside the view but its lantern can still light the dock.
+        collectLantern(boat,activeLaunch);
+    }
     boatEnd = vertices.size();
     buildMoorings(vertices);
     mark(&BuildTimes::boats);
@@ -2330,6 +2343,8 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
         vertices.insert(vertices.end(),standVertices.begin(),standVertices.end());
     }
     mark(&BuildTimes::machinery);
+    buildTrains(frameSeconds,times);
+    mark(&BuildTimes::railway);
     const bool renderTruck=detailedTruck;
     hangarStart=vertices.size();
     if(detailedWorkshop) {
@@ -2342,7 +2357,16 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
         if(services.valid()) {
             services.get();
             vertices.insert(vertices.end(),hangarServices.begin(),hangarServices.end());
-        } else wallPlateMesh(vertices,plates,hall.floor_m);
+        } else {
+            // The exterior still shows and shadows the moving wall plates.
+            // Reuse their last pose while the interior simulation is asleep.
+            if(!wallPlateCount) {
+                hangarServices.clear();
+                wallPlateMesh(hangarServices,plates,hall.floor_m);
+                wallPlateCount=hangarServices.size();
+            }
+            vertices.insert(vertices.end(),hangarServices.begin(),hangarServices.begin()+wallPlateCount);
+        }
     }
     mark(&BuildTimes::hangar);
     const auto effectsStart=last;
@@ -4229,7 +4253,7 @@ bool Scene::buildingPatchVisible(const BuildingPatch& patch) const {
     const float distance=Vector3Distance(lastEye,patch.center);
     if(distance>std::min(buildingRadiusLimit(),lastRanges.buildingReach()*unitsPerMeter)+patch.radius)
         return false;
-    const auto& outer=sun_shadow::levels.back();
+    constexpr auto outer=sun_shadow::levels(unitsPerMeter).back();
     const float margin=50*unitsPerMeter;
     const float nearby=std::max(lastRanges.treeTransition()*unitsPerMeter,
         std::hypot(outer.radius+margin,outer.halfDepth()+margin));
@@ -4276,7 +4300,7 @@ void Scene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix
         const auto d=Vector4Subtract(sides[i],grassPlanes[i]);
         changed|=d.x*d.x+d.y*d.y+d.z*d.z>.0025f;
     }
-    const float buildingRange=std::min(buildingRadiusLimit(),ranges.buildingReach()*unitsPerMeter);
+    const float buildingRange=buildingCardRange(ranges);
     // A stationary free camera can still see a moving or sinking vehicle.
     // Refresh vehicle and workshop cards inside the scenery reuse guard.
     const auto selectObjects=[&] {
@@ -4284,7 +4308,7 @@ void Scene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix
         const auto object=[&](SceneryLod card,Vector3 pos,float yaw,float reach) {
             const auto& src=captures[card-hangarCard];
             auto& batch=batches[card];
-            if(!src || Vector3DistanceSqr(eye,pos)>=reach*reach) {
+            if(!cardInRange(card,eye,pos,reach)) {
                 moved|=!batch.empty();
                 batch.clear();
                 return;
@@ -4301,7 +4325,7 @@ void Scene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix
         if(!planetOverview && !remoteFlight()) {
             if(!sailingFrame && !detailedWorkshop) object(hangarCard,{},0,buildingRange);
         }
-        const float reach=std::min(cameraRadius(),buildingRange);
+        const float reach=vehicleCardRange(ranges);
         moved|=selectVehicleCards(eye,reach,boatCard);
         moved|=selectVehicleCards(eye,reach,truckCard);
         selectTrafficCards(eye,reach);
@@ -4323,7 +4347,7 @@ void Scene::selectScenery(Vector3 eye,view_settings::Scenery ranges,const Matrix
     const float treeRange=std::min(localRadius,ranges.treeReach()*unitsPerMeter);
     // Keep off-screen casters for the entire cascaded shadow volume,
     // including the largest crown, culling margin and camera motion.
-    const auto& outer=sun_shadow::levels.back();
+    constexpr auto outer=sun_shadow::levels(unitsPerMeter).back();
     const float margin=50*unitsPerMeter;
     const float nearby=std::max(ranges.treeTransition()*unitsPerMeter,
         std::hypot(outer.radius+margin,outer.halfDepth()+margin));
@@ -4614,7 +4638,7 @@ std::array<std::vector<SceneVertex>,Scene::lodCount> Scene::sceneryModels() {
     tube(crown,{0,0,.57f},{0,0,.32f},.85f,0.f,endWood,false,6);
     tube(crown,{0,0,.57f},{0,0,1},.85f,0.f,endWood,false,6);
     crossingModels(models[crossingGate],models[crossingCard]);
-    for(int i=hangarCard;i<=saloonCard;++i)
+    for(int i=hangarCard;i<=stakeCard;++i)
         quad(models[i],{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{float(i-hangarCard),0,0,-22});
     trafficModels(models[signPost],models[signCard]);
     grassModels(models);
@@ -6629,6 +6653,11 @@ void Scene::resetTerrainFrame(bool projectionChanged) {
     trafficScenery.reset();
     trafficPoses.clear();
     trafficWorker.reset();
+    // The railway worker retains its route and reprojects it on the next origin sample.
+    trainHolds.clear();
+    manualHolds.clear();
+    lastRail.reset();
+    ++railRevision;
     barriers.clear();
     posts.clear();
     postCentre.reset();
@@ -7192,6 +7221,7 @@ void Scene::resetHangar(const SceneState<float>& state, float propellerDiameter_
     hall = hangar::hall(state.model, propellerDiameter_m);
     footings={};
     plates = hangar::wallPlates(hall);
+    wallPlateCount=0;
     hallAir.reset();
     hallAirFollows = 0;
     const auto stand = test_stand::layout(state.model);
@@ -7342,6 +7372,7 @@ void Scene::advanceHangar(float dt, const SceneState<float>& state, CFD_simulati
     const hangar::AirSampler sampler{field && !field->empty() ? field.get() : nullptr,
                                      hallField && !hallField->empty() ? hallField.get() : nullptr};
     const float density = field ? field->density_kg_m3 : hangar::airDensity_kg_m3;
+    wallPlateCount=0;
     for (auto& plate : plates) {
         plate.step(dt, sampler.hall ? hangar::plateAir(plate, *sampler.hall) : hangar::WallPlate::Air{}, density);
     }
@@ -7401,30 +7432,8 @@ void Scene::buildLamp(std::vector<SceneVertex>& mesh, const SceneState<float>& s
 
 #include "render/fishing_gear.inl"
 #include "car/car.inl"
-// Each truck fits two 512 px headlights above six 256 px rear emitters.
-// Each launch needs only half a layer: six 256 px cube faces in two rows.
-// All positions are in layer-local pixels; lights never share a depth tile.
 void Scene::Lighting::addVehicle(VehicleLights rig) {
-    if(!rig.count) return;
-    if(rig.shadowStrength<=0) {
-        unshadowed.push_back(rig);
-        return;
-    }
-    const bool paired=rig.lantern && !vehicles.empty() && vehicles.back().lantern &&
-                      vehicles.back().faces.front().shadowTile.y==0;
-    const float layer=float(paired ? vehicles.back().layer() : vehicleLayerCount());
-    constexpr float large=VehicleLights::side/2,small=large/2;
-    const float row=rig.lantern && !paired ? 0.f : large;
-    unsigned head=0,other=0;
-    for(unsigned i=0;i<rig.count;++i) {
-        auto& beam=rig.faces[i];
-        if(beam.headlight) beam.shadowTile={large*head++,0,large,layer};
-        else {
-            beam.shadowTile={small*(other%4),row+small*(other/4),small,layer};
-            ++other;
-        }
-    }
-    vehicles.push_back(rig);
+    if(rig.count) (rig.shadowStrength>0 ? vehicles : unshadowed).push_back(rig);
 }
 
 #include "render/truck.inl"
@@ -7432,6 +7441,7 @@ void Scene::Lighting::addVehicle(VehicleLights rig) {
 #include "render/fishing_boat.inl"
 #include "render/truck_fleet.inl"
 #include "render/traffic.inl"
+#include "render/trains.inl"
 #include "render/delivery.inl"
 #include "render/winch.inl"
 #include "render/boat_lines.inl"
@@ -7533,7 +7543,7 @@ void Scene::updateLighting(const SceneState<float>& state) {
     // Keep the spotlight and flame lights without rebuilding the interior.
     const float distance=Vector3Length(observer)/unitsPerMeter;
     lighting.lampShadow=workshopInterior && light>0 ? Lighting::rangeFade(distance,Lighting::workshopShadow_m) : 0;
-    if (!renderWorkshop || distance>=Lighting::workshopDistance_m) {
+    if (!renderWorkshop || (!detailedWorkshop && !cardInRange(hangarCard,observer,{},buildingCardRange(objectRanges)))) {
         lighting.lamp.color={};
         return;
     }
@@ -7551,7 +7561,7 @@ void Scene::updateLighting(const SceneState<float>& state) {
         const Vector3 local = Vector3Add(outlet.rim, Vector3Scale(outlet.axis, 0.25f * outlet.size));
         const Vector3 at = Vector3Add(Vector3Transform(local, rotation), offset);
         lighting.flames.push_back({at,Vector3Scale({0.78f,0.50f,1.0f},1.4f*std::sqrt(flame)*flicker),
-                                   (0.5f+1.5f*std::sqrt(flame))*unitsPerMeter});
+                                   (0.5f+1.5f*std::sqrt(flame))*unitsPerMeter,outlet.route});
     }
 }
 

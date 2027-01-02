@@ -256,6 +256,7 @@ void keepGeometryTile(Snapshot& tile) {
                std::max({a.y,b.y,d.y})>=(c.y-r)*scale && std::min({a.y,b.y,d.y})<(c.y+r)*scale;
     };
     route_draw::Drawing<SceneVertex> local;
+    std::vector<uint8_t> raised,casters;
     local.units=draw.units;
     std::vector<uint32_t> ids(draw.vertices.size(),UINT32_MAX),faces(draw.indices.size()/3,UINT32_MAX);
     tile.geometryTiles.try_emplace(c);
@@ -267,6 +268,7 @@ void keepGeometryTile(Snapshot& tile) {
             if(!overlaps(face[0],face[1],face[2],1.)) continue;
             const auto offset=uint32_t(local.indices.size());
             faces[i/3]=offset;
+            if(!tile.raisedFaces.empty()) raised.push_back(tile.raisedFaces[i/3]);
             if constexpr(!leanCache) if(faceCell(face)==c) tile.geometryTiles[c].push_back(offset);
             for(size_t j=0;j<3;++j) {
                 auto source=draw.indices[i+j];
@@ -285,18 +287,24 @@ void keepGeometryTile(Snapshot& tile) {
             for(auto old:it->second) if(faces[old/3]!=UINT32_MAX) local.cells[key].push_back(faces[old/3]);
     }
     draw=std::move(local);
+    tile.raisedFaces=std::move(raised);
     std::vector<SceneVertex> kept;
     for(size_t i=0;i+2<tile.details.size();i+=3) {
         auto tri=tile.details.begin()+i;
-        if(overlaps(tri[0].position,tri[1].position,tri[2].position,unit)) kept.insert(kept.end(),tri,tri+3);
+        if(overlaps(tri[0].position,tri[1].position,tri[2].position,unit)) {
+            kept.insert(kept.end(),tri,tri+3);
+            if(!tile.detailCasters.empty()) casters.push_back(tile.detailCasters[i/3]);
+        }
     }
     tile.details=std::move(kept);
+    tile.detailCasters=std::move(casters);
     if(draw.indices.empty() || (!leanCache && tile.geometryTiles[c].empty())) tile.geometryTiles.clear();
 }
 
 size_t footprint(const Snapshot& s) {
     const auto& d=s.drawing;
     size_t n=sizeof(s)+bytes(s.tested.sections)+bytes(s.tested.hits)+bytes(s.groups)+bytes(s.modes)+
+        bytes(s.raisedFaces)+bytes(s.detailCasters)+bytes(s.prismCasters)+
         bytes(s.buried)+bytes(s.prisms)+bytes(s.details)+bytes(s.sharp)+bytes(s.rounded)+bytes(d.vertices)+bytes(d.indices)+bytes(d.first);
     if(s.curves) {
         n+=bytes(*s.curves);
@@ -314,6 +322,11 @@ size_t footprint(const Snapshot& s) {
     if(s.product || s.districtOnly) {
         const auto& roads=s.product?*s.product->traffic:*s.districtOnly;
         n+=sizeof(roads)+bytes(roads.lanes)+bytes(roads.exits)+bytes(roads.cumulative)+bytes(roads.links);
+        if(auto& rail=roads.rail) {
+            n+=sizeof(*rail)+bytes(rail->curves)+bytes(rail->edges)+bytes(rail->points)+bytes(rail->conflicts);
+            for(auto& c:rail->curves) n+=bytes(c.stations);
+            for(auto& e:rail->edges) n+=bytes(e.exits);
+        }
         for(const auto& lane:roads.lanes) n+=bytes(lane.samples)+bytes(lane.along);
         for(const auto& row:roads.links) n+=bytes(row);
         for(const auto& row:roads.exits) n+=bytes(row);
@@ -449,7 +462,8 @@ struct Completed {
 static Vector4 material(route_draw::Kind kind) {
     using route_draw::Kind;
     switch(kind) {
-    case Kind::timber: return {.28f,.19f,.12f,0};
+    case Kind::timber: return route_draw::tieProfile().tie.colour;
+    case Kind::clip: return route_draw::tieProfile().clips.front().colour;
     case Kind::steel: return {.57f,.56f,.54f,-.85f};
     case Kind::web: return {.35f,.24f,.18f,-.35f};
     case Kind::guard: return {.63f,.65f,.67f,-.55f};
@@ -491,22 +505,29 @@ static void packPrisms(Snapshot& snapshot,route_draw::Product& product) {
                     }
             }
             out.push_back(instance);
+            snapshot.prismCasters.push_back(part.castsShadow());
         }
         std::vector<route_draw::Detail>{}.swap(*parts);
     }
 }
 
-void packDetails(Snapshot& snapshot) {
-    selectDetails(snapshot,snapshot.details,{},0);
+size_t detailVertexCount(const route_draw::Product& product) {
+    const auto& body=product.structures;
+    return 3*(product.markings.size()+body.skin.size())+
+           36*(product.track.parts.size()+body.members.parts.size());
 }
 
-void selectDetails(const Snapshot& snapshot,std::vector<SceneVertex>& out,Vector2 eye,float reach) {
+void packDetails(Snapshot& snapshot) {
+    selectDetails(snapshot,snapshot.details,snapshot.detailCasters,{},0);
+}
+
+void selectDetails(const Snapshot& snapshot,std::vector<SceneVertex>& out,std::vector<uint8_t>& casters,
+                   Vector2 eye,float reach) {
     using namespace route_draw;
     const auto& product=*snapshot.product;
     const auto& body=product.structures;
-    if(!reach) out.reserve(3*(product.markings.size()+body.skin.size())+
-                36*(product.track.parts.size()+body.members.parts.size()));
-    const auto face=[&](Vec a,Vec b,Vec c,Vector4 colour) {
+    if(!reach) out.reserve(detailVertexCount(product));
+    const auto face=[&](Vec a,Vec b,Vec c,Vector4 colour,bool casts) {
         if(reach) {
             const auto x=std::minmax({float(a.x*unit),float(b.x*unit),float(c.x*unit)});
             const auto y=std::minmax({float(a.y*unit),float(b.y*unit),float(c.y*unit)});
@@ -515,16 +536,17 @@ void selectDetails(const Snapshot& snapshot,std::vector<SceneVertex>& out,Vector
             if(dx*dx+dy*dy>reach*reach) return;
         }
         const auto n=world::routes::unit(cross(b-a,c-a));
+        casters.push_back(casts);
         // Mark flush steel for the same depth priority as line paint.
         const auto part=colour.w==-.85f ? UINT32_MAX-1 : 0u;
         for(auto p:{a,b,c}) out.push_back({{float(p.x*unit),float(p.y*unit),float(p.z*unit)},
                                           {float(n.x),float(n.y),float(n.z)},colour,part});
     };
-    for(const auto& [kind,f]:body.skin) face(f[0],f[1],f[2],material(kind));
+    for(const auto& [kind,f]:body.skin) face(f[0],f[1],f[2],material(kind),kind==Kind::girder);
     for(auto parts:{&product.track.parts,&body.members.parts}) for(const auto& part:*parts) {
         const auto quad=[&](Vec a,Vec b,Vec c,Vec d) {
-            face(a,b,c,material(part.kind));
-            face(a,c,d,material(part.kind));
+            face(a,b,c,material(part.kind),part.castsShadow());
+            face(a,c,d,material(part.kind),part.castsShadow());
         };
         const auto& t=part.top;
         const auto& b=part.bottom;
@@ -537,7 +559,7 @@ void selectDetails(const Snapshot& snapshot,std::vector<SceneVertex>& out,Vector
     }
     for(const auto& mark:product.markings) {
         const auto& f=mark.triangle;
-        face(f[0],f[1],f[2],{.94f,.83f,.56f,-3.5625f});
+        face(f[0],f[1],f[2],{.94f,.83f,.56f,-3.5625f},false);
     }
 }
 
@@ -953,7 +975,8 @@ void districtRouting(route_draw::Product& product,const Resolution& local,const 
     product.connections=std::make_shared<const Graph>(graph(local));
     auto roads=cache.district->splice(local,cache.runs);
     product.traffic=std::make_shared<const traffic::Roads>(
-        traffic::fromCurves(graph(roads),roads.curves,traffic::rules(frame.origin()).left,true));
+        traffic::fromCurves(graph(roads),roads.curves,traffic::rules(frame.origin()).left,true,
+                            roads.turnouts,roads.contacts));
     if(std::getenv("ENGINE_TEST_ROUTE_TRACE"))
         std::fprintf(stderr,"[district] %zu roads %zu joins %zu lanes %zu local runs\n",
             roads.curves.size(),roads.contacts.size(),product.traffic->lanes.size(),cache.runs.size());
@@ -1172,7 +1195,10 @@ void generate(Request& request,const Cache& previous,Completed& out,SolveMemory&
     timer.lap("traffic");
     auto preparedProduct=route_draw::prepare(result->drawing,surface,terrain,water,bridges,frame,
                                         cache.coverage,terrainCancel,result->productFailure,routing);
-    if(preparedProduct && request.compactDetails) packPrisms(*result,*preparedProduct);
+    if(preparedProduct) {
+        result->raisedFaces=std::move(preparedProduct->structures.raisedFaces);
+        if(request.compactDetails) packPrisms(*result,*preparedProduct);
+    }
     result->product=std::move(preparedProduct);
     if(result->product && !terrainCancel.stop_requested()) {
         result->compactDetails=request.compactDetails;
@@ -1740,6 +1766,7 @@ struct Preloads {
                             auto product=route_draw::prepare(tile->drawing,result,*ground,*water,bridge,frame,
                                                              {},token,tile->productFailure,empty.get());
                             if(product) {
+                                tile->raisedFaces=std::move(product->structures.raisedFaces);
                                 packPrisms(*tile,*product);
                                 tile->product=std::move(product);
                                 packDetails(*tile);
@@ -2937,6 +2964,10 @@ void Scene::updateRoutes() try {
         if(input.cancel.stop_requested()) return done;
         done.stats.activeBytes=ri::footprint(*done.snapshot);
         timer.total(live.radius);
+        if(timer.enabled)
+            std::fprintf(stderr,"[route-result] radius=%.0f product=%d empty=%d reason=%s failure=%s\n",
+                live.radius,int(bool(done.snapshot->product)),int(done.snapshot->emptyWindow),
+                done.snapshot->reason.c_str(),done.snapshot->productFailure.c_str());
         if(done.cache.terrain && done.cache.retained+done.stats.activeBytes>input.budget) {
             done.cache.dropTerrain();
             ++done.stats.evictions;
