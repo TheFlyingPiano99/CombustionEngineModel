@@ -821,6 +821,13 @@ int run(int argc, char** argv) {
         auto simulatorView = std::make_unique<VulkanView>(avatarOptions.avatar, avatarOptions.clothSkirt,
             resources / "engines" / "canal-launch.xml", baseline,
             !avatarOptions.standOnly,avatarOptions.visibleBenchmark);
+        if (baseline && std::getenv("ENGINE_TEST_RENDER_REFERENCE")) {
+            auto state=engine.getSceneState(profile.exhaustPipes,profile.tailpipes,false);
+            state.model=profile.model;
+            const auto directory=std::getenv("ENGINE_TEST_REFERENCE_DIR");
+            simulatorView->captureReference(std::move(state),gui,directory && *directory ? directory : "reference");
+            return 0;
+        }
         if (!baseline && !avatarOptions.liveEntry) simulatorView->openDeliveries(userData / "deliveries.json");
         if (avatarOptions.liveEntry) simulatorView->testLiveTruckEntry(avatarOptions.checkRecovery);
         simulatorView->setChartSource([&terrainCache](auto k,auto& out) {
@@ -2061,7 +2068,11 @@ int run(int argc, char** argv) {
                     // A cross-district replay includes the wider mesh and
                     // its sliced GPU upload before the five camera views.
                     const bool travel=inspectRoutes && std::getenv("ENGINE_TEST_ROUTE_TRAVEL");
-                    if(elapsed>=(travel?200:44)) {
+                    // A cold district may finish after the timing windows. Keep the
+                    // hidden readback running until the publication sequence is saved.
+                    if(inspectRoutes && elapsed>=240 && simulatorView->routeCapturePending())
+                        throw std::runtime_error("Route replay timed out before the district capture completed");
+                    if(elapsed>=(travel?200:44) && (!inspectRoutes || !simulatorView->routeCapturePending())) {
                         for(unsigned i=0;i<2;++i) {
                             // Compute percentiles after the replay without per-frame
                             // diagnostic readbacks or per-frame logging.

@@ -20,6 +20,8 @@
 #include "render/ramp_survey.hpp"
 #include "render/sun_shadows.hpp"
 #include "render/scene_depth.hpp"
+#include "render/frame_adapter.hpp"
+#include "render/geometry_adapter.hpp"
 #include "render/sky_lighting.hpp"
 #include "render/pipe_joints.hpp"
 #include "world/chart.hpp"
@@ -43,6 +45,123 @@ namespace {
 
     void require(bool condition, const char* message) {
         if (!condition) throw std::runtime_error(message);
+    }
+
+    void checkFrameGeometry() {
+        render::RenderFrame frame{};
+        auto& geometry=frame.geometry;
+        std::array<Scene::TrafficDraw,3> cars{};
+        for(int i=0;i<3;++i) {
+            cars[i].body.positionAngle={float(i),2,3,4};
+            cars[i].body.sizeTint={0,0,.6f,.8f};
+            for(int j=0;j<4;++j) cars[i].wheels[j].positionAngle.y=float(10*i+j);
+            cars[i].visible=i!=1;
+        }
+        std::vector<size_t> scratch;
+        std::array<render::IndexRange,2> groups{};
+        frame_adapter::vehicles(geometry.traffic,scratch,cars,groups,[&](size_t i) {return cars[i].visible;});
+        require(groups[0].count==2 && !groups[1].count && geometry.traffic.size()==10 &&
+                geometry.traffic[1].positionAngle.x==2 && geometry.traffic[1].sizeTint.z==.6f &&
+                geometry.traffic[2].positionAngle.y==0 && geometry.traffic[9].positionAngle.y==23,
+                "Preserve visible body poses and wheel ordering across a culled car");
+
+        std::array<std::vector<Scene::Instance>,Scene::lodCount> batches;
+        batches[Scene::solidTree].push_back({{2,3,4,0},{1,2,3,0}});
+        batches[Scene::treeCard].resize(3);
+        const auto bounds=frame_adapter::caster(batches[Scene::solidTree][0],false,0);
+        require(bounds.center.z==4 && bounds.radius==6,"Keep the full tree extent for shadow selection");
+        struct Layout { uint32_t first(size_t i) const {return uint32_t(i)*10;} } layout;
+        struct Crown { uint32_t woodStart=0,trees=0; };
+        std::array<Crown,Scene::treeCard-Scene::solidTree> crowns{};
+        crowns[0]={33,1};
+        std::array<Vector2,Scene::lodCount> distances{};
+        distances[Scene::treeCard]={0,5000};
+        std::array<uint32_t,Scene::lodCount> nearOnly{},farOnly{},casters{};
+        nearOnly[Scene::treeCard]=1;
+        casters[Scene::solidTree]=1;
+        using Counts=decltype(casters);
+        const Counts* color=nullptr;
+        auto& trees=geometry.scenery;
+        frame_adapter::scenery(trees[0],batches,layout,crowns,distances,nearOnly,farOnly,color,false,0,0,300,false);
+        frame_adapter::scenery(trees[1],batches,layout,crowns,distances,nearOnly,farOnly,color,false,0,300,6000,false);
+        frame_adapter::scenery(trees[4],batches,layout,crowns,distances,nearOnly,farOnly,&casters,true,1,0,0,false);
+        require(trees[0].size()==2 && trees[0][0].instances.first==33 &&
+                trees[1].size()==1 && trees[1][0].mesh.slot==Scene::treeCard &&
+                trees[1][0].instances.first==layout.first(Scene::treeCard)+1 && trees[1][0].instances.count==2 &&
+                trees[4].size()==1 && trees[4][0].mesh.slot==Scene::treeCard &&
+                trees[4][0].instances.first==layout.first(Scene::solidTree),
+                "Near wood, far cards and the coarse directional caster use their own instance ranges");
+
+        character::Model avatar;
+        avatar.materials.resize(1);
+        avatar.materials[0].outlineWidth_m=.01f;
+        avatar.materials[0].baseColor[2]=.75f;
+        avatar.primitives={{0,12,9},{-1,21,3}};
+        frame_adapter::characterDraws(geometry.character,avatar,7);
+        avatar.materials.clear();
+        require(geometry.character[0].material==render::MaterialId{0,7} &&
+                geometry.character[0].base.z==.75f && geometry.character[0].outline.w==.01f*u &&
+                geometry.character[1].material.slot==1 && geometry.character[1].indices.first==21,
+                "Preserve avatar materials and fallback draws after the source model changes");
+
+        const auto pose=frame_adapter::placement(MatrixTranslate(1,2,3),{{400,150},100,.1f},-2,{},{},800,600);
+        require(pose.modelX.w==1 && pose.modelZ.w==3 && pose.placement.x==.25f &&
+                pose.placement.z==.5f && pose.placement.w==-2 && pose.origin.x==0 && pose.origin.y==.1f,
+                "Match the inventory affine rows and reversed-Z placement in canvas coordinates");
+    }
+
+    void checkDisplayedFrame(const Scene& scene,Vector3 position,bool globe=false) {
+        const Vector3 forward{-1,0,0},up{0,0,1};
+        constexpr float fov=.52f;
+        const auto base=scene_depth::floating;
+        const auto camera=frame_adapter::camera(scene,position,forward,up,{},fov,1920,1080,base,globe);
+        const auto& eye=camera.clusters.eye;
+        require(eye.x==position.x && eye.y==position.y && eye.z==position.z &&
+                camera.clusters.right.y==1 && camera.clusters.down.z==-1,
+                "The cluster frustum follows the displayed eye, including after a rebase");
+        const scene_depth::LocalView local{position.z/u,scene.terrainDatum_m(),scene.terrainRadius()/u};
+        const auto planes=local.planes(base,u);
+        const float nearPlane=globe ? .1f : planes.near_m*u;
+        const float farPlane=globe ? Vector3Length(position)+1400.f : planes.far_m*u;
+        const float split=globe ? farPlane : planes.split_m*u;
+        const auto view=MatrixMultiply(MatrixTranslate(-position.x,-position.y,-position.z),
+                                       MatrixLookAt({},forward,up));
+        const auto vp=MatrixMultiply(view,MatrixPerspective(2*fov,1920.f/1080,nearPlane,farPlane));
+        const auto same=[](Matrix a,Matrix b) {
+            const auto x=MatrixToFloatV(a),y=MatrixToFloatV(b);
+            return std::equal(x.v,x.v+16,y.v);
+        };
+        require(same(camera.selection,vp) &&
+                same(camera.nearProjection,scene_depth::projection(vp,nearPlane,split)) &&
+                same(camera.nearRelative,scene_depth::eyeRelative(vp,nearPlane,split)) &&
+                same(camera.farProjection,globe ? vp : scene_depth::projection(vp,split,farPlane)) &&
+                (globe || same(camera.farRelative,scene_depth::eyeRelative(vp,split,farPlane))),
+                "Preserve the reference selection, relative and absolute reversed-Z projections");
+        Vector2 drift{2,3};
+        const auto env=frame_adapter::environment(scene,scene.getLighting(),camera,{},drift,.5f,1.f,
+            scene.residentRoutePaint(),[](world::Geodetic,bool global) {
+                render::CloudField field{};
+                field.cover[0]=global ? .75f : .25f;
+                return field;
+            });
+        const auto& wave=scene.boat.water.waves.modes.front();
+        require(env.canalWaves.front().x==wave.kx/u && env.canalWaves.front().w==wave.amplitude &&
+                env.terrainRange.y==scene.terrainRadius() && env.ranges.w==base.boundary &&
+                env.farMeters==farPlane/u,"Extract water and terrain from the same camera as the depth ranges");
+        if(globe) {
+            const auto sky=world::skyAt({0,0,6371000.},scene.worldClock().now());
+            require(env.pole.w==0 && env.flight.z==6371000.f && env.aerial.z==1 &&
+                    env.globalClouds.cover[0]==.75f && env.regionalClouds.cover[0]==0 &&
+                    env.lod.z==0 && std::abs(env.skyDirection.z-float(sky.sun.up))<.0001f,
+                    "The globe uses the physical sky under the trackball and global cloud coverage only");
+        } else {
+            const auto location=scene.locationAt(position);
+            require(env.pole.w==scene.terrainDatum_m() && env.flight.z==local.altitude_m &&
+                    env.aerial.x==float(location.latitude_deg*DEG2RAD) &&
+                    env.aerial.y==float(location.longitude_deg*DEG2RAD) &&
+                    env.skyDirection.z==float(scene.sky().sun.up) && env.lod.y==planes.cloudRadius_m,
+                    "Local sky, terrain datum and cloud reach follow the observer through travel");
+        }
     }
 
     // Synthetic fixture coordinates are in the terrain tile's UVs. Send
@@ -260,7 +379,7 @@ namespace {
         require(visible>150 && visible<450,"Cull off-camera traffic while retaining a dense visible queue");
 
         Scene::Lighting lighting;
-        std::vector<forward_plus::Light> sources;
+        std::vector<render::LocalLight> sources;
         forward_plus::collect(sources,lighting,u);
         require(sources.empty() && forward_plus::Grid(1920,1080,0).bytes()==0,
                 "Empty scenes skip the Forward+ pass");
@@ -311,6 +430,28 @@ namespace {
                 sources[0].source==0 && sources[1].source==8 && sources[5].source==16 && sources[9].source==24 &&
                 sources[11].source==forward_plus::Light::workshop && sources.back().source==forward_plus::Light::flame,
                 "One point per shadow cube, both billboards, daytime braking, workshop and all flames");
+
+        using render::Profile;
+        using render::Receiver;
+        require(sources[11].profile==Profile::lamp && !sources[11].point() &&
+                sources[11].sphere.w==7*lighting.lamp.range && !sources[11].receives(Receiver::water) &&
+                sources[12].profile==Profile::flame && sources[12].point() && sources[12].sphere.w==5*u &&
+                !sources[12].castsShadow() && !sources[12].receives(Receiver::water) &&
+                sources[12].receives(Receiver::character) && sources[12].receives(Receiver::propeller),
+                "Lamp and flame keep separate falloff ranges and exclude the vehicle-only water path");
+        require(sources[5].profile==Profile::lowBeam && sources[5].receives(Receiver::water) &&
+                sources[5].receives(Receiver::glass) && sources[5].receives(Receiver::smoke) &&
+                sources[5].position.x>3200*u && sources[5].direction.x>.9f && !sources[5].castsShadow(),
+                "The distant AI billboard keeps its oriented low beams without claiming a shadow");
+        const auto brake=sources[9].id;
+        Scene::Lighting both;
+        car.lights=true;
+        car.card=false;
+        both.addTraffic(car);
+        forward_plus::collect(sources,both,u);
+        require(sources.size()==6 && sources[4].id==brake && sources[4].id!=sources[0].id &&
+                sources[4].profile==Profile::spot && sources[4].range==7*u,
+                "The same brake lens keeps its ID when headlamps switch on and the car leaves card range");
 
         // A long vehicle can mount a reflector far ahead of its billboard pivot.
         Scene::VehicleLights rail{{0,4000*u,0}};
@@ -1966,6 +2107,7 @@ static auto placed(std::vector<render::Rig> rigs) {
 }
 
 int main(int argc, char** argv) try {
+    checkFrameGeometry();
     checkWorldTravel();
     {
         auto travel=std::make_unique<Scene>();
@@ -1978,6 +2120,8 @@ int main(int argc, char** argv) try {
         travel->setObserver(realEye,true,landing);
         require(std::abs(travel->preloadPosition().x/u-400)<.1f && travel->observerPosition().x==0,
                 "Local preload can move independently of the observer");
+        checkDisplayedFrame(*travel,travel->observerPosition());
+        checkDisplayedFrame(*travel,{100,0,0},true);
         travel->setObserver(realEye,true);
         require(Vector3Distance(travel->preloadPosition(),realEye)==0,"Manual takeover clears the override");
         require(!travel->projectPreload(realEye,{-home.latitude_deg,home.longitude_deg-180}),
@@ -1987,6 +2131,7 @@ int main(int argc, char** argv) try {
             site.height_m=600;
             auto p=travel->flightPosition(site);
             travel->setObserver(p,true);
+            checkDisplayedFrame(*travel,travel->observerPosition());
             require(world::bearingTo(travel->locationAt(travel->observerPosition()),site).distance_m<1 &&
                     std::abs(p.z/u+travel->terrainDatum_m()-600)<.01 &&
                     travel->deliveryGeneration()==epoch && travel->terrainCalibrated(),
@@ -3921,9 +4066,18 @@ int main(int argc, char** argv) try {
             // to verify both culling and immediate restoration of the stand.
             view->setObserver({-40*test_stand::unitsPerMeter,0,0},true);
             view->setTrafficView({-1,0,0},.65f);
-            view->build(state,nullptr,0,false,nullptr,&draw);
+            const auto& exterior=view->build(state,nullptr,0,false,nullptr,&draw);
             require(!draw.skin.valid() && !draw.building.empty() && !view->boatCasterStart() &&
                     view->getCharacterVertices().empty(),"Hidden stand rebuilt behind the outdoor camera");
+            const auto walls=[&](const auto& vertices) {
+                return std::as_bytes(std::span(vertices).subspan(draw.buildingFirst,
+                    view->getPropellerVertexStart()-draw.buildingFirst));
+            };
+            const auto first=walls(exterior);
+            const std::vector<std::byte> frozen(first.begin(),first.end());
+            const auto& repeat=view->build(state,nullptr,0,false,nullptr,&draw);
+            require(!frozen.empty() && std::ranges::equal(frozen,walls(repeat)),
+                    "Stationary exterior changed its wall plate geometry");
             view->setTrafficView({1,0,0},.65f);
             view->build(state,nullptr,0,false,nullptr,&draw);
             if(draw.skin.valid()) draw.skin.get();
@@ -4246,6 +4400,28 @@ int main(int argc, char** argv) try {
                 const std::span beams(truckRig.faces.data(),truckRig.count);
                 require(beams.size()==8 && truck.amps>runningAmps+5 && truck.bulbs[0].light<runningLight,
                         "Stop and reverse pairs should load the bus and dim the other lamps");
+                {
+                    auto inputs=scene->getLighting();
+                    std::vector<render::LocalLight> lights;
+                    forward_plus::collect(lights,inputs,u);
+                    const auto lamp=lights.front();
+                    require(lamp.profile==render::Profile::lantern && lamp.point() && lamp.castsShadow() &&
+                            lamp.range==8*u && lamp.receives(render::Receiver::water) &&
+                            lights[1].profile==render::Profile::lowBeam && lights[1].range==48*u &&
+                            lights[1].id!=lamp.id && lights[1].castsShadow() &&
+                            lights[8].profile==render::Profile::spot && lights[8].range==12*u,
+                            "One launch point and eight truck beams retain distinct power, range and mounts");
+                    std::ranges::reverse(inputs.vehicles);
+                    forward_plus::collect(lights,inputs,u);
+                    require(lights[8].id==lamp.id && lights[8].source!=lamp.source &&
+                            lights[8].color.x==lamp.color.x && lights[8].position.x==lamp.position.x,
+                            "A lantern ID is independent of the frame-local rig index");
+                    render::schedule(inputs.vehicles,inputs.unshadowed,{});
+                    forward_plus::collect(lights,inputs,u);
+                    const auto unlit=std::ranges::find(lights,lamp.id,&render::LocalLight::id);
+                    require(unlit!=lights.end() && !unlit->castsShadow() && unlit->color.x==lamp.color.x,
+                            "Denying a cube allocation preserves its point ID and direct light");
+                }
                 const auto checkLantern=[&] {
                     const auto rigs=placed(scene->getLighting().vehicles);
                     const auto lantern=std::ranges::find(rigs,true,&Scene::VehicleLights::lantern);
@@ -4380,7 +4556,12 @@ int main(int argc, char** argv) try {
                     };
                     scene->setObserver({0,0,72*u});
                     scene->build(state);
-                    require(std::abs(lighting.lampShadow-.5f)<.001f,"Fade workshop shadows before dropping the pass");
+                    std::vector<render::LocalLight> extracted;
+                    forward_plus::collect(extracted,lighting,u);
+                    const auto workshop=std::ranges::find(extracted,render::Profile::lamp,&render::LocalLight::profile);
+                    require(workshop!=extracted.end() && std::abs(workshop->shadowStrength-.5f)<.001f &&
+                            workshop->range==6.5f*u && workshop->color.x>0,
+                            "Fade workshop shadows before dropping the pass while preserving the lamp");
                     scene->setObserver(Vector3Add(scene->boatPosition(),{0,0,110*u}));
                     scene->build(state);
                     checkLantern();

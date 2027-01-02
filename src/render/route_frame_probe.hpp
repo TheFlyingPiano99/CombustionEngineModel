@@ -3,6 +3,7 @@
 #include "common/geometry.hpp"
 #include <vulkan/vulkan.hpp>
 #include <filesystem>
+#include <fstream>
 
 namespace SimulatorSandbox {
 
@@ -17,7 +18,7 @@ struct RouteFrameProbe {
     vk::Extent2D extent{};
     std::string file;
     unsigned liveFrames=0;
-    unsigned pressureFrames=0;
+    unsigned pressureDeferrals=0;
 #ifdef ENGINE_ROUTE_PREVIEW
     struct View {
         std::shared_ptr<const route_inspection::Snapshot> fixture;
@@ -34,12 +35,14 @@ struct RouteFrameProbe {
     // Deny the first allocation for two independent reasons before
     // allowing the same candidate to proceed on the next frame.
     void constrain(std::uint64_t& host,std::uint64_t& device) {
-        if(!enabled() || pressureFrames>=2) return;
-        if(pressureFrames++==0) host=0;
+        // The scheduler may replace queued requests before any worker
+        // claims them. Count actual completions on the submission thread.
+        if(!enabled() || pressureDeferrals>=2) return;
+        if(pressureDeferrals==0) host=0;
         else device=0;
     }
 
-    void save(vk::Device device) {
+    void save(vk::Device device,const std::filesystem::path& compare={}) {
         if(file.empty()) return;
         const auto count=size_t(extent.width)*extent.height;
         auto* src=static_cast<const Color*>(device.mapMemory(*memory,0,4*count));
@@ -49,6 +52,20 @@ struct RouteFrameProbe {
         if (!media::writePng(file.c_str(), int(extent.width), int(extent.height), pixels.data()))
             throw std::runtime_error("Cannot save route frame");
         file.clear();
+        if(!compare.empty()) {
+            std::ifstream input(compare,std::ios::binary);
+            if(!input) throw std::runtime_error("Missing reference capture");
+            const std::vector<unsigned char> png{std::istreambuf_iterator<char>(input),{}};
+            const auto prior=media::decodeImage(png);
+            if(!prior.pixels || prior.width!=int(extent.width) || prior.height!=int(extent.height))
+                throw std::runtime_error("Reference capture extent changed");
+            static_assert(sizeof(Color)==4);
+            const auto* bytes=reinterpret_cast<const unsigned char*>(pixels.data());
+            int error=0;
+            for(size_t i=0;i<4*count;++i) error=std::max(error,std::abs(int(bytes[i])-prior.pixels[i]));
+            std::fprintf(stderr,"[capture] max_channel_delta=%d\n",error);
+            if(error>1) throw std::runtime_error("Reference capture exceeded one code value");
+        }
     }
 
     void capture(vk::CommandBuffer cmd,unsigned index,std::uint64_t frame,bool live,size_t pending,size_t cuts) {

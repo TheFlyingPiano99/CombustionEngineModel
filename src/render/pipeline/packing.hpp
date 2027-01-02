@@ -1,5 +1,5 @@
 #pragma once
-#include "lighting.hpp"
+#include "shadows.hpp"
 #include <span>
 
 namespace SimulatorSandbox::forward_plus {
@@ -14,7 +14,8 @@ static_assert(offsetof(View,eye)==16 && offsetof(View,right)==32 && offsetof(Vie
               offsetof(View,workshop)==92);
 static_assert(offsetof(BeamUniform,position)==64 && offsetof(BeamUniform,color)==80 &&
               offsetof(VehicleUniform,shadowStrength)==4);
-inline void pack(std::vector<Word4>& out,std::span<const Light> lights) {
+template<class Source>
+inline void packSources(std::vector<Word4>& out,std::span<const Source> lights) {
     out.resize(2*lights.size());
     for(size_t i=0;i<lights.size();++i) {
         const auto& light=lights[i];
@@ -22,4 +23,6 @@ inline void pack(std::vector<Word4>& out,std::span<const Light> lights) {
         out[lights.size()+i]=std::bit_cast<Word4>(Shading{light.color,light.source});
     }
 }
+inline void pack(std::vector<Word4>& out,std::span<const Light> lights) { packSources(out,lights); }
+inline void pack(std::vector<Word4>& out,std::span<const render::LocalLight> lights) { packSources(out,lights); }
 }

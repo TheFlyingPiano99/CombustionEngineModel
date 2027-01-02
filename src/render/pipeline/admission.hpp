@@ -5,6 +5,7 @@ namespace SimulatorSandbox::render {
 struct Point {
     Vector3 position{},color{};
     float range=1;
+    uint64_t id=0;
 };
 struct Limits {
     uint64_t rigBytes,sourceBytes,maskBytes;

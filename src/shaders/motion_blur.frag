@@ -768,7 +768,7 @@ void main() {
         float footprint=pixelAngle*(z/along)/max(.08,abs(ray.z));
         background=waterLight(pWorld,ray,n,floor(packed/64.)/31.,hit,mod(packed,64.)/63.,footprint);
         if(lighting.fleet.w>0.) {
-            background+=.16*vehicleLight(pWorld,n);
+            background+=waterVehicleLight(pWorld,n);
         }
     } else {
         vec2 slope;

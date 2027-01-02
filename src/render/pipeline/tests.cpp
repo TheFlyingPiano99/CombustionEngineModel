@@ -1,8 +1,14 @@
 #include "vulkan.hpp"
+#include "capture.hpp"
+#include "shadow_history.hpp"
 #include "resources.hpp"
+#include "recovery.hpp"
+#include "upload.hpp"
 #include "passes.hpp"
 #include "admission.hpp"
+#include "uniforms.hpp"
 #include <sstream>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <iostream>
@@ -11,6 +17,382 @@ using namespace SimulatorSandbox;
 using namespace render;
 void check(bool ok,const char* message) {
     if(!ok) throw std::runtime_error(message);
+}
+
+void uniformPacking() {
+    Environment env{};
+    env.plants.back().w=.375f;
+    env.impacts.front().z=1;
+    env.arrivals.back()=2;
+    env.regionalClouds.cover.back()=.5f;
+    auto u=packEnvironment(env);
+    check(u.plants.back().w==.375f && u.impacts.front().z==1 && u.arrivals.back()==2 &&
+          u.regionalClouds.cover.back()==.5f,"Environment packing lost a field");
+    packLamp(u,{{1,2,3},{4,5,6},7},{0,0,-2},.8f,2048);
+    check(u.lampAxis.z==-1 && u.lampAxis.w==.8f && u.lampColor.w==1.f/2048 && u.lampPosition.w==7,
+          "Lamp packing changed range, axis or strength");
+    std::array<Rig,1> rigs{};
+    rigs[0].addBeam(MatrixIdentity(),{},{1,0,0},{1,1,1},10,.3f,true);
+    rigs[0].faces[0].shadowTile={0,0,512,3};
+    std::vector<forward_plus::VehicleUniform> vehicles;
+    packRigs(vehicles,rigs,{},1);
+    check(vehicles[0].faces[0].tile.w==3 && vehicles[0].shadowStrength>0,"Missing assigned depth");
+    packRigs(vehicles,{},rigs,1);
+    check(vehicles[0].faces[0].tile.w==-1 && vehicles[0].shadowStrength==0 &&
+          vehicles[0].faces[0].color.x==1,"Direct beam inherited a depth address or lost its colour");
+    forward_plus::View view{};
+    view.eye.z=100;
+    view.forward.z=1;
+    view.unit=2;
+    std::array<LocalLight,1> lights{};
+    lights[0].sphere={0,0,110,3};
+    packClusters(u,view,17,31,lights);
+    check(u.clusters.grid.columns==2 && u.clusters.grid.rows==2 && u.clusters.grid.count==1 &&
+          u.fleet.z==13.05f,"Wrong light distance or partial tile extent");
+    packClusters(u,view,17,31,{});
+    check(u.clusters.grid.count==0 && u.fleet.z==.05f,"Empty grid retained a light");
+}
+
+void sceneCameras() {
+    DisplayCamera display{};
+    display.nearRelative.m0=3;
+    display.farRelative.m0=4;
+    CameraPush camera{MatrixToFloatV(MatrixIdentity()),{100,200,300,.25f}};
+    camera.grassWind.x=7;
+    const auto close=worldCamera(display,camera,false);
+    const auto distant=worldCamera(display,camera,true);
+    check(close.viewProjection.v[0]==3 && distant.viewProjection.v[0]==4 &&
+          close.eye.w==0 && distant.eye.w==0 && close.eye.x==100 && distant.grassWind.x==7,
+          "Both opaque frusta must use eye-relative coordinates with the same wind");
+    display.globe=true;
+    const auto globe=worldCamera(display,camera,false);
+    check(globe.viewProjection.v[0]==1 && globe.eye.w==.25f && camera.eye.w==.25f,
+          "Keep the original projection and near plane for globe and transparent draws");
+}
+
+void globeResources(PanelCapture panel) {
+    GlobeCapture g;
+    g.inputs=panel.background.version=panel.load.version={panel.device,panel.origin,panel.frame};
+    panel.base.clear();
+    g.panel=std::move(panel);
+    g.vendorId=5;
+    g.deviceId=42;
+    g.blur.aspect=2;
+    g.blur.tanHalfFov=.5f;
+    const forward_plus::Grid grid(g.panel.width,g.panel.height,0);
+    std::memcpy(g.lighting.data(),&grid,sizeof(grid));
+    g.atlas.resize(g.atlasWords);
+    g.atlas.back()=65;
+    const uint32_t white=0xffffffff;
+    g.moon.assign(1,1,1,&white);
+    g.stars=g.moon;
+    std::stringstream stream;
+    writeGlobe(stream,g);
+    g.atlas.clear();
+    auto restored=readGlobe(stream);
+    check(restored.panel.base.empty() && restored.panel.geometry.size()==4 && restored.stars.pixels[3]==255 &&
+          restored.atlas.back()==65 && restored.blur.aspect==2 && restored.deviceId==42,"Globe capture ownership");
+
+    const auto reject=[&] {
+        try { restored.validate(); }
+        catch(const std::invalid_argument&) {return;}
+        throw std::runtime_error("Invalid globe capture accepted");
+    };
+    ++restored.inputs.origin;
+    reject();
+    --restored.inputs.origin;
+    restored.stars.width=UINT32_MAX;
+    reject();
+    restored.stars.width=1;
+    restored.moon.levels=2;
+    reject();
+    restored.moon.levels=1;
+    restored.lighting[g.flightOffset+2]=128;
+    reject();
+    restored.lighting[g.flightOffset+2]=0;
+    restored.blur.hasGlass=1;
+    reject();
+    restored.blur.hasGlass=0;
+    restored.atlas.pop_back();
+    reject();
+    auto bytes=std::move(stream).str();
+    bytes.pop_back();
+    std::istringstream broken(std::move(bytes));
+    try { readGlobe(broken); }
+    catch(const std::invalid_argument&) {return;}
+    throw std::runtime_error("Truncated globe texture accepted");
+}
+
+void panelResources() {
+    PanelCapture c;
+    c.frame=92;
+    c.device=2;
+    c.origin=7;
+    c.width=c.plateWidth=2;
+    c.height=c.plateHeight=1;
+    c.projection=MatrixIdentity();
+    const Version key{2,7,9};
+    c.mesh=c.drawMesh={{1,2},key};
+    c.material=c.drawMaterial={{2,3},key};
+    c.plate=c.surface.plate={{3,1},key};
+    c.background=c.load={{4,1},key};
+    c.vertices={1,3};
+    c.geometry.resize(4);
+    c.geometry[2].paint={2,4,8,255};
+    c.pixels.assign(8,33);
+    c.base.assign(8,64);
+    std::ostringstream bytes;
+    writePanel(bytes,c);
+    const auto encoded=bytes.str();
+    c.geometry.clear();
+    c.base.clear();
+    std::istringstream input(encoded);
+    const auto loaded=readPanel(input);
+    check(loaded.mesh==c.mesh && loaded.geometry[2].paint[2]==8 && loaded.pixels[3]==33 &&
+          loaded.base[4]==64 && loaded.vertices.first==1,"Capture must own its resource bytes");
+    globeResources(loaded);
+    const auto reject=[&](auto modify) {
+        auto stale=loaded;
+        modify(stale);
+        try { stale.validate(); }
+        catch(const std::invalid_argument&) {return;}
+        throw std::runtime_error("Invalid capture accepted");
+    };
+    reject([](auto& r){++r.drawMesh.id.generation;});
+    reject([](auto& r){++r.drawMaterial.version.device;});
+    reject([](auto& r){++r.load.version.origin;});
+    reject([](auto& r){++r.surface.plate.version.revision;});
+    reject([](auto& r){r.vertices.first=UINT32_MAX;});
+    reject([](auto& r){r.width=UINT32_MAX;});
+    reject([](auto& r){r.pixels.pop_back();});
+    reject([](auto& r){r.surface.blend=PanelMaterial::Blend(99);});
+    for(auto invalid:{encoded.substr(0,8),encoded.substr(0,encoded.size()-1),encoded+"X"}) {
+        std::istringstream broken(invalid);
+        try { readPanel(broken); }
+        catch(const std::invalid_argument&) {continue;}
+        throw std::runtime_error("Malformed interface capture accepted");
+    }
+}
+
+void frameDependencies() {
+    SceneBindings scene{};
+    DepthTargets depth{};
+    UiBindings ui{};
+    ResolveBindings effects{};
+    FrameBindings targets{{640,480},scene,depth,effects,ui};
+    RenderFrame frame{};
+    frame.geometry.depth.reset(2048,2048,0);
+    // Invalid inputs must fail before the null command buffer is touched.
+    const auto rejects=[&](const char* reason) {
+        try { recordFrame({},frame,targets,{}); }
+        catch(const std::invalid_argument& e) {
+            check(std::string(e.what()).find(reason)!=std::string::npos,"Wrong pass diagnostic");
+            return;
+        }
+        throw std::runtime_error("Partial frame recorded");
+    };
+    rejects("scene / target");
+    frame.width=640;
+    frame.height=480;
+    rejects("cull / grid");
+    frame.camera.clusters.grid=forward_plus::Grid(640,480,0);
+    frame.resolve.blur.hasGlass=1;
+    rejects("resolve / glass");
+    frame.resolve.blur.hasGlass=0;
+    frame.resolve.blur.count=3;
+    rejects("resolve / shutter");
+    frame.resolve={};
+    rejects("scene / opaque");
+    auto& lamp=frame.geometry.depth.begin({},{0,0,2048,0},-1,-1);
+    lamp.reuse=true;
+    rejects("depth / reuse");
+}
+
+void shadowRevisions() {
+    ShadowHistory history;
+    ShadowFace left;
+    left.light={92,0,0};
+    left.slot={1,0,0,0,256};
+    left.positionRange={8,8,2,5};
+    left.revisions={12,3,7,10}; // mesh, skin pose, leaf deformation, alpha
+    auto right=left;
+    right.light.owner=93;
+    right.slot.y=512;
+    right.positionRange[0]=88;
+    std::vector<SpatialCaster> casters;
+    uint64_t device=1,origin=1;
+    auto compare=[&](bool a,bool b) {
+        history.begin(device,origin,16,casters);
+        check(history.stage(left)==a,"Stale or unnecessarily invalidated first shadow face");
+        check(history.stage(right)==b,"Stale or unnecessarily invalidated adjacent lantern");
+        history.complete();
+    };
+    compare(false,false);
+    compare(true,true);
+    casters.push_back({{8,8,1},2,1,{}});
+    compare(false,true);
+    compare(true,true);
+    casters[0].pose[3]=.25f;
+    compare(false,true);
+    casters[0].center[0]=88;
+    compare(false,false); // both old and new cells
+    casters.clear();
+    compare(true,false);
+    for(auto& revision:left.revisions) {
+        ++revision;
+        compare(false,true);
+        compare(true,true);
+    }
+    left.revisions.pop_back();
+    compare(false,true);
+    ++left.face;
+    compare(false,true);
+    ++left.light.owner;
+    compare(false,true);
+    ++left.light.domain;
+    compare(false,true);
+    ++left.light.mount;
+    compare(false,true);
+    left.projection[1]=.5f;
+    compare(false,true);
+    left.positionRange[2]+=1;
+    compare(false,true);
+    ++left.slot.x;
+    compare(false,true);
+    left.slot.side=128;
+    compare(false,true);
+    ++left.slot.generation;
+    compare(false,true);
+    ++origin;
+    compare(false,false);
+    ++device;
+    compare(false,false);
+    compare(true,true);
+    left.known=false;
+    compare(false,true);
+    left.known=true;
+    compare(false,true);
+    history.begin(device,origin,16,casters);
+    check(history.stage(right),"Stable shadow lost before cancellation");
+    history.cancel();
+    compare(false,false);
+    casters.push_back({{0,0,0},INFINITY,1,{}});
+    compare(false,false);
+    casters.clear();
+    compare(false,false);
+    compare(true,true);
+    // A denied slot cannot be resurrected on the next frame.
+    history.begin(device,origin,16,casters);
+    check(history.stage(left),"Stable first lantern");
+    history.complete();
+    compare(true,false);
+}
+
+void shadowBudgets() {
+    FrameGeometry g{};
+    auto& p=g.depth;
+    p.reset(2048,3072,1);
+    p.begin({},{0,2048,1024,0},-1,1);
+    p.add(0,9);
+    for(int i=0;i<6;++i) {
+        auto& face=p.begin({},{float(i%4*256),float(i/4*256),256,0},0,0);
+        face.reuse=i!=3;
+        p.add(0,3);
+    }
+    auto group=std::span(p.views).subspan(1);
+    ShadowBudget budget{1,1,65536,ShadowBudget::layerBytes};
+    ShadowStats stats;
+    check(fundDepth(group,budget,stats) && !budget.faces && !budget.texels,"Charge only dirty cube faces");
+    g.scene.crowns[2].push_back({0,0,ScenePlan::crownGroup+1,2});
+    const auto work=localShadowWork(g);
+    check(work.updated==1 && work.reused==5 && work.texels==65536 && work.draws==3,
+          "Count local shadow draws independently of cascades");
+    group[3].reuse=true;
+    check(fundDepth(group,budget,stats) && !localShadowWork(g).draws,"Fully retained cube consumed budget");
+    group[3].reuse=false;
+    budget.faces=1;
+    check(!fundDepth(group,budget,stats) && stats.texelLimit==1 && budget.faces==1 &&
+          !localShadowWork(g).draws && !localShadowWork(g).reused,"Partial denial exposed a stale face");
+    ShadowBudget empty{};
+    check(!stats.charge(empty,1,2048*2048) && !empty.faces && !empty.texels && stats.faceLimit==1,
+          "Workshop reservation underflow");
+}
+
+void depthPasses() {
+    RenderFrame frame{};
+    auto& env=frame.environment;
+    env.source.z=.12f;
+    env.clouds.z=1;
+    check(!cloudDispatch(env),"Cloud threshold");
+    env.source.z=.13f;
+    check(cloudDispatch(env),"Cloud coverage skipped");
+    // Empty light grids must return before accessing any Vulkan binding.
+    recordLighting({},{},{},{},frame);
+    env.clouds={};
+    check(!cloudDispatch(env),"Clear sky dispatched cloud work");
+    auto& depth=frame.geometry.depth;
+    depth.reset(2048,3072,2);
+    depth.begin({},{0,0,2048,0},-1,-1);
+    depth.add(2,8);
+    depth.add(0,25,true);
+    depth.begin({},{0,2048,1024,0},-1,1);
+    depth.add(11,7);
+    for(int row:{0,512}) for(int face=0;face<6;++face)
+        depth.begin({},{float(face%4*256),float(row+face/4*256),256,0},0,0);
+    depth.begin({},{0,0,512,1},1,0);
+    check(depth.valid(2) && !depth.valid(1) && depth.views[0].casters.count==2 &&
+          depth.views[1].casters.first==2 && depth.draws[1].hall,"Shared and paired shadow views");
+    depth.views[0].reuse=depth.views[2].reuse=true;
+    check(depth.valid(2),"Shared and paired partial refreshes");
+    depth.views[1].reuse=true;
+    check(!depth.valid(2),"Attempted directional cache hit");
+    depth.views[1].reuse=false;
+    depth.views.back().layer=0;
+    check(!depth.valid(2),"Missing fleet layer");
+    depth.views.back().layer=1;
+    depth.views[2].tile.x=1024;
+    check(!depth.valid(2),"Out-of-bounds face");
+    depth.reset(2048,2048,0);
+    check(depth.valid(0) && depth.views.empty() && depth.draws.empty(),"Empty atlas with no fleet");
+}
+
+void recovery() {
+    using State=DeviceEvent::State;
+    RenderFrame frame{};
+    UploadIssuer issuer(5);
+    const auto ticket=issuer.request(7);
+    Drawable live(5);
+    const auto initial=live.install(1,800,600,800,600);
+    frame.device=initial.device;
+    frame.extentGeneration=initial.extentGeneration;
+    frame.width=initial.width;
+    frame.height=initial.height;
+    check(initial.state==State::ready && live.accepts(frame),"Initial drawable");
+    check(live.suspend(2).state==State::deferred && !live.matches(800,600) &&
+          !live.accepts(frame),"Zero extent suspends even a same-size restore");
+    const auto next=live.install(2,1920,1080,1600,900);
+    check(next.state==State::resized && live.matches(1920,1080) &&
+          !live.accepts(frame) && ticket.current(next.device,7),"Resize invalidation scope");
+    frame.extentGeneration=next.extentGeneration;
+    check(!live.accepts(frame),"Reject old projection extent");
+    frame.width=next.width;
+    frame.height=next.height;
+    check(live.accepts(frame),"Accept actual surface size");
+    live.install(3,1920,1080,1600,900);
+    check(!live.accepts(frame),"Recreated swapchain at same extent");
+    for(uint64_t device=5;device<7;++device) {
+        UploadIssuer uploads(device);
+        const auto pending=uploads.request(7);
+        const auto lost=live.lose(3);
+        check(!live.ready() && lost.state==State::lost && lost.device==device,"Device loss");
+        live=Drawable(device+1);
+        const auto restored=live.install(lost.frame,1920,1080,1600,900);
+        check(restored.frame==3 && !live.accepts(frame) &&
+              !pending.canPublish(restored.device,7,{},true,true),"Old device published during replay");
+        frame.device=restored.device;
+        frame.extentGeneration=restored.extentGeneration;
+        check(live.accepts(frame),"Device retry did not accept the retained input");
+    }
 }
 
 void lifetime() {
@@ -147,6 +529,11 @@ void shadows() {
               rigs[0].id==1 && rigs[1].id==2 && direct.front().id==3,"Stable paired layer");
         check(rigs[1].faces[0].shadowTile.y==512,"Paired tiles must not overlap");
     }
+    third.priority=2;
+    rigs={third,lamp,other};
+    schedule(rigs,direct,one,&view);
+    check(rigs.front().id==3,"Explicit priority must precede influence");
+    third.priority=1;
     rigs={third,lamp,other};
     const uint64_t previous[]={3};
     schedule(rigs,direct,one,&view,previous);
@@ -170,6 +557,14 @@ void shadows() {
 int main() try {
     admissionTests();
     planTests();
+    uniformPacking();
+    sceneCameras();
+    panelResources();
+    frameDependencies();
+    depthPasses();
+    shadowRevisions();
+    shadowBudgets();
+    recovery();
     lifetime();
     shadows();
     return 0;

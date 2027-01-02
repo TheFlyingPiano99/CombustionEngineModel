@@ -11,8 +11,7 @@ bool Frustum::visible(const Rig& rig) const {
 }
 
 ShadowStats schedule(std::vector<Rig>& eligible,std::vector<Rig>& direct,ShadowBudget budget,
-                     const Frustum* camera,std::span<const uint64_t> residents) {
-    ShadowStats stats;
+                     const Frustum* camera,std::span<const uint64_t> residents,ShadowStats stats) {
     auto score=[&](const Rig& r) {
         const float d2=camera ? Vector3DistanceSqr(r.center,camera->eye) : 0;
         const float area=r.radius*r.radius;
@@ -20,8 +19,10 @@ ShadowStats schedule(std::vector<Rig>& eligible,std::vector<Rig>& direct,ShadowB
         return r.shadowStrength*(resident ? 1.1f : 1.f)*area/std::max({1.e-9f,area,d2});
     };
     if(camera) std::stable_sort(eligible.begin(),eligible.end(),[&](const Rig& a,const Rig& b){
+        if(a.priority!=b.priority) return a.priority>b.priority;
         const auto x=score(a),y=score(b);
-        return x==y ? a.id<b.id : x>y;
+        if(x!=y) return x>y;
+        return a.domain==b.domain ? a.id<b.id : a.domain<b.domain;
     });
     constexpr uint32_t large=Rig::side/2,small=large/2;
     size_t kept=0;
@@ -34,12 +35,16 @@ ShadowStats schedule(std::vector<Rig>& eligible,std::vector<Rig>& direct,ShadowB
         for(uint32_t i=0;i<rig.count && i<rig.faces.size();++i) heads+=rig.faces[i].headlight;
         const uint64_t texels=uint64_t(heads)*large*large+uint64_t(rig.count-heads)*small*small;
         const auto layers=stats.layers+!paired;
-        if(missed || rig.count>rig.faces.size() || heads>2 || (rig.lantern && (heads || rig.count!=6)) ||
-           layers>budget.layers || layers*ShadowBudget::layerBytes>budget.bytes ||
-           rig.count>budget.faces-stats.faces || texels>budget.texels-stats.texels) {
-            if(missed) ++stats.missed;
-            else ++stats.denied;
+        bool funded=false;
+        if(missed) ++stats.missed;
+        else if(rig.count>rig.faces.size() || heads>2 || (rig.lantern && (heads || rig.count!=6))) {
+            ++stats.invalid; ++stats.denied;
+        } else if(layers>budget.layers) { ++stats.layerLimit; ++stats.denied; }
+        else if(layers*ShadowBudget::layerBytes>budget.bytes) { ++stats.byteLimit; ++stats.denied; }
+        else funded=stats.charge(budget,rig.count,texels);
+        if(!funded) {
             rig.shadowStrength=0;
+            for(auto& beam:rig.faces) beam.shadowTile={};
             direct.push_back(rig);
             continue;
         }

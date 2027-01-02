@@ -1,0 +1,21 @@
+device,scene,mode,lights,mask_bytes,faces,local_peak_bytes,max_channel_delta
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",workshop,linear,2,41712,0,1025048576,reference
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",workshop,summary,2,41712,0,1025572864,0
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",night-drive,linear,300,41712,0,1076494336,reference
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",night-drive,summary,300,41712,0,1077018624,0
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",dock,linear,2,41712,12,1076494336,reference
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",dock,summary,2,41712,12,1077018624,0
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",globe,linear,0,0,0,1025048576,reference
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",globe,summary,0,0,0,1025572864,0
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",intersection,linear,300,41712,0,1076494336,reference
+"NVIDIA GeForce RTX 3050 Ti Laptop GPU, driver 2588573696",intersection,summary,300,41712,0,1077018624,0
+"AMD RadeonT 660M, driver 8388918",workshop,linear,2,41712,0,895241008,reference
+"AMD RadeonT 660M, driver 8388918",workshop,summary,2,41712,0,895241008,0
+"AMD RadeonT 660M, driver 8388918",night-drive,linear,300,41712,0,946638640,reference
+"AMD RadeonT 660M, driver 8388918",night-drive,summary,300,41712,0,946638640,0
+"AMD RadeonT 660M, driver 8388918",dock,linear,2,41712,12,946638640,reference
+"AMD RadeonT 660M, driver 8388918",dock,summary,2,41712,12,946638640,0
+"AMD RadeonT 660M, driver 8388918",globe,linear,0,0,0,895241008,reference
+"AMD RadeonT 660M, driver 8388918",globe,summary,0,0,0,895241008,0
+"AMD RadeonT 660M, driver 8388918",intersection,linear,300,41712,0,946638640,reference
+"AMD RadeonT 660M, driver 8388918",intersection,summary,300,41712,0,946638640,0

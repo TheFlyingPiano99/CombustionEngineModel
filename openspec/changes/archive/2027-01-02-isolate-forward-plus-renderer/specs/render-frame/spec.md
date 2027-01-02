@@ -15,6 +15,18 @@ The renderer SHALL consume immutable visual data and explicit resource versions.
 - **WHEN** a standalone test supplies recorded resources and frames with the same initial render history and settings as a live scene
 - **THEN** it obtains the same draw selection, lighting and output within the documented image tolerance without starting any game or streaming service
 
+#### Scenario: Replay a captured interface pass
+
+- **WHEN** a standalone client opens an interface capture containing its input colour attachment and versioned mesh, texture and material payloads
+- **THEN** it SHALL regenerate the draw without creating a window or loading the game
+- **AND** its output SHALL match the independently captured live result within one 8-bit value per channel
+- **AND** it SHALL use the reference output only for comparison after rendering
+
+#### Scenario: Reject stale capture data
+
+- **WHEN** a capture references an absent resource or a different device, origin, generation or revision, or declares invalid payload sizes or draw ranges
+- **THEN** replay SHALL reject that capture before GPU submission and identify the invalid input
+
 #### Scenario: A producer changes after submission
 
 - **WHEN** a producer mutates or releases its working data immediately after submitting a frame
@@ -65,3 +77,25 @@ The renderer SHALL rebuild extent-dependent state after resize and discard inval
 - **WHEN** a device is lost during an upload and the application retries the same frame
 - **THEN** old device work cannot publish, required resources are restored from compatible inputs and the renderer can replay the frame without another simulation tick
 - **AND** a failed retry returns a diagnostic to the existing recovery policy
+
+### Requirement: Manage outdoor frame time
+
+The application SHALL default to a 70 FPS adaptive target and allow selection from 15 to 70 FPS. The renderer SHALL preserve visible geometry and resource lifetime when reducing work. A benchmark SHALL distinguish average rendered throughput from slow-frame percentiles and display refresh.
+
+#### Scenario: Overlap a presentation with CPU work
+
+- **WHEN** an unpaced inspection frame is submitted on a worker
+- **THEN** the application may prepare the next scene while keeping at most one graphics submission outstanding
+- **AND** it collects the result before reusing the fence, acquiring another image or replacing the swapchain and counts only successful presentations
+
+#### Scenario: Cull terrain and workshop geometry
+
+- **WHEN** a camera or shadow view excludes part of the ground
+- **THEN** the renderer bounds the solid bed and projected water and draws intersecting groups within the requested rows
+- **AND** workshop geometry skipped outside the camera returns on turning back while simulation continues
+
+#### Scenario: Reuse an unchanged distant train
+
+- **WHEN** a distant train has an unchanged visual pose between simulation steps
+- **THEN** it may reuse its leased upload for less than 50 ms while safety updates continue
+- **AND** a changed revision, upload ring, station or switch batch, moving lever, lighting, range or camera displacement of at least one metre invalidates reuse

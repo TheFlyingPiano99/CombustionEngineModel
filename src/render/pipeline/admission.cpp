@@ -81,13 +81,16 @@ Admission admit(std::vector<Rig>& eligible,std::vector<Rig>& direct,Point& lamp,
     keep[2].resize(flames.size());
     for(size_t i=0;i<flames.size();++i) {
         const auto& p=flames[i];
-        items.push_back({0,influence(p.position,p.range),0,i,2});
+        items.push_back({0,influence(p.position,p.range),p.id,i,2});
     }
     std::sort(items.begin(),items.end(),[&](const Candidate& a,const Candidate& b){
         if(a.priority!=b.priority) return a.priority>b.priority;
         if(a.influence!=b.influence) return a.influence>b.influence;
         if(a.id!=b.id || a.group!=b.group) return std::tie(a.id,a.group)<std::tie(b.id,b.group);
-        if(a.group!=2) return a.index<b.index;
+        if(a.group!=2) {
+            const auto& group=*groups[a.group];
+            return std::tie(group[a.index].domain,a.index)<std::tie(group[b.index].domain,b.index);
+        }
         const auto key=[](const Point& p) {
             return std::tuple(p.position.x,p.position.y,p.position.z,p.color.x,p.color.y,p.color.z,p.range);
         };

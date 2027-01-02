@@ -10,6 +10,9 @@ Passing Through already clusters local lights, but each shaded fragment still sc
 - Separate frame planning, resource lifetime and Vulkan pass recording. Preserve native fullscreen recovery, the two reversed-Z ranges, transparent lighting, current materials and asynchronous route publication.
 - Scale clustered Forward+ to a repeatable 16,384-light workload. Skip empty groups of lights, retain every contributing source within capacity and report overload explicitly.
 - Use the same light bounds to prioritize local shadow maps. Limit depth work and memory independently of the light count, reuse valid maps and keep direct light when no map fits. Preserve the separate Sun and Moon cascades.
+- Target an average of 70 rendered FPS outdoors with scheduled rail traffic. Cull off-camera geometry, reuse unchanged distant train uploads and overlap normal presentation with scene preparation. Reduce the outer directional shadow range above a 60 FPS target.
+- Skip sleepers and ground-level roads and tracks in directional and local shadow maps. Keep their visible geometry and shadow reception, and retain elevated structures and existing train rendering.
+- Capture versioned mesh bytes, textures and material state for independent, windowless replay. Verify a live interface pass first and retain full-scene comparison as an independent qualification step.
 - Compare images, CPU time, GPU pass times and memory with the current renderer before enabling optimizations.
 
 ## Capabilities
@@ -22,7 +25,7 @@ Passing Through already clusters local lights, but each shaded fragment still sc
 
 ### Modified Capabilities
 
-None. The existing fullscreen, route streaming, world travel and simulation model requirements remain in force.
+- `route-streaming` — Retain fitted sleeper geometry in the colour pass and omit it from shadow casting.
 
 ## Impact
 

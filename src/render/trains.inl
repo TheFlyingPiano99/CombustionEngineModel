@@ -110,6 +110,8 @@ void Scene::buildTrains(double dt,BuildTimes* times) {
         auto p=frame->lamp;
         auto d=frame->direction;
         rig.center=meters(float(p.x),float(p.y),float(p.z));
+        rig.id=frame->lampOwner;
+        rig.domain=uint32_t(forward_plus::Domain::railway);
         rig.radius=55*unitsPerMeter;
         rig.count=1;
         rig.shadowStrength=0;

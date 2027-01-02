@@ -24,6 +24,7 @@ namespace SimulatorSandbox::world::routes { struct RouteFocus; }
 #include "railway/upload.hpp"
 #include "railway/atlas.hpp"
 #include "render/pipeline/admission.hpp"
+#include "render/pipeline/frame.hpp"
 #include "character/character_animation.hpp"
 #include "editor/engine_editor.hpp"
 #include "engine/scene_state.hpp"
@@ -82,11 +83,7 @@ struct MovingPart {
 };
 
 // A skinned vertex of the engineer's avatar in scene units, with its texture coordinate.
-struct CharacterVertex {
-    Vector3 position;
-    Vector3 normal;
-    float u, v;
-};
+using CharacterVertex=render::SkinVertex;
 
 namespace route_inspection {
 struct TileMap;
@@ -105,6 +102,7 @@ struct Statistics {
 };
 }
 class Scene {
+    friend struct ReferenceScene;
 public:
     std::shared_ptr<delivery::Store> deliveries;
     std::shared_ptr<const delivery::Catalogue> catalogue;
@@ -143,6 +141,7 @@ public:
                               std::function<std::size_t()> processAvailable={},bool fullWindow=false);
     void routeUploadStatus(std::size_t allocated,bool deferred);
     void setRouteCacheBudget(std::size_t bytes);
+    std::uint64_t routeOriginRevision() const { return routeEpoch; }
     std::shared_ptr<const route_inspection::Snapshot> routeCandidate() const;
 #ifdef ENGINE_ROUTE_PREVIEW
     void previewRouteCase(std::shared_ptr<const route_inspection::Snapshot> fixture);
@@ -304,7 +303,7 @@ public:
     struct RainSurface { float height_m; bool water; };
     RainSurface rainSurfaceAt(float east_m, float north_m) const;
     float rainIntensity() const;
-    double weatherSeconds() const { return world::weatherUnixNow(); }
+    double weatherSeconds() const { return worldClock().isFrozen() ? worldClock().unixSeconds() : world::weatherUnixNow(); }
     world::Geodetic locationAt(Vector3 position) const;
     bool terrainCalibrated() const { return terrainReferenceSet; }
     const auto& terrainVertices() const { return std::as_const(*terrainStorage); }
@@ -358,7 +357,7 @@ public:
     bool pickPointLever(Vector3 eye,Vector3 direction);
     void recoverTrain() {++recoveryCommand;}
     std::string takeRailMessage() {return std::exchange(railMessage,{});}
-    struct Instance { Vector4 positionAngle, sizeTint; };
+    using Instance=render::Instance;
     // Two 3D meshes per design. Each rigid part uses the existing 32-byte
     // instance layout: translation + lamp flags, then a unit quaternion.
     static constexpr int trafficDesigns=saloonCard-sevenCard+1;
@@ -649,6 +648,8 @@ public:
     // the model's vertex array, so the model's indices, primitives and materials draw them.
     const character::Model* getCharacterModel() const { return avatar.get(); }
     const std::vector<CharacterVertex>& getCharacterVertices() const { return characterVertices; }
+    // After the skin job joins, return the previous frame's storage for reuse.
+    void takeCharacterPose(std::vector<CharacterVertex>& pose) { pose.swap(characterVertices); }
     // The engineer's chest, in scene units, for a camera looking at her.
     Vector3 getEngineerFocus() const;
     // The flow obstacle's centre in scene units, or nothing while it is out of the flow.
@@ -1085,6 +1086,8 @@ private:
     std::unique_ptr<CFD_simulation> hallAir;
     std::uint64_t hallAirFollows = 0;    // the instance of the stand's airflow whose propeller loads drive it
     std::vector<SceneVertex> hangarStatic;
+    // The plate vertices are the first range in hangarServices.
+    size_t wallPlateCount=0;
     std::uint64_t hangarRevision = 0;
     Lighting lighting;
     std::size_t shadowCasterStart = 0;

@@ -9,16 +9,22 @@ import sys
 def read_pairs(path):
     scenes = {}
     with open(path, newline="", encoding="utf-8-sig") as file:
-        for row in csv.DictReader(file):
+        reader = csv.DictReader(file)
+        stages = ("cull", "shade", "total")
+        if "frame_ms" in (reader.fieldnames or ()):
+            stages += ("pack", "host", "frame")
+        for row in reader:
             key = row["scene"], int(row["lights"]), int(row["pixels"])
             pairs = scenes.setdefault(key, {})
             sample = pairs.setdefault(int(row["pair"]), {})
             mode = row["mode"]
             if mode in sample or mode not in ("current", "summary"):
                 raise ValueError(f"Unexpected or duplicate mode for {key}")
-            times = tuple(float(row[f"{stage}_ms"]) for stage in ("cull", "shade", "total"))
+            times = tuple(float(row[f"{stage}_ms"]) for stage in stages)
             if not all(math.isfinite(x) and x >= 0 for x in times) or times[2] <= 0:
                 raise ValueError(f"Invalid timestamps for {key}")
+            if len(times) > 3 and not 0 < times[3] <= times[4] <= times[5]:
+                raise ValueError(f"Invalid host intervals for {key}")
             sample[mode] = times
 
     expected = {"empty", "small", "partial", "sparse", "shuffled", "overlap"}
@@ -33,7 +39,7 @@ def read_pairs(path):
 
 
 def summarize(pairs, mode):
-    cull, shade, total = zip(*(p[mode] for p in pairs.values()))
+    cull, shade, total = zip(*(p[mode][:3] for p in pairs.values()))
     p95 = sorted(total)[math.ceil(.95 * len(total)) - 1]
     return statistics.median(cull), statistics.median(shade), statistics.median(total), p95
 

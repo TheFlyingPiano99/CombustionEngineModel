@@ -62,6 +62,7 @@ inline Case load(const std::filesystem::path& path) {
 
     auto snapshot=std::make_shared<route_inspection::Snapshot>();
     snapshot->drawing=std::move(draw);
+    snapshot->raisedFaces=std::move(product->structures.raisedFaces);
     snapshot->product=std::move(product);
     return {std::move(fixture),std::move(surface),std::move(snapshot)};
 }

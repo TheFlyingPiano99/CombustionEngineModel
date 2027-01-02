@@ -6,3 +6,4 @@ build/
 *.dll
 *.lib
 *.pdb
+__pycache__/

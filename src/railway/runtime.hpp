@@ -56,6 +56,7 @@ struct Simulation {
         std::shared_ptr<const Slice> slice;
         bool ready() const {return !slice || slice->ready();}
         Vec lamp{},direction{};
+        Id lampOwner=0;
         bool light=false;
         Train::Detail detail=Train::Detail::point;
         double centre=0;

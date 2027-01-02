@@ -228,7 +228,11 @@ set(simulator_shader_dir "${simulator_data}/shaders")
 file(MAKE_DIRECTORY "${simulator_shader_dir}")
 target_sources(simulator_gui PRIVATE src/ui/navigation_map.cpp src/ui/place_search.cpp src/ui/bible.cpp)
 target_link_libraries(simulator_gui PRIVATE nlohmann_json::nlohmann_json)
-option(ENGINE_FORWARD_PLUS_SUMMARY "Use bounded summary traversal in Forward+ shaders" OFF)
+option(ENGINE_FORWARD_PLUS_SUMMARY "Use bounded summary traversal in Forward+ shaders" ON)
+# Track the variant explicitly. A change to compiler flags alone does not
+# invalidate a custom command on every generator.
+set(lighting_mode "${CMAKE_CURRENT_BINARY_DIR}/lighting-mode.txt")
+file(GENERATE OUTPUT "${lighting_mode}" CONTENT "summary=${ENGINE_FORWARD_PLUS_SUMMARY}\n")
 if(ENGINE_FORWARD_PLUS_SUMMARY)
     list(APPEND shader_compiler -DFORWARD_PLUS_SUMMARY=1)
 endif()
@@ -239,7 +243,7 @@ foreach(name IN ITEMS scene.vert scenery.vert plant_shadow.frag scene.frag xray_
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${name}")
     set(shader "${simulator_shader_dir}/${name}.spv")
     add_custom_command(OUTPUT "${shader}" COMMAND ${shader_compiler} "${source}" -o "${shader}"
-                       DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/lighting.glsl"
+                       DEPENDS "${source}" "${lighting_mode}" "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/lighting.glsl"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/plant_samples.glsl" VERBATIM)
     list(APPEND simulator_shaders "${shader}")
 endforeach()
@@ -408,6 +412,16 @@ if(BUILD_TESTING)
         add_test(NAME forward_plus_layout COMMAND "${Python3_EXECUTABLE}"
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/forward_plus_layout.py" "${simulator_shader_dir}")
     endif()
+    add_executable(shadow_depth_tests tests/shadow_depth_tests.cpp)
+    target_include_directories(shadow_depth_tests PRIVATE src)
+    target_link_libraries(shadow_depth_tests PRIVATE render_vulkan Vulkan::Vulkan)
+    add_dependencies(shadow_depth_tests simulator_view_shaders)
+    add_test(NAME shadow_depth COMMAND shadow_depth_tests "${simulator_shader_dir}")
+    set_tests_properties(shadow_depth PROPERTIES SKIP_RETURN_CODE 77 LABELS "offline")
+    add_executable(shadow_probe_tests tests/shadow_probe_tests.cpp)
+    target_include_directories(shadow_probe_tests PRIVATE src)
+    target_link_libraries(shadow_probe_tests PRIVATE render_core)
+    add_test(NAME shadow_probe COMMAND shadow_probe_tests)
     add_executable(forward_plus_tests tests/forward_plus_tests.cpp)
     target_include_directories(forward_plus_tests PRIVATE src)
     target_link_libraries(forward_plus_tests PRIVATE Vulkan::Vulkan)

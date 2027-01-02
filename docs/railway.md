@@ -98,6 +98,17 @@ Use the CSV wall clock to compare the same camera intervals. Check the traffic c
 
 The railway worker can reuse a distant train's current upload between its 20 Hz simulation steps. It still publishes a new safety state at each advance. Camera motion of at least one metre, changed lights, moving points, a different upload ring or a new revision invalidate reuse. The maximum reuse interval is 50 ms.
 
+### Outdoor check after route upload and turnout changes
+
+The Release build with summary traversal enabled ran one 15-second moving sample per lighting condition on an RTX 3050 Ti Laptop GPU. Both runs used a hidden 1920 × 1080 mailbox window, full detail, 750 traffic residents and scheduled trains. The 750 m district published before each measurement.
+
+| Local time | Frames | Mean FPS | p95 frame time | p99 frame time |
+| --- | ---: | ---: | ---: | ---: |
+| Noon | 1,127 | 75.15 | 19.00 ms | 68.61 ms |
+| 22:00 | 1,085 | 72.29 | 20.13 ms | 71.34 ms |
+
+Both means exceeded 70 FPS. The slowest frames still exceeded the 14.29 ms target. These samples cover one discrete GPU. The [paired replay protocol](../openspec/changes/archive/2027-01-02-isolate-forward-plus-renderer/design.md#qualification) requires separate comparisons on integrated and discrete hardware.
+
 ## Measuring upload costs
 
 Run `./railway_gpu_tests 120` from the build directory to profile the first graphics adapter. With a multi-configuration Windows build, run `.\Release\railway_gpu_tests.exe 120` from that directory so the probe can find its shaders. The replay creates separate devices for mapped and staged uploads. It selects a transfer-only family where available. On a device with only one queue the test serializes staged submissions on the graphics queue.

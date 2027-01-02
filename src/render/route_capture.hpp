@@ -34,6 +34,8 @@ struct Snapshot {
     // facets. Expand only the selected disk on the Vulkan upload thread.
     bool compactDetails=false;
     std::vector<Prism> prisms;
+    // CPU only, one entry per indexed face, detail triangle or prism.
+    std::vector<uint8_t> raisedFaces,detailCasters,prismCasters;
     std::unordered_map<uint64_t,std::vector<uint32_t>> railCells,barrierCells;
     std::vector<SceneVertex> details;
     // Occupied 100 m geometry tiles, sealed with the full CPU triangulation.
@@ -115,8 +117,9 @@ struct Inspection {
     }
 };
 void displayPreloads(const Inspection&,View,const Camera&);
+size_t detailVertexCount(const route_draw::Product&);
 void packDetails(Snapshot&);
-void selectDetails(const Snapshot&,std::vector<SceneVertex>&,Vector2 eye,float reach);
+void selectDetails(const Snapshot&,std::vector<SceneVertex>&,std::vector<uint8_t>& casters,Vector2 eye,float reach);
 constexpr View next(View view) {
     do {
         view=view==View::uploads?View::normal:View(int(view)+1);

@@ -17,6 +17,7 @@ struct Skin { Kind kind; Facet face; };
 struct Structures {
     std::vector<Rim> perimeter;
     std::vector<Skin> skin;
+    std::vector<uint8_t> raisedFaces; // Same sheet and triangle order as Drawing::pack.
     Details members;
 };
 inline double segmentDistance(XY p,XY a,XY b) {
@@ -92,6 +93,7 @@ inline std::optional<Structures> structures(const pavement::Surface& surface,con
             auto [a,b,c]=mesh.facet(f);
             const auto* s=closest((a+b+c)*(1./3));
             if(!s) return {};
+            out.raisedFaces.push_back(elevated(*s));
             if(elevated(*s)) {
                 Vec down{0,0,-cfg.girder};
                 out.skin.push_back({Kind::girder,{c+down,b+down,a+down}});

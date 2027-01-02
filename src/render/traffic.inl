@@ -141,6 +141,7 @@ void Scene::Lighting::addTraffic(const traffic::Pose& car) {
     const auto attitude=MatrixMultiply(tilt,MatrixRotateZ(std::atan2(car.forward.y,car.forward.x)));
     auto rig=carLights(pos,attitude,bulbs,0.f);
     rig.id=car.id;
+    rig.domain=uint32_t(forward_plus::Domain::traffic);
     rig.priority=0;
     addVehicle(rig);
 }

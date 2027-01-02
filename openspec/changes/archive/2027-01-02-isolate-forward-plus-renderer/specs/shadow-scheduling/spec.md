@@ -68,3 +68,31 @@ The active Sun or Moon SHALL retain its directional cascades and cloud attenuati
 
 - **WHEN** the local shadow budget is exhausted or disabled during a day to night transition
 - **THEN** the active directional light still casts its cascaded shadows with cloud attenuation and no local light samples an unfunded map
+
+#### Scenario: Change the outdoor performance target
+
+- **WHEN** the selected frame-rate target rises above 60 FPS
+- **THEN** the outer directional shadow fade changes from 480–600 m to 192–240 m and cached caster selections are invalidated
+- **AND** the 24 m and 120 m ranges, off-screen caster padding and cloud attenuation remain unchanged
+
+#### Scenario: Restore the longer shadow range
+
+- **WHEN** the selected target returns to 60 FPS or below
+- **THEN** the outer range returns to 600 m and the renderer refreshes its caster selection before drawing
+
+### Requirement: Exclude ground routes from shadow casting
+
+The renderer SHALL omit railway sleepers, clips, ground-level road and railway surfaces, paint and ground-level rails from directional and local shadow maps. Their colour rendering, shadow reception and wheel support SHALL remain unchanged. Terrain, elevated structures and trains SHALL retain their existing shadow eligibility.
+
+#### Scenario: An elevated railway crosses a ground road
+
+- **WHEN** a light sees a tile containing a road at grade, a railway deck, rails, sleepers and supports
+- **THEN** the deck, raised rails and supports remain eligible to cast shadows
+- **AND** the ground road and sleepers cast none, including the sleepers on the deck
+- **AND** a passing vehicle or the bridge can still shadow the ground road
+
+#### Scenario: A route upload moves across the camera boundary
+
+- **WHEN** a refreshed upload clips an at-grade track and a raised span to a different subset of the same tile
+- **THEN** the surviving elevated geometry retains its correct shadow ranges
+- **AND** an entirely ground-level range with no raised objects contributes no route draws to any shadow map

@@ -2,6 +2,7 @@
 
 #include "ui/workshop_ui.hpp"
 #include "render/inventory_paint.hpp"
+#include "render/inventory_pose.hpp"
 #include "workshop/paper_chart.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -33,12 +34,6 @@ inline Vector4 viewLight(Vector3 direction,Vector3 direct,Vector3 right,Vector3 
     const float strength=std::max({direct.x,direct.y,direct.z});
     return {l.x,l.y,l.z,strength/(strength+.035f)};
 }
-
-struct Pose {
-    Vector2 center;  // canvas coordinates, down positive
-    float scale;     // pixels per model unit
-    float depth=0;   // reversed-Z bias for objects on the ring
-};
 
 // Pick the visible triangles, including the compass bow and folded edges.
 // Invert the inspection camera's orthographic placement and use its reversed Z.

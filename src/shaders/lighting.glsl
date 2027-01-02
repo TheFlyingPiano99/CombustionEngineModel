@@ -513,7 +513,7 @@ vec3 lanternLight(int rig,vec3 p,vec3 n) {
     int axis=a.x>=max(a.y,a.z) ? 0 : (a.y>=a.z ? 1 : 2);
     Beam b=rigs[rig].faces[2*axis+(v[axis]<0. ? 1 : 0)];
     vec4 clip=b.viewProjection*vec4(v,1.);
-    float visible=clip.z<0. || clip.z>clip.w ? 0. : beamVisibility(b,clip.xyz/clip.w);
+    float visible=clip.w<=0. || clip.z<0. || clip.z>clip.w ? 0. : beamVisibility(b,clip.xyz/clip.w);
     return light*mix(1.,visible,strength);
 }
 
@@ -527,7 +527,7 @@ vec3 spotLight(int rig,int face,vec3 p,vec3 n) {
     float d=sqrt(d2);
     Beam b=rigs[rig].faces[face];
     vec4 clip=b.viewProjection*vec4(-toBulb+n*(.004*lighting.skyColor.w+1.6*d/b.tile.z),1.);
-    if(clip.z<0. || clip.z>clip.w) return vec3(0.);
+    if(clip.w<=0. || clip.z<0. || clip.z>clip.w) return vec3(0.);
     vec3 q=clip.xyz/clip.w;
     // Low beams have a broad horizontal fan and a softer upper cutoff.
     vec2 fan=q.xy;
@@ -547,9 +547,11 @@ vec3 workshopLight(vec3 p,vec3 n,bool shadowed) {
     float cone=smoothstep(.34,.57,dot(-l,lighting.lampAxis.xyz));
     if(cone<=0. || dot(n,l)<=0.) return vec3(0.);
     float r=d/lighting.lampPosition.w;
+    float gain=toonStep(dot(n,l)/(1.+r*r));
+    if(gain<=0.) return vec3(0.);
     float strength=lighting.lampAxis.w;
     float visible=shadowed && strength>0. && !farScenePass() ? mix(1.,lampVisibility(p,n),strength) : 1.;
-    return lighting.lampColor.rgb*toonStep(dot(n,l)/(1.+r*r))*cone*visible;
+    return lighting.lampColor.rgb*gain*cone*visible;
 }
 
 vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
@@ -615,6 +617,18 @@ vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
 
 vec3 vehicleLight(vec3 p,vec3 n) { return clusteredLight(p,n,false,true); }
 vec3 localLight(vec3 p,vec3 n,bool shadowed) { return clusteredLight(p,n,shadowed,false); }
+// Shared receiver rules, also exercised by the offscreen comparison.
+vec3 translucentPaint(vec3 p,vec3 n,vec3 pigment) {
+    vec3 light=skyLight(p,n)+localLight(p,n,false);
+    return pigment*mix(light,vec3(1.),.55);
+}
+vec3 characterLocalLight(vec3 p,vec3 n,vec3 pigment) {
+    return pigment*localLight(p,n,true);
+}
+vec3 waterVehicleLight(vec3 p,vec3 n) {
+    return .16*vehicleLight(p,n);
+}
+
 // Reserve a positive range above terrain for uninked plants. Scaling
 // distance as well as the offset keeps ~2 m precision nearby in FP16.
 const float plantRangeBase=128.;

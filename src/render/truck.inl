@@ -193,7 +193,8 @@ static Vector3 lensTint(Car::Lamp kind) {
 static Scene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<const Car::Bulb> bulbs,
                                             float shadowStrength) {
     Scene::VehicleLights rig{center};
-    for(const auto& bulb:bulbs) {
+    for(uint32_t mount=0;mount<bulbs.size();++mount) {
+        const auto& bulb=bulbs[mount];
         if(bulb.light<.003f) continue;
         const bool front=bulb.kind==Car::Lamp::head;
         const bool reverse=bulb.kind==Car::Lamp::reverse;
@@ -207,6 +208,7 @@ static Scene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<c
         rig.addBeam(attitude,Vector3Scale(origin,unitsPerMeter),axis,
                     Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
                     (front?29.f:reverse?50.f:65.f)*DEG2RAD,front);
+        rig.faces[rig.count-1].mount=mount;
     }
     rig.shadowStrength=shadowStrength;
     return rig;

@@ -25,7 +25,7 @@ Snapshot readFrame(std::istream& in) {
        draws>65536 || lights>65536 || !std::isfinite(f.seconds))
         throw std::runtime_error("Invalid render capture header");
     using namespace forward_plus;
-    f.camera={Grid(f.width,f.height,lights),{0,0,0,Grid::tile},{1,0,0,float(f.width)/f.height},
+    f.camera.clusters={Grid(f.width,f.height,lights),{0,0,0,Grid::tile},{1,0,0,float(f.width)/f.height},
               {0,1,0,1},{0,0,1,Grid::slices},{1.f/f.width,1.f/f.height},1,0};
     f.draws.resize(draws);
     for(auto& d:f.draws) {
@@ -42,12 +42,17 @@ Snapshot readFrame(std::istream& in) {
         d.transform=MatrixTranslate(b.x,b.y,b.z);
     }
     f.lights.resize(lights);
+    uint64_t ordinal=0;
     for(auto& source:f.lights) {
         expect(in,"flame");
         source.source=Light::flame;
+        source.profile=Profile::flame;
+        source.id={ordinal++,0,0};
         auto& p=source.sphere;
         auto& c=source.color;
         read(in,p.x,p.y,p.z,p.w,c.x,c.y,c.z);
+        source.position={p.x,p.y,p.z};
+        source.range=p.w/5;
         if(!(p.w>0) || !std::isfinite(p.x+p.y+p.z+p.w+c.x+c.y+c.z))
             throw std::runtime_error("Invalid render capture light");
     }

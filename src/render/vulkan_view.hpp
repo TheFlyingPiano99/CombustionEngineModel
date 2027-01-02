@@ -53,6 +53,8 @@ public:
     };
     BaselineFrame baselineFrame() const;
     void resetComparisonCameraClock();
+    bool routeCapturePending() const;
+    void captureReference(SceneState<float> state,GUI& gui,const std::filesystem::path& directory);
     void testLiveTruckEntry(bool exerciseRecovery = false);
     std::uint64_t presentedFrames() const;
     ~VulkanView();

@@ -2,6 +2,7 @@
 #include "delivery/publication.hpp"
 #include "electrical/workshop_power.hpp"
 #include "render/scene.hpp"
+#include "render/forward_plus.hpp"
 #include "render/route_preload_worker.hpp"
 #include "car/traffic.hpp"
 #include "railway/runtime.hpp"
@@ -2255,6 +2256,7 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
             if(cablesJob.valid()) cablesJob.get();
             hangarServices.clear();
             wallPlateMesh(hangarServices,plates,hall.floor_m);
+            wallPlateCount=hangarServices.size();
             buildHangar(hangarServices,state);
             // Both the rake and the exhaust use the same ring topology.
             // Build a single indexed stream in their original blend order.
@@ -2355,7 +2357,16 @@ const std::vector<SceneVertex>& Scene::build(const SceneState<float>& state,
         if(services.valid()) {
             services.get();
             vertices.insert(vertices.end(),hangarServices.begin(),hangarServices.end());
-        } else wallPlateMesh(vertices,plates,hall.floor_m);
+        } else {
+            // The exterior still shows and shadows the moving wall plates.
+            // Reuse their last pose while the interior simulation is asleep.
+            if(!wallPlateCount) {
+                hangarServices.clear();
+                wallPlateMesh(hangarServices,plates,hall.floor_m);
+                wallPlateCount=hangarServices.size();
+            }
+            vertices.insert(vertices.end(),hangarServices.begin(),hangarServices.begin()+wallPlateCount);
+        }
     }
     mark(&BuildTimes::hangar);
     const auto effectsStart=last;
@@ -7210,6 +7221,7 @@ void Scene::resetHangar(const SceneState<float>& state, float propellerDiameter_
     hall = hangar::hall(state.model, propellerDiameter_m);
     footings={};
     plates = hangar::wallPlates(hall);
+    wallPlateCount=0;
     hallAir.reset();
     hallAirFollows = 0;
     const auto stand = test_stand::layout(state.model);
@@ -7360,6 +7372,7 @@ void Scene::advanceHangar(float dt, const SceneState<float>& state, CFD_simulati
     const hangar::AirSampler sampler{field && !field->empty() ? field.get() : nullptr,
                                      hallField && !hallField->empty() ? hallField.get() : nullptr};
     const float density = field ? field->density_kg_m3 : hangar::airDensity_kg_m3;
+    wallPlateCount=0;
     for (auto& plate : plates) {
         plate.step(dt, sampler.hall ? hangar::plateAir(plate, *sampler.hall) : hangar::WallPlate::Air{}, density);
     }
@@ -7548,7 +7561,7 @@ void Scene::updateLighting(const SceneState<float>& state) {
         const Vector3 local = Vector3Add(outlet.rim, Vector3Scale(outlet.axis, 0.25f * outlet.size));
         const Vector3 at = Vector3Add(Vector3Transform(local, rotation), offset);
         lighting.flames.push_back({at,Vector3Scale({0.78f,0.50f,1.0f},1.4f*std::sqrt(flame)*flicker),
-                                   (0.5f+1.5f*std::sqrt(flame))*unitsPerMeter});
+                                   (0.5f+1.5f*std::sqrt(flame))*unitsPerMeter,outlet.route});
     }
 }
 

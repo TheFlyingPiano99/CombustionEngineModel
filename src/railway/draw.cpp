@@ -427,6 +427,7 @@ std::shared_ptr<Simulation::Visual> Simulation::draw(const Input& in) {
                 output->slice=lastFrame->slice;
                 output->cards=lastFrame->cards;
                 output->levers=lastFrame->levers;
+                output->lampOwner=lastFrame->lampOwner;
                 output->lamp=lastFrame->lamp;
                 output->direction=lastFrame->direction;
                 output->light=lastFrame->light;
@@ -452,6 +453,7 @@ std::shared_ptr<Simulation::Visual> Simulation::draw(const Input& in) {
             auto p=t.pose(front);
             output->lamp=p.position+p.up*1.57+p.tangent*(t.direction*spec(t.service.cars[front].type).length*.5);
             output->direction=p.tangent*t.direction-p.up*.08;
+            output->lampOwner=t.service.id;
             output->light=in.lights;
             auto append=[&](const clouds::Cloud& plume,const clouds::Source& source,bool reduced) {
                 plume.mesh(source,reduced,surface);

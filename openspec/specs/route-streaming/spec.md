@@ -368,7 +368,7 @@ Three dedicated upload lanes SHALL share the geometry workers' distance-band sch
 #### Scenario: Render fitted sleepers
 - **WHEN** a railway tile is cached and selected for rendering
 - **THEN** its sleeper sections SHALL retain the fitted corner positions and material as instance records on CPU and GPU
-- **AND** colour and shadow passes SHALL generate the same faces and winding using a shared vertex pattern
+- **AND** the colour pass SHALL generate the fitted faces with the original winding and retain normal shadow reception, and sleepers SHALL NOT cast directional or local shadows
 - **AND** camera movement or a tile boundary SHALL NOT reset spacing, shift a rail seat or create a second expanded copy per sleeper
 
 #### Scenario: A transfer completes or fails
