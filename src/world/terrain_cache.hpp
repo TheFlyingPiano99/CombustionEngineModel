@@ -3,6 +3,8 @@
 #include "world/map_tile.hpp"
 #include <filesystem>
 
+namespace SimulatorSandbox {
+
 namespace world {
 
 // Source bytes are retained only alongside the resident full-detail inputs.
@@ -58,3 +60,5 @@ private:
     std::unordered_map<TileKey,Sources,TileKeyHash> submitted;
 };
 } // namespace world
+
+} // namespace SimulatorSandbox

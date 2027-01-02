@@ -1,7 +1,5 @@
 // The workshop drawing supplies the complete cold engine. Only the test
 // propeller, vehicle harness and downstream exhaust differ in the truck.
-#include "editor/engine_document.hpp"
-#include "car/predictive_drive.hpp"
 
 void Car::DeleteDrive::operator()(cycle::PredictiveDrive* drive) const { delete drive; }
 

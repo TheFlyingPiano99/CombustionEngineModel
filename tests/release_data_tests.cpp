@@ -4,14 +4,16 @@
 #include "common/performance.hpp"
 #include <iostream>
 
+using namespace SimulatorSandbox;
+
 namespace fs = std::filesystem;
 
 // Invoked in separate processes either side of replacing the installed tree.
 int main(int argc, char** argv) try {
     if (argc != 4) throw std::runtime_error("Expected operation, isolated home and stock directory");
     const fs::path home = argv[2];
-    const auto data = engine_paths::data();
-    const auto config = engine_paths::config();
+    const auto data = paths::data();
+    const auto config = paths::config();
     for (const auto& dir : {data, config}) {
         const auto relative = dir.lexically_relative(home);
         if (!home.is_absolute() || relative.empty() || *relative.begin() == "..")

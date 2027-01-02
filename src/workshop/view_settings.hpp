@@ -7,6 +7,8 @@
 #include <vector>
 #include "common/frame_monitor.hpp"
 
+namespace SimulatorSandbox {
+
 // The 3D view's settings the dashboard's configuration dialogs edit.
 namespace view_settings {
     // The camera's shutter. Each image row is exposed for exposure_s (motion blur; 0 freezes the propeller); the
@@ -76,19 +78,23 @@ namespace view_settings {
         float trees_m = 9600;
         float treeMesh_m = 300;
         float buildings_m = 28800;
-        float minimumFps = 60;
+        float minimumFps = 70;
         float minimumMesh_m = 250;
         float quality = 1; // runtime only; never rewrite the user's range settings
 
+        // Keep room for the workshop shell, tree crowns and selection reuse.
+        float meshLimit_m = maxBuilding_m;
+        void limitMeshes(float split_m) { meshLimit_m=std::max(0.f,split_m-64.f); }
+
         float transition(float nominal) const {
-            return std::max(minimumMesh_m,nominal*quality);
+            return std::min(meshLimit_m,std::max(minimumMesh_m,nominal*quality));
         }
         float treeTransition() const { return std::max(250.f,transition(treeMesh_m)); }
         float buildingTransition() const { return transition(1000); }
         float vehicleTransition() const { return std::max(500.f,transition(500)); }
         // Traffic has its own floor; the general scenery minimum starts at 250 m.
         float trafficTransition() const { return 150.f*std::max(1.f,quality); }
-        float grassTransition() const { return std::max(200.f,300.f*quality); }
+        float grassTransition() const { return std::min(meshLimit_m,std::max(200.f,300.f*quality)); }
         // Absolute bounds for generation. The streaming window can move
         // within these limits without changing the configured distances.
         float treeBudget() const { return std::min(14000.f,trees_m*performance::AdaptiveRange::maxScale); }
@@ -120,3 +126,5 @@ namespace view_settings {
         std::vector<std::string> obstacleNames;
     };
 }
+
+} // namespace SimulatorSandbox

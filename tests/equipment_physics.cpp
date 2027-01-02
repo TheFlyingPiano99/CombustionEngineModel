@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <iostream>
 
+using namespace SimulatorSandbox;
+
 using namespace delivery;
 using namespace linearalgebra;
 

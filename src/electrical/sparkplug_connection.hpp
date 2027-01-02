@@ -5,6 +5,8 @@
 #include "gas/pipe_component.hpp"
 #include "electrical/magneto.hpp"
 
+namespace SimulatorSandbox {
+
 template<class T>
 class Crankshaft;
 
@@ -80,3 +82,5 @@ private:
     std::size_t distributorOutput = 0;
     T jumpVoltage = T(8000);
 };
+
+} // namespace SimulatorSandbox

@@ -2,6 +2,8 @@
 #include "world/route_contacts.hpp"
 #include <map>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 struct Restriction {
     std::uint64_t from,to;
@@ -113,3 +115,5 @@ inline Graph graph(const Resolution& world,std::span<const Restriction> forbidde
     return graph;
 }
 }
+
+} // namespace SimulatorSandbox

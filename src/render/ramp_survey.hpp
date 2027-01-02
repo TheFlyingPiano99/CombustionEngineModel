@@ -1,6 +1,8 @@
 #pragma once
 #include "render/road_plan.hpp"
 
+namespace SimulatorSandbox {
+
 namespace roads {
 // The ramp owns the vertical separation. A road passing across its
 // footprint must never become part of the ramp's vertical profile.
@@ -133,3 +135,5 @@ struct RampSurvey {
     }
 };
 } // namespace roads
+
+} // namespace SimulatorSandbox

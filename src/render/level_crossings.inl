@@ -2,7 +2,7 @@
 // approaching traffic. The boom swings in XZ just behind the post.
 namespace {
 constexpr float hingeHeight=1.1f,hingeOffset=.32f;
-float boomAngle(const EngineScene::CrossingSite::Post& post,const world::CrossingGate& state) {
+float boomAngle(const Scene::CrossingSite::Post& post,const world::CrossingGate& state) {
     return std::lerp(85.f*DEG2RAD,post.lowered,state.closure());
 }
 
@@ -49,13 +49,15 @@ void crossingModels(Mesh& gate,Mesh& card) {
 }
 }
 
-void EngineScene::buildLevelCrossings() {
+void Scene::buildLevelCrossings() {
     using Tile=world::MapTile;
     using Routes=world::mvt::Routes;
     crossingSites.clear();
     std::unordered_multimap<CrossingId,Vector2> placed;
-    for(const auto& tile:mapWindow) {
-        if(!tile || !tile->rails) continue;
+    struct Candidate { CrossingSite site; CrossingId node; Vector2 axis; };
+    std::vector<std::vector<Candidate>> candidates(mapWindow.size());
+    scheduleSceneryTiles(mapWindow,[&](size_t index,const world::MapData& tile) {
+        if(!tile->rails) return;
         const auto key=tile->key;
         const int n=world::tileSide(key.zoom);
         const auto local=[&](Tile::Point p) {
@@ -80,11 +82,7 @@ void EngineScene::buildLevelCrossings() {
             const auto x=coord(key.x,p.x)%(n*extent),y=coord(key.y,p.y);
             static_assert(world::StreamPolicy{}.localZoom-2+13<=26);
             const CrossingId node=(CrossingId(x)<<38)|(CrossingId(y)<<12)|((unsigned(site.layer)&255)<<4);
-            auto [it,end]=placed.equal_range(node);
-            for(;it!=end;++it)
-                if(std::abs(Vector2DotProduct(it->second,{site.road.x,site.road.y}))>.947f) return;
             const auto forward=tangent(site.road);
-            placed.emplace(node,Vector2{site.road.x,site.road.y});
             const unsigned axis=unsigned(std::lround(std::atan2(site.road.y,site.road.x)*16/PI))&15;
             CrossingSite crossing{node|axis,centre,{},forward,site.width,site.approach,site.layer};
             const float reach=site.width+.95f;
@@ -103,7 +101,7 @@ void EngineScene::buildLevelCrossings() {
                 const float pitch=std::clamp(std::atan2(dh,reach),-.15f,.15f);
                 crossing.posts[i]={{foot.x,foot.y,h},std::atan2(arm.y,arm.x),reach/std::cos(pitch),pitch};
             }
-            crossingSites.push_back(crossing);
+            candidates[index].push_back({crossing,node,{site.road.x,site.road.y}});
         };
         for(const auto& site:tile->levelCrossings) place(site);
         for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx) {
@@ -113,15 +111,23 @@ void EngineScene::buildLevelCrossings() {
             if(neighbour && neighbour->key==k)
                 Routes::seamCrossings(*tile,*neighbour,dx,dy,place);
         }
+    });
+    for(const auto& tile:candidates) for(const auto& [site,node,axis]:tile) {
+        auto [it,end]=placed.equal_range(node);
+        if(std::any_of(it,end,[&](const auto& entry){
+            return std::abs(Vector2DotProduct(entry.second,axis))>.947f;
+        })) continue;
+        placed.emplace(node,axis);
+        crossingSites.push_back(site);
     }
 }
 
-world::CrossingGate EngineScene::crossingState(CrossingId id) const {
+world::CrossingGate Scene::crossingState(CrossingId id) const {
     const auto it=gateStates.find(id);
     return it==gateStates.end() ? world::CrossingGate{} : it->second;
 }
 
-bool EngineScene::setCrossingClosed(CrossingId id,bool close) {
+bool Scene::setCrossingClosed(CrossingId id,bool close) {
     if(!close && trainHolds.contains(id)) return false;
     if(std::ranges::find(crossingSites,id,&CrossingSite::id)==crossingSites.end()) return false;
     if(close) manualHolds.insert(id);
@@ -131,7 +137,7 @@ bool EngineScene::setCrossingClosed(CrossingId id,bool close) {
     return true;
 }
 
-void EngineScene::toggleNearestCrossing() {
+void Scene::toggleNearestCrossing() {
     const CrossingSite* nearest=nullptr;
     float best=80*80;
     for(const auto& site:crossingSites) {
@@ -145,7 +151,7 @@ void EngineScene::toggleNearestCrossing() {
     if(nearest) setCrossingClosed(nearest->id,!crossingState(nearest->id).requested);
 }
 
-void EngineScene::advanceCrossings(float dt) {
+void Scene::advanceCrossings(float dt) {
     for(auto it=gateStates.begin();it!=gateStates.end();) {
         const auto site=std::ranges::find(crossingSites,it->first,&CrossingSite::id);
         if(site==crossingSites.end()) {
@@ -179,16 +185,17 @@ void EngineScene::advanceCrossings(float dt) {
     }
 }
 
-void EngineScene::selectCrossings(Vector3 eye) {
+void Scene::selectCrossings(Vector3 eye) {
     gatesChanged=false;
     batches[crossingGate].clear();
     batches[crossingCard].clear();
     constexpr float u=unitsPerMeter;
+    const float detailed=std::min(1000.f,lastRanges.meshLimit_m)*u;
     for(const auto& site:crossingSites) {
         const float d2=Vector3DistanceSqr(eye,meters(site.centre.x,site.centre.y,site.posts[0].foot.z));
         if(d2>=localRadius*localRadius) continue;
         const auto state=crossingState(site.id);
-        auto& batch=batches[d2>1000*u*1000*u ? crossingCard : crossingGate];
+        auto& batch=batches[d2>detailed*detailed ? crossingCard : crossingGate];
         for(const auto& post:site.posts) {
             const auto p=Vector3Scale(post.foot,u);
             batch.push_back({{p.x,p.y,p.z,post.yaw},
@@ -197,7 +204,7 @@ void EngineScene::selectCrossings(Vector3 eye) {
     }
 }
 
-void EngineScene::crossingBarriers(Vector2 centre) {
+void Scene::crossingBarriers(Vector2 centre) {
     for(const auto& site:crossingSites) for(const auto& post:site.posts) {
         const auto p=post.foot;
         if(Vector2Distance(centre,{p.x,p.y})>18+post.length) continue;

@@ -1,9 +1,15 @@
-void EngineScene::detachTrainUpload() {
+std::optional<trains::Atlas> Scene::railwayAtlas() const {
+    if(!trainWorker) return trains::Atlas{};
+    auto state=trainWorker->control(railRevision);
+    if(!state) return std::nullopt; // Await the first update in the new frame.
+    return state->atlas;
+}
+void Scene::detachTrainUpload() {
     trainWorker.reset();
     trainSlice.reset();
     trainUpload.reset();
 }
-bool EngineScene::pickPointLever(Vector3 eye,Vector3 direction) {
+bool Scene::pickPointLever(Vector3 eye,Vector3 direction) {
     auto frame=trainWorker?trainWorker->frame(railRevision):nullptr;
     if(!frame) return false;
     auto vec=[](trains::Vec p){return Vector3{float(p.x),float(p.y),float(p.z)};};
@@ -24,10 +30,11 @@ bool EngineScene::pickPointLever(Vector3 eye,Vector3 direction) {
     ++pointCommand;
     return true;
 }
-void EngineScene::buildTrains(double dt,BuildTimes* times) {
+void Scene::buildTrains(double dt,BuildTimes* times) {
     trainSlice.reset();
     trainCards.clear();
 #if ENGINE_RAILWAY
+    if(benchmarkWithoutTrains) return;
     auto& traffic=trafficNetwork();
     trains::Simulation::Input in;
     if(traffic) in.network=traffic->rail;
@@ -63,12 +70,12 @@ void EngineScene::buildTrains(double dt,BuildTimes* times) {
     for(auto& gate:crossingSites) {
         const float reach=gate.width*.5f+4;
         bool clear=!truck.driving || Vector2Distance({truck.x,truck.y},gate.centre)>reach;
-        for(auto& [id,b]:trailers) clear&=Vector2Distance({b.centre.x,b.centre.y},gate.centre)>reach;
-        for(auto& car:trafficPoses) if(Vector2Distance(car.p,gate.centre)<reach) {clear=false;break;}
+        for(auto& [id,b]:trailers) clear&=Vector2DistanceSqr({b.centre.x,b.centre.y},gate.centre)>reach*reach;
+        for(auto& car:trafficPoses) if(Vector2DistanceSqr(car.p,gate.centre)<reach*reach) {clear=false;break;}
         in.gates.push_back({gate.id,gate.centre.x,gate.centre.y,reach,gate.layer,crossingState(gate.id).closed(),clear,in.revision});
     }
     trainWorker->submit(std::move(in),dt);
-    if(auto control=trainWorker->control();control && control->revision==railRevision) {
+    if(auto control=trainWorker->control(railRevision)) {
         auto old=std::exchange(trainHolds,control->holds);
         for(auto id:old) if(!trainHolds.contains(id) && !manualHolds.contains(id)) {
             if(auto gate=gateStates.find(id);gate!=gateStates.end()) gate->second.request(false);
@@ -104,6 +111,8 @@ void EngineScene::buildTrains(double dt,BuildTimes* times) {
         auto p=frame->lamp;
         auto d=frame->direction;
         rig.center=meters(float(p.x),float(p.y),float(p.z));
+        rig.id=frame->lampOwner;
+        rig.domain=uint32_t(forward_plus::Domain::railway);
         rig.radius=55*unitsPerMeter;
         rig.count=1;
         rig.shadowStrength=0;

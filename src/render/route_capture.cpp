@@ -10,6 +10,8 @@
 #include "world/route_district.hpp"
 #include "world/route_timing.hpp"
 
+namespace SimulatorSandbox {
+
 namespace route_inspection {
 namespace {
 constexpr double unit=test_stand::unitsPerMeter;
@@ -91,9 +93,9 @@ struct Request {
     std::vector<Input> inputs;
     std::vector<Area> areas;
     Limits limits;
-    std::shared_ptr<const std::vector<EngineSceneVertex>> outer;
+    std::shared_ptr<const std::vector<SceneVertex>> outer;
     std::shared_ptr<const void> native;
-    std::span<const EngineSceneVertex> fine;
+    std::span<const SceneVertex> fine;
     std::span<const std::uint32_t> indices;
     std::stop_token cancel;
     world::MapWindow maps;
@@ -126,7 +128,7 @@ struct Content {
     }
     void measureTerrain(const Request& r) {
         mix(terrain,std::bit_cast<unsigned>(r.terrainBase_m));
-        auto vertices=[&](std::span<const EngineSceneVertex> data) {
+        auto vertices=[&](std::span<const SceneVertex> data) {
             mix(terrain,data.size());
             for(const auto& v:data) {
                 for(float f:{v.position.x,v.position.y,v.solidHeight(),v.normal.x,v.normal.y,v.normal.z})
@@ -253,7 +255,8 @@ void keepGeometryTile(Snapshot& tile) {
         return std::max({a.x,b.x,d.x})>=(c.x-r)*scale && std::min({a.x,b.x,d.x})<(c.x+r)*scale &&
                std::max({a.y,b.y,d.y})>=(c.y-r)*scale && std::min({a.y,b.y,d.y})<(c.y+r)*scale;
     };
-    route_draw::Drawing<EngineSceneVertex> local;
+    route_draw::Drawing<SceneVertex> local;
+    std::vector<uint8_t> raised,casters;
     local.units=draw.units;
     std::vector<uint32_t> ids(draw.vertices.size(),UINT32_MAX),faces(draw.indices.size()/3,UINT32_MAX);
     tile.geometryTiles.try_emplace(c);
@@ -265,6 +268,7 @@ void keepGeometryTile(Snapshot& tile) {
             if(!overlaps(face[0],face[1],face[2],1.)) continue;
             const auto offset=uint32_t(local.indices.size());
             faces[i/3]=offset;
+            if(!tile.raisedFaces.empty()) raised.push_back(tile.raisedFaces[i/3]);
             if constexpr(!leanCache) if(faceCell(face)==c) tile.geometryTiles[c].push_back(offset);
             for(size_t j=0;j<3;++j) {
                 auto source=draw.indices[i+j];
@@ -283,18 +287,24 @@ void keepGeometryTile(Snapshot& tile) {
             for(auto old:it->second) if(faces[old/3]!=UINT32_MAX) local.cells[key].push_back(faces[old/3]);
     }
     draw=std::move(local);
-    std::vector<EngineSceneVertex> kept;
+    tile.raisedFaces=std::move(raised);
+    std::vector<SceneVertex> kept;
     for(size_t i=0;i+2<tile.details.size();i+=3) {
         auto tri=tile.details.begin()+i;
-        if(overlaps(tri[0].position,tri[1].position,tri[2].position,unit)) kept.insert(kept.end(),tri,tri+3);
+        if(overlaps(tri[0].position,tri[1].position,tri[2].position,unit)) {
+            kept.insert(kept.end(),tri,tri+3);
+            if(!tile.detailCasters.empty()) casters.push_back(tile.detailCasters[i/3]);
+        }
     }
     tile.details=std::move(kept);
+    tile.detailCasters=std::move(casters);
     if(draw.indices.empty() || (!leanCache && tile.geometryTiles[c].empty())) tile.geometryTiles.clear();
 }
 
 size_t footprint(const Snapshot& s) {
     const auto& d=s.drawing;
     size_t n=sizeof(s)+bytes(s.tested.sections)+bytes(s.tested.hits)+bytes(s.groups)+bytes(s.modes)+
+        bytes(s.raisedFaces)+bytes(s.detailCasters)+bytes(s.prismCasters)+
         bytes(s.buried)+bytes(s.prisms)+bytes(s.details)+bytes(s.sharp)+bytes(s.rounded)+bytes(d.vertices)+bytes(d.indices)+bytes(d.first);
     if(s.curves) {
         n+=bytes(*s.curves);
@@ -495,22 +505,29 @@ static void packPrisms(Snapshot& snapshot,route_draw::Product& product) {
                     }
             }
             out.push_back(instance);
+            snapshot.prismCasters.push_back(part.castsShadow());
         }
         std::vector<route_draw::Detail>{}.swap(*parts);
     }
 }
 
-void packDetails(Snapshot& snapshot) {
-    selectDetails(snapshot,snapshot.details,{},0);
+size_t detailVertexCount(const route_draw::Product& product) {
+    const auto& body=product.structures;
+    return 3*(product.markings.size()+body.skin.size())+
+           36*(product.track.parts.size()+body.members.parts.size());
 }
 
-void selectDetails(const Snapshot& snapshot,std::vector<EngineSceneVertex>& out,Vector2 eye,float reach) {
+void packDetails(Snapshot& snapshot) {
+    selectDetails(snapshot,snapshot.details,snapshot.detailCasters,{},0);
+}
+
+void selectDetails(const Snapshot& snapshot,std::vector<SceneVertex>& out,std::vector<uint8_t>& casters,
+                   Vector2 eye,float reach) {
     using namespace route_draw;
     const auto& product=*snapshot.product;
     const auto& body=product.structures;
-    if(!reach) out.reserve(3*(product.markings.size()+body.skin.size())+
-                36*(product.track.parts.size()+body.members.parts.size()));
-    const auto face=[&](Vec a,Vec b,Vec c,Vector4 colour) {
+    if(!reach) out.reserve(detailVertexCount(product));
+    const auto face=[&](Vec a,Vec b,Vec c,Vector4 colour,bool casts) {
         if(reach) {
             const auto x=std::minmax({float(a.x*unit),float(b.x*unit),float(c.x*unit)});
             const auto y=std::minmax({float(a.y*unit),float(b.y*unit),float(c.y*unit)});
@@ -519,16 +536,17 @@ void selectDetails(const Snapshot& snapshot,std::vector<EngineSceneVertex>& out,
             if(dx*dx+dy*dy>reach*reach) return;
         }
         const auto n=world::routes::unit(cross(b-a,c-a));
+        casters.push_back(casts);
         // Mark flush steel for the same depth priority as line paint.
         const auto part=colour.w==-.85f ? UINT32_MAX-1 : 0u;
         for(auto p:{a,b,c}) out.push_back({{float(p.x*unit),float(p.y*unit),float(p.z*unit)},
                                           {float(n.x),float(n.y),float(n.z)},colour,part});
     };
-    for(const auto& [kind,f]:body.skin) face(f[0],f[1],f[2],material(kind));
+    for(const auto& [kind,f]:body.skin) face(f[0],f[1],f[2],material(kind),kind==Kind::girder);
     for(auto parts:{&product.track.parts,&body.members.parts}) for(const auto& part:*parts) {
         const auto quad=[&](Vec a,Vec b,Vec c,Vec d) {
-            face(a,b,c,material(part.kind));
-            face(a,c,d,material(part.kind));
+            face(a,b,c,material(part.kind),part.castsShadow());
+            face(a,c,d,material(part.kind),part.castsShadow());
         };
         const auto& t=part.top;
         const auto& b=part.bottom;
@@ -541,7 +559,7 @@ void selectDetails(const Snapshot& snapshot,std::vector<EngineSceneVertex>& out,
     }
     for(const auto& mark:product.markings) {
         const auto& f=mark.triangle;
-        face(f[0],f[1],f[2],{.94f,.83f,.56f,-3.5625f});
+        face(f[0],f[1],f[2],{.94f,.83f,.56f,-3.5625f},false);
     }
 }
 
@@ -709,7 +727,7 @@ std::shared_ptr<const pavement::Alignments> prepareArea(Request& request,const C
             const auto tile=world::tileFor(geo,world::routes::elevationZoom);
             const auto uv=world::tileUv(tile,geo);
             const XY camera{tile.x+uv[0],tile.y+uv[1]};
-            district->build(source,outer,frame,TriangleView<EngineSceneVertex>(
+            district->build(source,outer,frame,TriangleView<SceneVertex>(
                 *storage,fine,indices,unit),terrainCancel,&plans,horizontal.get(),camera,focus.get());
             if(terrainCancel.stop_requested()) return prepared;
             storage.reset();
@@ -784,7 +802,7 @@ std::shared_ptr<const pavement::Alignments> prepareArea(Request& request,const C
         ++out.stats.groundHits;
     } else {
         auto index=std::make_shared<Ground>();
-        TriangleView<EngineSceneVertex> view(*request.outer,request.fine,request.indices,unit);
+        TriangleView<SceneVertex> view(*request.outer,request.fine,request.indices,unit);
         for(size_t i=0;i<view.count();++i) {
             if(i%1024==0 && terrainCancel.stop_requested()) return {};
             auto a=view.vertex(i*3).position,b=view.vertex(i*3+1).position,c=view.vertex(i*3+2).position;
@@ -1154,7 +1172,7 @@ void generate(Request& request,const Cache& previous,Completed& out,SolveMemory&
         }
         return;
     }
-    auto draw=route_draw::Drawing<EngineSceneVertex>::pack(surface.meshes,unit,key.eye,request.focus.get(),terrainCancel);
+    auto draw=route_draw::Drawing<SceneVertex>::pack(surface.meshes,unit,key.eye,request.focus.get(),terrainCancel);
     if(terrainCancel.stop_requested()) return;
     timer.lap("inspection-pack");
     if(!draw) {result->reason="DRAW PRECISION";return;}
@@ -1177,7 +1195,10 @@ void generate(Request& request,const Cache& previous,Completed& out,SolveMemory&
     timer.lap("traffic");
     auto preparedProduct=route_draw::prepare(result->drawing,surface,terrain,water,bridges,frame,
                                         cache.coverage,terrainCancel,result->productFailure,routing);
-    if(preparedProduct && request.compactDetails) packPrisms(*result,*preparedProduct);
+    if(preparedProduct) {
+        result->raisedFaces=std::move(preparedProduct->structures.raisedFaces);
+        if(request.compactDetails) packPrisms(*result,*preparedProduct);
+    }
     result->product=std::move(preparedProduct);
     if(result->product && !terrainCancel.stop_requested()) {
         result->compactDetails=request.compactDetails;
@@ -1291,14 +1312,16 @@ struct Preloads {
                 const auto p=geometryCentre(c);
                 const auto d=tileDistance(camera.eye.x,camera.eye.y,p.x-geometrySide/2,p.y-geometrySide/2,geometrySide);
                 if(d>preloadRange*preloadRange) return {};
-                return RoutePriority{d,int(camera.eviction(p,geometrySide/2).first)};
+                return RoutePriority{d}.inView(DispatchView{camera.eye,camera.forward,camera.cosine}
+                    .visible(p,.707107*geometrySide));
             });
         }
         std::function<Area(Cell,RouteView,std::stop_token)> build;
         static RoutePriority priority(Cell cell,const RouteView& view) {
             const auto c=cellCentre(cell);
             const auto d=tileDistance(view.eye.x,view.eye.y,c.x-cellSide/2,c.y-cellSide/2,cellSide);
-            return {d,int(view.eviction(c,cellSide/2).first)};
+            return RoutePriority{d}.inView(DispatchView{view.eye,view.forward,view.cosine}
+                .visible(c,.707107*cellSide));
         }
         void run() {
             for(;;) {
@@ -1717,7 +1740,7 @@ struct Preloads {
                             result.meshes.push_back(*slot.mesh);
                         }
                         if(!token.stop_requested()) {
-                            auto drawing=route_draw::Drawing<EngineSceneVertex>::pack(result.meshes,unit,centre,nullptr,token);
+                            auto drawing=route_draw::Drawing<SceneVertex>::pack(result.meshes,unit,centre,nullptr,token);
                             if(!drawing || token.stop_requested()) return;
                             auto tile=std::make_shared<Snapshot>();
                             tile->centre=centre;
@@ -1743,6 +1766,7 @@ struct Preloads {
                             auto product=route_draw::prepare(tile->drawing,result,*ground,*water,bridge,frame,
                                                              {},token,tile->productFailure,empty.get());
                             if(product) {
+                                tile->raisedFaces=std::move(product->structures.raisedFaces);
                                 packPrisms(*tile,*product);
                                 tile->product=std::move(product);
                                 packDetails(*tile);
@@ -1870,10 +1894,10 @@ struct Worker {
     };
     std::vector<Parked> inactive;
     // GPU residency outlives the most recent publication and its workspace.
-    std::vector<EngineScene::RouteRevision> resident;
+    std::vector<Scene::RouteRevision> resident;
     bridge_layout::RoadPaintWindow combinedPaint{},paintBase{};
     bool paintDirty=true;
-    void remember(const EngineScene::RouteRevision& next) {
+    void remember(const Scene::RouteRevision& next) {
         std::erase_if(resident,[&](const auto& old){
             if(old==next) return true;
             if(old->centre==next->centre && old->radius<=next->radius) return true;
@@ -2004,7 +2028,7 @@ struct Worker {
 };
 }
 
-void EngineScene::enableRouteStreaming(std::function<void(std::stop_token)> admission,
+void Scene::enableRouteStreaming(std::function<void(std::stop_token)> admission,
                                        std::function<std::size_t()> processAvailable,bool fullWindow) {
     if(!routeWorker) routeWorker=std::make_shared<route_inspection::Worker>();
     routeWorker->fullWindow=fullWindow;
@@ -2013,23 +2037,23 @@ void EngineScene::enableRouteStreaming(std::function<void(std::stop_token)> admi
     routeWorker->processAvailable=std::move(processAvailable);
 }
 
-void EngineScene::routeUploadStatus(std::size_t allocated,bool deferred) {
+void Scene::routeUploadStatus(std::size_t allocated,bool deferred) {
     auto& stats=routeWorker->stats;
     stats.pendingUploadBytes=allocated;
     stats.deferred|=deferred;
 }
 
-void EngineScene::setRouteCacheBudget(std::size_t bytes) {
+void Scene::setRouteCacheBudget(std::size_t bytes) {
     if(!routeWorker) routeWorker=std::make_shared<route_inspection::Worker>();
     routeWorker->budget=std::min(bytes,route_inspection::cacheLimit);
     routeWorker->trim(inspectNetwork);
 }
 
-world::routes::Parameters EngineScene::routeParameters() const {
+world::routes::Parameters Scene::routeParameters() const {
     return routeWorker?routeWorker->options:route_inspection::settings();
 }
 
-bool EngineScene::setRouteParameters(const world::routes::Parameters& parameters) {
+bool Scene::setRouteParameters(const world::routes::Parameters& parameters) {
     for(const auto& control:world::routes::controls)
         if(!control.valid(parameters.*control.field)) return false;
     if(!routeWorker) routeWorker=std::make_shared<route_inspection::Worker>();
@@ -2037,13 +2061,13 @@ bool EngineScene::setRouteParameters(const world::routes::Parameters& parameters
     return true;
 }
 
-void EngineScene::invalidateRouteStage(world::routes::Stage stage) {
+void Scene::invalidateRouteStage(world::routes::Stage stage) {
     if(stage==world::routes::Stage::count) return;
     if(!routeWorker) routeWorker=std::make_shared<route_inspection::Worker>();
     ++routeWorker->versions[world::routes::index(stage)];
 }
 
-void EngineScene::inspectRoutes(bool enabled) {
+void Scene::inspectRoutes(bool enabled) {
     if(enabled==inspectNetwork) return;
     inspectNetwork=enabled;
     if(!routeWorker) return;
@@ -2052,22 +2076,22 @@ void EngineScene::inspectRoutes(bool enabled) {
     } else routeWorker->trim(false);
 }
 
-route_inspection::Statistics EngineScene::routeStatistics() const {
+route_inspection::Statistics Scene::routeStatistics() const {
     return routeWorker?routeWorker->stats:route_inspection::Statistics{};
 }
 
-static world::routes::XY routePreloadEye(const EngineScene& scene) {
+static world::routes::XY routePreloadEye(const Scene& scene) {
     constexpr double scale=test_stand::unitsPerMeter;
     const auto eye=scene.preloadPosition();
     return {eye.x/scale,eye.y/scale};
 }
 
-bool EngineScene::hasRouteTerrain() const {
+bool Scene::hasRouteTerrain() const {
     return terrainLod==0 && terrainCenter && terrainCenter->zoom==world::routes::elevationZoom &&
            terrainTiles.contains(*terrainCenter);
 }
 
-const route_inspection::Snapshot* EngineScene::routeSnapshot() const {
+const route_inspection::Snapshot* Scene::routeSnapshot() const {
     if(!inspectNetwork) return nullptr;
     if(!presentingRoutes) {
         if(!routeWorker) return nullptr;
@@ -2082,12 +2106,12 @@ const route_inspection::Snapshot* EngineScene::routeSnapshot() const {
 }
 
 #ifdef ENGINE_ROUTE_PREVIEW
-void EngineScene::previewRouteCase(std::shared_ptr<const route_inspection::Snapshot> fixture) {
+void Scene::previewRouteCase(std::shared_ptr<const route_inspection::Snapshot> fixture) {
     routeWorker->fixture=std::move(fixture);
 }
 #endif
 
-std::shared_ptr<const route_inspection::Snapshot> EngineScene::routeCandidate() const {
+std::shared_ptr<const route_inspection::Snapshot> Scene::routeCandidate() const {
 #ifdef ENGINE_ROUTE_PREVIEW
     if(routeWorker && routeWorker->fixture) return routeWorker->fixture;
 #endif
@@ -2103,7 +2127,7 @@ std::shared_ptr<const route_inspection::Snapshot> EngineScene::routeCandidate() 
            routeWorker->current:nullptr;
 }
 
-route_inspection::Inspection EngineScene::routeInspection(route_inspection::View view) const {
+route_inspection::Inspection Scene::routeInspection(route_inspection::View view) const {
     namespace ri=route_inspection;
     if(!inspectNetwork || !routeWorker || view==ri::View::normal || !ri::enabled(view)) return {};
     if(ri::statusOnly(view)) return {nullptr,nullptr,{},true};
@@ -2171,7 +2195,7 @@ route_inspection::Inspection EngineScene::routeInspection(route_inspection::View
     return inspect({candidate?candidate.get():active});
 }
 
-route_inspection::TileMap EngineScene::routeTiles(route_inspection::View mode,
+route_inspection::TileMap Scene::routeTiles(route_inspection::View mode,
                                                  const route_inspection::Inspection& frame) const {
     namespace ri=route_inspection;
     using world::routes::TileState;
@@ -2228,23 +2252,24 @@ route_inspection::TileMap EngineScene::routeTiles(route_inspection::View mode,
         }
     }
     if(curves) {
-        constexpr int scale=1<<(world::routes::elevationZoom-world::routes::generalZoom);
+        constexpr int scale=world::routes::curveTileSide;
         const auto eye=w.focus->read(true);
         for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x)
             grid.insert(project({scale*(std::floor(eye.x/scale)+x+.5),scale*(std::floor(eye.y/scale)+y+.5)}));
-        // Uncut paint can pass through original map tiles at another zoom.
-        // Convert every key to the same parent grid before projecting it.
-        const auto parent=[&](world::TileKey key){
+        // A z13 atlas page contains four independent z14 curve jobs.
+        const auto visit=[&](world::TileKey key,auto show) {
             const double side=std::ldexp(1.,world::routes::elevationZoom-key.zoom);
-            return project({scale*(std::floor(key.x*side/scale)+.5),
-                            scale*(std::floor(key.y*side/scale)+.5)});
+            for(double y=0;y<side;y+=scale) for(double x=0;x<side;x+=scale)
+                show(project({scale*(std::floor((key.x*side+x)/scale)+.5),
+                              scale*(std::floor((key.y*side+y)/scale)+.5)}));
         };
         for(auto map:{&sourceMaps,&buildingWindow}) for(const auto& tile:*map)
-            if(tile && tile->key.zoom>=world::routes::generalZoom) grid.insert(parent(tile->key));
+            if(tile && tile->key.zoom>=world::routes::generalZoom)
+                visit(tile->key,[&](Point p){grid.insert(p);});
         if(auto data=w.curves.load();data && data->key.frame==routeEpoch && data->data.paint)
             for(const auto& paint:data->data.paint->uncut) if(paint && paint->source) {
                 const auto key=paint->source->key;
-                if(key.zoom==world::routes::generalZoom) cached(parent(key));
+                if(key.zoom==world::routes::generalZoom) visit(key,cached);
             }
     } else {
         const int reach=int(radius/ri::cellSide)+2;
@@ -2309,14 +2334,14 @@ route_inspection::TileMap EngineScene::routeTiles(route_inspection::View mode,
     return map;
 }
 
-void EngineScene::stageRouteUpload(std::shared_ptr<const route_inspection::Snapshot> uploaded,bool menu) {
+void Scene::stageRouteUpload(std::shared_ptr<const route_inspection::Snapshot> uploaded,bool menu) {
     if(!routeWorker || !routeWorker->streaming) enableRouteStreaming();
     presentingRoutes=true;
     routeWorker->menu=menu;
     routeWorker->uploaded=std::move(uploaded);
 }
 
-void EngineScene::presentRoutes() {
+void Scene::presentRoutes() {
     // Revalidate after terrain publication and immediately before the
     // traffic tick. An upload may have spanned several scene revisions.
     auto& w=*routeWorker;
@@ -2367,12 +2392,12 @@ void EngineScene::presentRoutes() {
     }
 }
 
-const std::vector<EngineScene::RouteRevision>& EngineScene::residentRoutes() const {
+const std::vector<Scene::RouteRevision>& Scene::residentRoutes() const {
     static const std::vector<RouteRevision> none;
     return routeWorker?routeWorker->resident:none;
 }
 
-std::vector<EngineScene::RouteRevision> EngineScene::eligibleRouteCells(float radius) const {
+std::vector<Scene::RouteRevision> Scene::eligibleRouteCells(float radius) const {
     if(!presentingRoutes || !routeWorker || !routeWorker->fullWindow) return {};
     const auto& w=*routeWorker;
     if(w.wide.key.frame!=routeEpoch) return {};
@@ -2399,7 +2424,7 @@ std::vector<EngineScene::RouteRevision> EngineScene::eligibleRouteCells(float ra
     return eligible;
 }
 
-EngineScene::RouteRevision EngineScene::nextRouteCell(float radius) const {
+Scene::RouteRevision Scene::nextRouteCell(float radius) const {
     auto cells=eligibleRouteCells(radius);
     if(cells.empty()) return {};
     constexpr double u=test_stand::unitsPerMeter;
@@ -2411,7 +2436,7 @@ EngineScene::RouteRevision EngineScene::nextRouteCell(float radius) const {
     });
 }
 
-void EngineScene::installRouteCell(const RouteRevision& uploaded) {
+void Scene::installRouteCell(const RouteRevision& uploaded) {
     if(!uploaded || !uploaded->cell || !routeWorker || !uploaded->product) return;
     auto& w=*routeWorker;
     if(uploaded->parameters!=w.options || w.wide.key.frame!=routeEpoch || !std::ranges::any_of(w.wide.ready,[&](const auto& pair){
@@ -2440,7 +2465,7 @@ void EngineScene::installRouteCell(const RouteRevision& uploaded) {
     w.paintDirty=true;
 }
 
-bool EngineScene::reclaimRouteGeometry() {
+bool Scene::reclaimRouteGeometry() {
     if(!routeWorker) return false;
     auto& w=*routeWorker;
     auto victim=w.resident.end();
@@ -2462,7 +2487,7 @@ bool EngineScene::reclaimRouteGeometry() {
 
 // Combine only corresponding stroke intervals. Independent levels and
 // neighbouring rails keep their paint when an old window is still drawn.
-const bridge_layout::RoadPaintWindow& EngineScene::residentRoutePaint() const {
+const bridge_layout::RoadPaintWindow& Scene::residentRoutePaint() const {
     const auto& base=roadPaint();
     if(!routeWorker) return base;
     if(routeWorker->resident.empty() || (publishedRoutes() && routeWorker->resident.size()==1)) {
@@ -2507,7 +2532,7 @@ const bridge_layout::RoadPaintWindow& EngineScene::residentRoutePaint() const {
     return w.combinedPaint;
 }
 
-void EngineScene::clearPublishedRoutes() {
+void Scene::clearPublishedRoutes() {
     routeWorker->resident.clear();
     routeWorker->paintBase={};
     routeWorker->combinedPaint={};
@@ -2516,11 +2541,11 @@ void EngineScene::clearPublishedRoutes() {
     routeWorker->uploaded.reset();
 }
 
-const route_inspection::Snapshot* EngineScene::publishedRoutes() const {
+const route_inspection::Snapshot* Scene::publishedRoutes() const {
     return presentingRoutes ? routeWorker->publication.current().get() : nullptr;
 }
 
-const bridge_layout::RoadPaintWindow& EngineScene::roadPaint() const {
+const bridge_layout::RoadPaintWindow& Scene::roadPaint() const {
     static const bridge_layout::RoadPaintWindow uncovered{};
     if(auto active=publishedRoutes()) return active->product->coverage;
     if(!presentingRoutes) return uncovered;
@@ -2544,7 +2569,7 @@ const bridge_layout::RoadPaintWindow& EngineScene::roadPaint() const {
     return candidate->product ? candidate->product->fallback : candidate->districtPaint;
 }
 
-const std::shared_ptr<const traffic::Roads>& EngineScene::trafficNetwork() const {
+const std::shared_ptr<const traffic::Roads>& Scene::trafficNetwork() const {
     static const std::shared_ptr<const traffic::Roads> empty;
     if(auto active=publishedRoutes()) return active->product->traffic;
     if(presentingRoutes) if(auto current=routeCandidate();current && current->emptyWindow)
@@ -2552,7 +2577,7 @@ const std::shared_ptr<const traffic::Roads>& EngineScene::trafficNetwork() const
     return empty;
 }
 
-bool EngineScene::nearRouteRail(Vector2 position) const {
+bool Scene::nearRouteRail(Vector2 position) const {
     for(const auto& item:residentRoutes()) {
         auto x=item->drawing.bin(position.x),y=item->drawing.bin(position.y);
         for(int j=y-1;j<=y+1;++j) for(int i=x-1;i<=x+1;++i)
@@ -2563,7 +2588,7 @@ bool EngineScene::nearRouteRail(Vector2 position) const {
 
 // Use the fitted member corners for contact too. The vehicle obstacle
 // cache is refreshed after publication and after eight metres of travel.
-void EngineScene::appendRouteBarriers(Vector2 center,bool launch) {
+void Scene::appendRouteBarriers(Vector2 center,bool launch) {
     constexpr float u=test_stand::unitsPerMeter;
     const auto& live=residentRoutes();
     const float reach=truck.winch.connected()?Winch::limit+21:18;
@@ -2634,7 +2659,7 @@ static float fittedRailHeight(const route_inspection::Snapshot& source,Vector2 p
     return height;
 }
 
-std::optional<float> EngineScene::routeHeight(Vector2 position,float ceiling,std::optional<float> previous) const {
+std::optional<float> Scene::routeHeight(Vector2 position,float ceiling,std::optional<float> previous) const {
     for(const auto& active:residentRoutes()) {
         if(active->cell && world::routes::geometryTileCentre({position.x,position.y})!=active->centre) continue;
         auto hit=active->drawing.contact({position.x,position.y},{ceiling,previous});
@@ -2646,7 +2671,7 @@ std::optional<float> EngineScene::routeHeight(Vector2 position,float ceiling,std
     return {};
 }
 
-std::optional<float> EngineScene::tyreHeight(float x,float y,float chassisZ) const {
+std::optional<float> Scene::tyreHeight(float x,float y,float chassisZ) const {
     if(!presentingRoutes) return {};
     const auto& support=routeWorker->vehicleSupport.current();
     if(residentRoutes().empty() && !support) return {};
@@ -2671,7 +2696,7 @@ std::optional<float> EngineScene::tyreHeight(float x,float y,float chassisZ) con
     return routeHeight({x,y},chassisZ+1.2f,previous);
 }
 
-void EngineScene::updateRoutes() try {
+void Scene::updateRoutes() try {
     namespace ri=route_inspection;
 #ifdef ENGINE_ROUTE_PREVIEW
     if(routeWorker && routeWorker->fixture) return;
@@ -2680,7 +2705,8 @@ void EngineScene::updateRoutes() try {
     auto& w=*routeWorker;
     ri::Key key{routeEpoch,terrainGeneration,routeInputRevision,
                       routePreloadEye(*this),w.options,w.versions};
-    if(w.view.eye!=key.eye || w.focusFrame!=key.frame) {
+    const world::routes::XY forward{trafficForward.x,trafficForward.y};
+    if(w.view.eye!=key.eye || w.focusFrame!=key.frame || w.view.forward!=forward || w.view.cosine!=trafficConeCos) {
         const bool changedFrame=w.focusFrame!=key.frame;
         w.focusFrame=key.frame;
         const auto geo=world::FloatingOrigin::fromEcef(terrainFrame().toEcef(world::LocalPosition{float(key.eye.x),float(key.eye.y),0}));
@@ -2694,6 +2720,9 @@ void EngineScene::updateRoutes() try {
             w.focus->paint.store({});
         }
         w.focus->local=key.eye;
+        w.focus->forward=forward;
+        w.focus->cosine=trafficConeCos;
+        w.focus->projectedMetres=tileWidth_m;
         w.focus->projected={tile.x+uv[0],tile.y+uv[1]};
     }
     w.view={key.eye,{trafficForward.x,trafficForward.y},trafficConeCos};
@@ -2872,7 +2901,8 @@ void EngineScene::updateRoutes() try {
             request.stages->startOutlines=[seed,sheets=request.sheets,view=w.view,available=w.processAvailable,wideBudget,
                                            delivery=request.stages.get(),focus=w.focus](auto catalogue) mutable {
                 auto started=std::make_shared<ri::Preloads>();
-                view.eye=focus->read(false);
+                const auto latest=focus->view(false);
+                view={latest.eye,latest.forward,latest.cosine};
                 seed->terrainContent=delivery->terrainContent;
                 started->reset(seed->key,std::move(catalogue));
                 started->pool->sheets=sheets;
@@ -2934,6 +2964,10 @@ void EngineScene::updateRoutes() try {
         if(input.cancel.stop_requested()) return done;
         done.stats.activeBytes=ri::footprint(*done.snapshot);
         timer.total(live.radius);
+        if(timer.enabled)
+            std::fprintf(stderr,"[route-result] radius=%.0f product=%d empty=%d reason=%s failure=%s\n",
+                live.radius,int(bool(done.snapshot->product)),int(done.snapshot->emptyWindow),
+                done.snapshot->reason.c_str(),done.snapshot->productFailure.c_str());
         if(done.cache.terrain && done.cache.retained+done.stats.activeBytes>input.budget) {
             done.cache.dropTerrain();
             ++done.stats.evictions;
@@ -2973,3 +3007,5 @@ void EngineScene::updateRoutes() try {
     w.current=std::move(result);
     std::fprintf(stderr,"Route generation failed: %s\n",e.what());
 }
+
+} // namespace SimulatorSandbox

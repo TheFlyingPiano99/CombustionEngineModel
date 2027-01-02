@@ -1,6 +1,8 @@
 #pragma once
 #include "delivery/routes.hpp"
 
+namespace SimulatorSandbox {
+
 namespace delivery {
 // Caller has already matched the district, road snapshot and ledger revision.
 // A missing height is the workshop access point, never a road on another level.
@@ -47,3 +49,5 @@ inline bool filterNotices(Planning& plan,const State& live,auto probe) {
     return true;
 }
 }
+
+} // namespace SimulatorSandbox

@@ -22,6 +22,8 @@
 #include "common/atmosphere.hpp"
 #include "world/global_coordinates.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world {
 
 struct WeatherSample {
@@ -377,3 +379,5 @@ private:
 };
 
 } // namespace world
+
+} // namespace SimulatorSandbox

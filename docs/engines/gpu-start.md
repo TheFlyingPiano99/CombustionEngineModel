@@ -63,8 +63,8 @@ and finish compiling before running graphics checks.
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-driving.patch
 git -c core.autocrlf=false apply --no-index --ignore-space-change docs/engines/reproduce-gpu.patch
 tests/Test-EngineCandidate.ps1 -Gpu
-cmake --build build --config Release --target PassingThrough engine_scene_tests --parallel 3
-ctest --test-dir build -C Release -R '^engine_scene$' --output-on-failure
+cmake --build build --config Release --target PassingThrough scene_tests --parallel 3
+ctest --test-dir build -C Release -R '^scene$' --output-on-failure
 tests/Test-LiveRoad.ps1 -World -Recovery
 ```
 

@@ -9,6 +9,8 @@
 #include "editor/physical_input.hpp"
 #include "layout/gauge_ranges.hpp"
 
+namespace SimulatorSandbox {
+
 // A cold-start assembly, not a save of a running solver. All references are
 // indices in this document. The scene model selects stand dimensions only.
 namespace engine_document {
@@ -50,7 +52,7 @@ namespace engine_document {
         };
 
         std::string name;
-        EngineSceneModel model;
+        SceneModel model;
         EngineGaugeRanges ranges;
         std::array<std::size_t, 2> exhaustPipes, tailpipes;
         std::size_t intake, throttle;
@@ -102,3 +104,5 @@ namespace engine_document {
     void save(const MeasuredAssembly& document, const std::filesystem::path& path);
     void save(const Document& document, const std::filesystem::path& path);
 }
+
+} // namespace SimulatorSandbox

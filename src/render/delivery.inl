@@ -1,10 +1,10 @@
-delivery::District EngineScene::deliveryDistrict() const {
+delivery::District Scene::deliveryDistrict() const {
     auto title=getWorkshopLocation().name;
     auto split=title.find(" / ");
     return {trafficNetwork(),trafficScenery,terrainFrame(),terrainDatum_m(),unsigned(getWorkshopLocationIndex()),
             std::string(title.substr(0,split)),std::string(title.substr(split+3))};
 }
-void EngineScene::updateDeliveries(float seconds,Vector3 position) {
+void Scene::updateDeliveries(float seconds,Vector3 position) {
     if(!deliveries || deliveries->disabled) return;
     auto& store=*deliveries;
     auto& s=store.state;
@@ -58,7 +58,7 @@ void EngineScene::updateDeliveries(float seconds,Vector3 position) {
     });
 }
 
-std::vector<delivery::Deck> EngineScene::cargoDecks(bool presentation) const {
+std::vector<delivery::Deck> Scene::cargoDecks(bool presentation) const {
     using namespace linearalgebra;
     std::vector<delivery::Deck> result;
     for(size_t id=0;id<fleet.size();++id) {
@@ -92,7 +92,7 @@ std::vector<delivery::Deck> EngineScene::cargoDecks(bool presentation) const {
     return result;
 }
 
-void EngineScene::releaseCrate(delivery::Id id) {
+void Scene::releaseCrate(delivery::Id id) {
     auto release=[&](Hook owner) {
         auto& target=drumFor(owner).target;
         if(target.kind==Kind::crate && target.id==id) releaseLine(owner);
@@ -105,7 +105,7 @@ void EngineScene::releaseCrate(delivery::Id id) {
     for(size_t i=0;i<launches.size();++i) release({Kind::boat,i});
 }
 
-void EngineScene::handovers(float seconds,const delivery::District& district) {
+void Scene::handovers(float seconds,const delivery::District& district) {
     auto& store=*deliveries;
     auto& s=store.state;
     auto ids=s.papers();
@@ -228,7 +228,7 @@ void EngineScene::handovers(float seconds,const delivery::District& district) {
     }
 }
 
-void EngineScene::stepCargo(float seconds) {
+void Scene::stepCargo(float seconds) {
     if(!deliveries || crates.empty() || !(seconds>0)) return;
     auto district=deliveryDistrict();
     auto decks=cargoDecks();
@@ -340,7 +340,7 @@ void EngineScene::stepCargo(float seconds) {
     }
 }
 
-void EngineScene::drawCargo(Mesh& mesh) {
+void Scene::drawCargo(Mesh& mesh) {
     const auto& s=deliveries->state;
     const auto d=deliveryDistrict();
     for(auto& [id,o]:s.jobs) if(o.attempt) {

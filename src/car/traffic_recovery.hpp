@@ -2,6 +2,8 @@
 #include "car/traffic_driver.hpp"
 #include <queue>
 
+namespace SimulatorSandbox {
+
 namespace traffic {
 
 // Plan a short drive back to the original itinerary. The grid exists only
@@ -82,3 +84,5 @@ inline bool rejoin(Driver& d,std::span<const Barrier> obstacles) {
 }
 
 } // namespace traffic
+
+} // namespace SimulatorSandbox

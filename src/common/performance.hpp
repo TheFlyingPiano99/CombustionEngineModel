@@ -11,7 +11,7 @@
 #include <locale>
 #include <stdexcept>
 
-namespace performance {
+namespace SimulatorSandbox::performance {
     struct Point {
         float pressure{}, throttle{}, governor{};
         int boost{}; // 0 off, 1 low, 2 high, 3 permanently geared

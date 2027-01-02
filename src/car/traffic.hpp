@@ -9,6 +9,8 @@
 #include <utility>
 #include <unordered_map>
 
+namespace SimulatorSandbox {
+
 namespace trains { struct Network; }
 namespace traffic {
 // Sparse grid for road segments, spawn checks and moving neighbours.
@@ -601,3 +603,5 @@ public:
     }
 };
 } // namespace traffic
+
+} // namespace SimulatorSandbox

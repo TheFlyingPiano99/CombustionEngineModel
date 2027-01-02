@@ -1,7 +1,9 @@
 #pragma once
 #include "render/route_inspection.hpp"
 #include "render/route_draw.hpp"
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
+
+namespace SimulatorSandbox {
 
 namespace route_draw {struct Product;}
 namespace route_inspection {
@@ -23,7 +25,7 @@ struct Snapshot {
     std::vector<Mode> modes;
     std::vector<std::uint8_t> buried;
     Lines sharp,rounded;
-    route_draw::Drawing<EngineSceneVertex> drawing;
+    route_draw::Drawing<SceneVertex> drawing;
     std::shared_ptr<const route_draw::Product> product;
     bool emptyWindow=false;
     std::shared_ptr<const traffic::Roads> districtOnly;
@@ -32,8 +34,10 @@ struct Snapshot {
     // facets. Expand only the selected disk on the Vulkan upload thread.
     bool compactDetails=false;
     std::vector<Prism> prisms;
+    // CPU only, one entry per indexed face, detail triangle or prism.
+    std::vector<uint8_t> raisedFaces,detailCasters,prismCasters;
     std::unordered_map<uint64_t,std::vector<uint32_t>> railCells,barrierCells;
-    std::vector<EngineSceneVertex> details;
+    std::vector<SceneVertex> details;
     // Occupied 100 m geometry tiles, sealed with the full CPU triangulation.
     std::map<XY,std::vector<uint32_t>> geometryTiles;
     // Scene-unit elevation bounds for the far-plane test. Compute here on
@@ -113,8 +117,9 @@ struct Inspection {
     }
 };
 void displayPreloads(const Inspection&,View,const Camera&);
+size_t detailVertexCount(const route_draw::Product&);
 void packDetails(Snapshot&);
-void selectDetails(const Snapshot&,std::vector<EngineSceneVertex>&,Vector2 eye,float reach);
+void selectDetails(const Snapshot&,std::vector<SceneVertex>&,std::vector<uint8_t>& casters,Vector2 eye,float reach);
 constexpr View next(View view) {
     do {
         view=view==View::uploads?View::normal:View(int(view)+1);
@@ -164,3 +169,5 @@ inline void display(View view,const Inspection& frame,const Camera& camera) {
     } else display(view,frame.data,camera);
 }
 }
+
+} // namespace SimulatorSandbox

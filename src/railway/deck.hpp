@@ -2,7 +2,7 @@
 #include "delivery/physics.hpp"
 #include "railway/stock.hpp"
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 // Match the A1 drop sides and the A4's offset platform and stake sockets.
 // All boxes are relative to the suspended FBX body, with Z zero at rail level.
 inline std::span<const delivery::Box> wagonBoxes(Type type) {

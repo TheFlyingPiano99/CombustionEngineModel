@@ -26,6 +26,8 @@ struct Meter {
 #include "engine/engine_scheduler.hpp"
 #include "audio/engine_audio_synthesis.hpp"
 
+using namespace SimulatorSandbox;
+
 struct Summary {
     double time{};
     int count{};

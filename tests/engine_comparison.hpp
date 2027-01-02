@@ -5,6 +5,8 @@
 #include <ostream>
 #include <string>
 
+namespace SimulatorSandbox {
+
 // This header is compiled into the replay executable only. No observation
 // or error budget is an input to a shaft, controller or assembly.
 namespace comparison {
@@ -226,3 +228,5 @@ inline void report(std::ostream& out, const std::filesystem::path& dir) {
            "docs/engines/packard-v1650-7.md | USAAF figure 28",true});
 }
 }
+
+} // namespace SimulatorSandbox

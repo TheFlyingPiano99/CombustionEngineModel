@@ -16,6 +16,8 @@
 #include "ui/primitives.hpp"
 #include "ui/workshop_ui.hpp"
 
+namespace SimulatorSandbox {
+
 namespace {
     constexpr double historyWindow_s = 30.0;
     constexpr std::size_t editorDialog = 6;
@@ -425,7 +427,7 @@ namespace {
         }
     }
 
-    void drawExhaustStrip(Rectangle area, const EngineDashboardData& data) {
+    void drawExhaustStrip(Rectangle area, const DashboardData& data) {
         constexpr double duration = 0.05;
         const auto& wave = data.exhaustPressureWave_kPa;
         const double dt = data.exhaustPressureSamplePeriod_s;
@@ -671,19 +673,19 @@ namespace {
         const auto readout = [&](const char* label, std::string text, float state = 0) {
             controls.push_back({DialogKind::readout, label, std::move(text), state, 0, 1, {}});
         };
-        const auto toggle = [&](const char* label, bool on, bool EngineControlInput::* flag) {
+        const auto toggle = [&](const char* label, bool on, bool ControlInput::* flag) {
             controls.push_back({DialogKind::toggle, label, on ? "ON" : "OFF", on ? 1.0f : 0.0f, 0, 1,
-                                [flag](Settings&, EngineControlInput& input, float) { input.*flag = true; }});
+                                [flag](Settings&, ControlInput& input, float) { input.*flag = true; }});
         };
         if (!electrics) {
             readout("", "NO ELECTRICAL SYSTEM", -1);
             return controls;
         }
         const auto& e = *electrics;
-        toggle("BATTERY MASTER", e.batteryMaster, &EngineControlInput::toggleBatteryMaster);
-        toggle("GROUND POWER", e.groundPower, &EngineControlInput::toggleGroundPower);
+        toggle("BATTERY MASTER", e.batteryMaster, &ControlInput::toggleBatteryMaster);
+        toggle("GROUND POWER", e.groundPower, &ControlInput::toggleGroundPower);
         if (e.hasGenerator) {
-            toggle("GEN FIELD", e.generatorField, &EngineControlInput::toggleGeneratorField);
+            toggle("GEN FIELD", e.generatorField, &ControlInput::toggleGeneratorField);
         }
         // Amber when the bus sags 15 % below its nominal voltage
         readout("BUS", format("%.1f V  (%.0f V NOM)", e.busVoltage_V, e.nominalVoltage_V),
@@ -709,7 +711,7 @@ namespace {
                 // The load's switch: its lamp shows the switch, the text what the load gets
                 controls.push_back({DialogKind::toggle, device.name.c_str(),
                                     device.switchedOn ? text : std::string("OFF"), device.switchedOn ? 1.0f : 0.0f, 0,
-                                    1, [index](Settings&, EngineControlInput& input, float) {
+                                    1, [index](Settings&, ControlInput& input, float) {
                                         input.toggleElectricDevice = index;
                                     }});
             } else {
@@ -736,7 +738,7 @@ namespace {
         controls.push_back({DialogKind::readout, "", editor->title, 1, 0, 1, {}});
         for (std::size_t i = 0; i < editor->rows.size(); ++i) {
             const auto& row = editor->rows[i];
-            const auto step = [i](Settings&, EngineControlInput& input, float value) {
+            const auto step = [i](Settings&, ControlInput& input, float value) {
                 input.editorStep = std::pair{i, value < 0 ? -1 : 1};
             };
             switch (row.kind) {
@@ -757,54 +759,54 @@ namespace {
     std::vector<DialogControl> dialogControls(std::size_t dialog, const Settings& settings,
                                               const view_settings::Ranges& ranges, const std::string& avatarName,
                                               const AudioReading& audio, Atmosphere air,
-                                              const EngineDashboardData::WorldReading& world,
+                                              const DashboardData::WorldReading& world,
                                               const std::optional<EditorReading>& editor, bool choosingWorkshop,
                                               std::optional<world::LocalDateTime>& clockDraft) {
         if (dialog == atmosphereDialog) {
             return {
                 {DialogKind::slider, "ISA ALTITUDE", format("%.0f M", air.pressureAltitude()),
-                    air.pressureAltitude(), -500, 10000, [](Settings&, EngineControlInput& input, float v) {
+                    air.pressureAltitude(), -500, 10000, [](Settings&, ControlInput& input, float v) {
                         input.atmosphere = Atmosphere::altitude(v);
                     }, 100},
                 {DialogKind::slider, "PRESSURE", format("%.2f KPA", air.pressure_kPa), air.pressure_kPa, 26.4f, 108,
-                    [air](Settings&, EngineControlInput& input, float v) { input.atmosphere = Atmosphere{v, air.temperature_C}; }, .5f},
+                    [air](Settings&, ControlInput& input, float v) { input.atmosphere = Atmosphere{v, air.temperature_C}; }, .5f},
                 {DialogKind::slider, "TEMPERATURE", format("%.1f C", air.temperature_C), air.temperature_C, -55, 60,
-                    [air](Settings&, EngineControlInput& input, float v) { input.atmosphere = Atmosphere{air.pressure_kPa, v}; }, 1},
+                    [air](Settings&, ControlInput& input, float v) { input.atmosphere = Atmosphere{air.pressure_kPa, v}; }, 1},
                 {DialogKind::readout, "DENSITY", format("%.3f KG/M3", air.density()), 0, 0, 1, {}},
                 {DialogKind::button, "STANDARD AIR", "SEA LEVEL", 0, 0, 1,
-                    [](Settings&, EngineControlInput& input, float) { input.atmosphere = Atmosphere{}; }}
+                    [](Settings&, ControlInput& input, float) { input.atmosphere = Atmosphere{}; }}
             };
         }
         if (dialog == audioDialog) {
             std::vector<DialogControl> controls;
-            const auto toggle = [&](const char* label, bool on, bool EngineControlInput::*member) {
+            const auto toggle = [&](const char* label, bool on, bool ControlInput::*member) {
                 controls.push_back({DialogKind::toggle, label, on ? "ON" : "OFF", on ? 1.f : 0.f, 0, 1,
-                    [member](Settings&, EngineControlInput& input, float) { input.*member = true; }});
+                    [member](Settings&, ControlInput& input, float) { input.*member = true; }});
             };
             controls.push_back({DialogKind::slider, "MASTER", format("%.0f %%", audio.volume * 100), audio.volume, 0, 1,
-                [](Settings&, EngineControlInput& input, float value) { input.volumePosition = value; }});
+                [](Settings&, ControlInput& input, float value) { input.volumePosition = value; }});
             controls.push_back({DialogKind::slider, "AMBIENCE", format("%.0f %%", audio.ambience * 100), audio.ambience, 0, 1,
-                [](Settings&, EngineControlInput& input, float value) { input.ambiencePosition = value; }});
-            toggle("MUTE", audio.muted, &EngineControlInput::toggleMute);
-            toggle("TIP VORTEX", audio.tipVortexSound, &EngineControlInput::toggleTipVortexSound);
-            toggle("PROPWASH", audio.propwashSound, &EngineControlInput::togglePropwashSound);
+                [](Settings&, ControlInput& input, float value) { input.ambiencePosition = value; }});
+            toggle("MUTE", audio.muted, &ControlInput::toggleMute);
+            toggle("TIP VORTEX", audio.tipVortexSound, &ControlInput::toggleTipVortexSound);
+            toggle("PROPWASH", audio.propwashSound, &ControlInput::togglePropwashSound);
             controls.push_back({DialogKind::cycle, "BUFFER", format("%.0f MS", audio.buffer_ms), 0, 0, 1,
-                [](Settings&, EngineControlInput& input, float step) { input.audioBufferChange = int(step); }});
+                [](Settings&, ControlInput& input, float step) { input.audioBufferChange = int(step); }});
             controls.push_back({DialogKind::cycle, "SAMPLE RATE",
                 format(audio.sampleRateReduced ? "AUTO %.3g KHZ" : "%.3g KHZ", audio.sampleRate_kHz),
-                0, 0, 1, [](Settings&, EngineControlInput& input, float step) { input.audioSampleRateChange = int(step); }});
+                0, 0, 1, [](Settings&, ControlInput& input, float step) { input.audioSampleRateChange = int(step); }});
             controls.push_back({DialogKind::toggle, "RADIO SOURCE", audio.liveRadio ? "LIVE" : "SIMULATED",
-                audio.liveRadio ? 1.f : 0.f, 0, 1, [](Settings&, EngineControlInput& input, float) {
+                audio.liveRadio ? 1.f : 0.f, 0, 1, [](Settings&, ControlInput& input, float) {
                     input.toggleLiveRadio = true;
                 }});
             if (audio.liveRadio) {
                 const auto position = audio.radioLocation;
                 controls.push_back({DialogKind::slider, "LATITUDE", format("%.2f", position.latitude),
-                    float(position.latitude), -90, 90, [](Settings&, EngineControlInput& input, float value) {
+                    float(position.latitude), -90, 90, [](Settings&, ControlInput& input, float value) {
                         input.radioLatitude = value;
                     }, .05f});
                 controls.push_back({DialogKind::slider, "LONGITUDE", format("%.2f", position.longitude),
-                    float(position.longitude), -180, 180, [](Settings&, EngineControlInput& input, float value) {
+                    float(position.longitude), -180, 180, [](Settings&, ControlInput& input, float value) {
                         input.radioLongitude = value;
                     }, .05f});
             }
@@ -835,66 +837,66 @@ namespace {
                     {DialogKind::readout, "TIME ZONE", time.approximate ? "SOLAR ESTIMATE" :
                         format("UTC%c%02d:%02d",time.offsetSeconds<0 ? '-' : '+',offset/60,offset%60), 0, 0, 1, {}},
                     {DialogKind::slider, "MONTH", months[month-1], float(month), 1, 12,
-                        [&clockDraft,date](Settings&, EngineControlInput&, float v) {
+                        [&clockDraft,date](Settings&, ControlInput&, float v) {
                             const auto target=date.year()/int(std::lround(v));
                             clockDraft->date=target/std::min(date.day(),(target/std::chrono::last).day());
                         }, 1},
                     {DialogKind::slider, "DAY", format("%02u",day), float(day), 1, float(unsigned(lastDay)),
-                        [&clockDraft,date](Settings&, EngineControlInput&, float v) {
+                        [&clockDraft,date](Settings&, ControlInput&, float v) {
                             clockDraft->date=date.year()/date.month()/int(std::lround(v));
                         }, 1},
                     {DialogKind::slider, "HOUR (24H)", format("%02d",hour), float(hour), 0, 23,
-                        [&clockDraft,minute](Settings&, EngineControlInput&, float v) {
+                        [&clockDraft,minute](Settings&, ControlInput&, float v) {
                             clockDraft->minuteOfDay=int(std::lround(v))*60+minute;
                         }, 1},
                     {DialogKind::slider, "MINUTE", format("%02d",minute), float(minute), 0, 59,
-                        [&clockDraft,hour](Settings&, EngineControlInput&, float v) {
+                        [&clockDraft,hour](Settings&, ControlInput&, float v) {
                             clockDraft->minuteOfDay=hour*60+int(std::lround(v));
                         }, 1},
                     {DialogKind::button, "", "SET LOCAL TIME   "+stamp(*clockDraft), 0, 0, 1,
-                        [&clockDraft](Settings&, EngineControlInput& input, float) {
+                        [&clockDraft](Settings&, ControlInput& input, float) {
                             input.localTime=clockDraft;
                             clockDraft.reset();
                         }},
                     {DialogKind::button, "", "RETURN TO REAL-WORLD TIME", 0, 0, 1,
-                        [&clockDraft](Settings&, EngineControlInput& input, float) {
+                        [&clockDraft](Settings&, ControlInput& input, float) {
                             input.useRealTime=true;
                             clockDraft.reset();
                         }},
                     {DialogKind::button, "", "< BACK", 0, 0, 1,
-                        [&clockDraft](Settings&, EngineControlInput&, float) { clockDraft.reset(); }}
+                        [&clockDraft](Settings&, ControlInput&, float) { clockDraft.reset(); }}
                 };
             }
             if (choosingWorkshop && !world.freeCamera) {
                 std::vector<DialogControl> rows;
-                for (std::size_t i=0;i<::world::workshopLocations.size();++i) {
+                for (std::size_t i=0;i<::SimulatorSandbox::world::workshopLocations.size();++i) {
                     const int delta=int(i)-int(world.locationIndex);
-                    auto name=std::string(::world::workshopLocation(i).name);
+                    auto name=std::string(::SimulatorSandbox::world::workshopLocation(i).name);
                     if (!delta) name+="  (HOME)";
                     rows.push_back({DialogKind::button,"",std::move(name),0,0,1,
-                        [delta](Settings&,EngineControlInput& input,float) {
+                        [delta](Settings&,ControlInput& input,float) {
                             input.workshopLocationChange=delta;
                             input.returnToWorkshop=!delta;
                         }});
                 }
                 rows.push_back({DialogKind::button,"","< BACK",0,0,1,
-                    [](Settings&,EngineControlInput& input,float) { input.showWorkshops=true; }});
+                    [](Settings&,ControlInput& input,float) { input.showWorkshops=true; }});
                 return rows;
             }
             std::vector<DialogControl> rows{
                 {DialogKind::button, "FLY TO", "SEARCH PLACES...", 0, 0, 1,
-                    [](Settings&, EngineControlInput& input, float) { input.openPlaceSearch = true; }},
+                    [](Settings&, ControlInput& input, float) { input.openPlaceSearch = true; }},
             };
             if(!world.freeCamera) rows.insert(rows.end(),{
                 {DialogKind::button, "TELEPORT", "CHOOSE HANGAR...", 0, 0, 1,
-                    [](Settings&, EngineControlInput& input, float) { input.showWorkshops = true; }},
+                    [](Settings&, ControlInput& input, float) { input.showWorkshops = true; }},
                 {DialogKind::readout, "LOCATION", world.location, 1, 0, 1, {}},
             });
             rows.insert(rows.end(),{
                 {DialogKind::readout, "LATITUDE", format("%.5f DEG", world.latitude), 0, 0, 1, {}},
                 {DialogKind::readout, "LONGITUDE", format("%.5f DEG", world.longitude), 0, 0, 1, {}},
                 {DialogKind::button, "LOCAL TIME", current+"  >", 0, 0, 1,
-                    [&clockDraft,time](Settings&, EngineControlInput&, float) { clockDraft=time; }},
+                    [&clockDraft,time](Settings&, ControlInput&, float) { clockDraft=time; }},
                 {DialogKind::readout, "SUN ELEVATION", format("%.1f DEG", world.solarElevation_deg),
                     world.solarElevation_deg, -90, 90, {}},
                 {DialogKind::readout, "AIR", world.weatherValid ? format("%.1f C  %.0f %% RH", world.temperature_C,
@@ -909,19 +911,19 @@ namespace {
             });
             if(!world.freeCamera) rows.insert(rows.end(),{
                 {DialogKind::button, "SCALE", world.planetOverview ? "LOCAL WORKSHOP" : "WHOLE PLANET", 0, 0, 1,
-                    [](Settings&, EngineControlInput& input, float) { input.planetViewToggle = true; }},
+                    [](Settings&, ControlInput& input, float) { input.planetViewToggle = true; }},
                 {DialogKind::button, "WORKSHOP", "< PREVIOUS", 0, 0, 1,
-                    [](Settings&, EngineControlInput& input, float) {
+                    [](Settings&, ControlInput& input, float) {
                         input.workshopLocationChange = -1;
                     }},
                 {DialogKind::button, "WORKSHOP", "NEXT >", 0, 0, 1,
-                    [](Settings&, EngineControlInput& input, float) {
+                    [](Settings&, ControlInput& input, float) {
                         input.workshopLocationChange = 1;
                     }},
             });
             rows.push_back({DialogKind::slider, "MINIMUM FPS", format("%.0f", settings.scenery.minimumFps),
-                settings.scenery.minimumFps, 15, 60,
-                [](Settings& s, EngineControlInput&, float v) { s.scenery.minimumFps=v; }, 1});
+                settings.scenery.minimumFps, 15, 70,
+                [](Settings& s, ControlInput&, float v) { s.scenery.minimumFps=v; }, 1});
             return rows;
         }
         if (dialog == editorDialog) {
@@ -930,14 +932,14 @@ namespace {
         std::vector<DialogControl> controls;
         const auto toggle = [&](const char* label, bool on, auto set) {
             controls.push_back({DialogKind::toggle, label, on ? "ON" : "OFF", on ? 1.0f : 0.0f, 0, 1,
-                                [set](Settings& s, EngineControlInput&, float) { set(s); }});
+                                [set](Settings& s, ControlInput&, float) { set(s); }});
         };
         const auto button = [&](const char* label, std::string caption, auto set) {
             controls.push_back({DialogKind::button, label, std::move(caption), 0, 0, 1,
-                                [set](Settings& s, EngineControlInput&, float) { set(s); }});
+                                [set](Settings& s, ControlInput&, float) { set(s); }});
         };
         const auto slider = [&](DialogControl control, auto set) {
-            control.set = [set](Settings& s, EngineControlInput&, float value) { set(s, value); };
+            control.set = [set](Settings& s, ControlInput&, float value) { set(s, value); };
             controls.push_back(std::move(control));
         };
         switch (dialog) {
@@ -997,7 +999,7 @@ namespace {
             const auto& engineer = settings.engineer;
             toggle("ENGINEER", engineer.enabled, [](Settings& s) { s.engineer.enabled = !s.engineer.enabled; });
             controls.push_back({DialogKind::cycle, "AVATAR", avatarName.empty() ? "PROCEDURAL" : avatarName, 0, 0, 1,
-                                [](Settings&, EngineControlInput& input, float step) {
+                                [](Settings&, ControlInput& input, float step) {
                                     input.avatarChange += step < 0 ? -1 : 1;
                                 }});
             slider(lengthSlider("FORE / AFT", engineer.feet_m[0], ranges.engineerArea_m[0]),
@@ -1020,7 +1022,7 @@ namespace {
             const int type = ((obstacle.type % typeCount) + typeCount) % typeCount;
             controls.push_back({DialogKind::cycle, "TYPE",
                                 std::size_t(type) < ranges.obstacleNames.size() ? ranges.obstacleNames[type] : "-", 0,
-                                0, 1, [typeCount](Settings& s, EngineControlInput&, float step) {
+                                0, 1, [typeCount](Settings& s, ControlInput&, float step) {
                                     s.obstacle.type = ((s.obstacle.type + (step < 0 ? -1 : 1)) % typeCount + typeCount)
                                                       % typeCount;
                                 }});
@@ -1085,8 +1087,8 @@ ui::Document& GUI::consoleMenu() {
     return view;
 }
 
-EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSystem, bool desk, bool editing, bool console) {
-    EngineControlInput input;
+ControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSystem, bool desk, bool editing, bool console) {
+    ControlInput input;
     if (schematicRenamed) {
         auto& draft = schematicNameDraft;
         if ((workshop_ui::keyDown(GLFW_KEY_LEFT_CONTROL) || workshop_ui::keyDown(GLFW_KEY_RIGHT_CONTROL)) && workshop_ui::keyPressed(GLFW_KEY_A)) {
@@ -1275,7 +1277,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
         const auto controls = breakerControls(shownElectrics);
         const auto target = ui::switchboard(surface(), electricView, controls, breakerScroll, workshop_ui::mouseWheel()).action();
         if (target.empty()) return input;
-        using Supply = EngineControlInput::SupplyControl;
+        using Supply = ControlInput::SupplyControl;
         if (target == "lamp") input.supplyControl = Supply::lamp;
         if (target.starts_with("tap-")) input.supplyControl = Supply::tap;
         if (target.starts_with("diode-")) input.supplyControl = Supply::diode;
@@ -1391,7 +1393,7 @@ EngineControlInput GUI::readInput(std::size_t magnetoCount, bool hasCoolingSyste
     return input;
 }
 
-void GUI::update(const EngineDashboardData& data, float seconds) {
+void GUI::update(const DashboardData& data, float seconds) {
     shownSettings = data.viewSettings;
     setEditorOpen(data.editor.has_value());
     shownRanges = data.viewRanges;
@@ -1468,7 +1470,7 @@ void GUI::drawFrameStats() const {
     drawText(ram, right - 6, 2, 12, brassLight, Align::right);
 }
 
-void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
+void GUI::draw(const DashboardData& data, bool desk, bool active) {
     const Layout layout = ui::computeLayout(surface(), dashboardView, data.magnetosEnabled.size(), data.hasCoolingSystem, desk);
     const float width = float(workshop_ui::screenWidth());
     const float height = float(workshop_ui::screenHeight());
@@ -1618,7 +1620,7 @@ void GUI::draw(const EngineDashboardData& data, bool desk, bool active) {
             drawEngraved(first, position.x, blank.y + 6, 10, cream, Align::center);
             drawEngraved(second, position.x, blank.y + 20, 10, dimCream, Align::center);
         };
-        const auto servicePlate = [&](Vector2 c, float r, const char* name, EngineDashboardData::FluidReading tank,
+        const auto servicePlate = [&](Vector2 c, float r, const char* name, DashboardData::FluidReading tank,
                                       ServiceButton& button) {
             const bool low = tank.level < 1;
             const auto label = format("%s %d%%", name, int(std::floor(100 * tank.level)));
@@ -1992,7 +1994,7 @@ ui::Document& GUI::deskMenu() {
     return *deskView;
 }
 
-void GUI::readSchematicInput(EngineControlInput& input) {
+void GUI::readSchematicInput(ControlInput& input) {
     if (!schematicLayout) return;
     using namespace engine_schematic;
     const auto mouse = workshop_ui::mousePosition();
@@ -2176,7 +2178,7 @@ ui::Document& GUI::propellerMenu() {
     return view;
 }
 
-void GUI::readPropellerPage(EngineControlInput& input) {
+void GUI::readPropellerPage(ControlInput& input) {
     auto& p = *propellerDraft;
     const auto action = propellerMenu().action();
     if (action.empty()) return;
@@ -2437,7 +2439,7 @@ void GUI::drawPropellerPage(const ui::Instrument& face) {
         drawText("NEEDS INDEPENDENT IGNITION",700,132,13,ink,Align::center);
 }
 
-void GUI::drawSchematic(const EngineDashboardData& data, const ui::Instrument& face) {
+void GUI::drawSchematic(const DashboardData& data, const ui::Instrument& face) {
     const bool wireTool = schematicTool == engine_editor::Tool::wire;
     if (face.id == "instructions") {
         drawText(schematicRenamed ? "RENAME  |  ENTER TO SAVE  |  ESC TO CANCEL  |  BLANK RESTORES DEFAULT"
@@ -2668,7 +2670,7 @@ void GUI::drawSchematic(const EngineDashboardData& data, const ui::Instrument& f
     }
 }
 
-void GUI::drawPlots(float x, float y, float width, float height, const EngineDashboardData& data) const {
+void GUI::drawPlots(float x, float y, float width, float height, const DashboardData& data) const {
     const auto series = [&](float HistoryPoint::*member, Color color, const char* label) {
         Series s{{}, color, label};
         s.values.reserve(history.size());
@@ -2737,7 +2739,7 @@ bool GUI::dialogAvailable(std::size_t dialog) const {
     return dialog == audioDialog || dialog == atmosphereDialog || dialog == worldDialog || shownSettings.has_value();
 }
 
-void GUI::drawProfiles(const EngineDashboardData& data) {
+void GUI::drawProfiles(const DashboardData& data) {
     const float w = float(workshop_ui::screenWidth()), h = float(workshop_ui::screenHeight());
     const auto* archive = data.profiles;
     const auto* profile = archive ? archive->current() : nullptr;
@@ -2831,7 +2833,7 @@ void GUI::drawProfiles(const EngineDashboardData& data) {
     }
 }
 
-void GUI::drawConsolePage(const EngineDashboardData& data) {
+void GUI::drawConsolePage(const DashboardData& data) {
     const float width = float(workshop_ui::screenWidth()), height = float(workshop_ui::screenHeight());
     workshop_ui::clear(panelColor);
     drawPlate({10, 10, width - 20, height - 20});
@@ -2900,7 +2902,7 @@ void GUI::toggleWorkshopMenu(WorkshopMenu menu) {
 bool GUI::workshopMenuOpen(WorkshopMenu menu) const {
     return dialogs[menu == WorkshopMenu::world ? worldDialog : std::size_t(menu)].open;
 }
-bool GUI::readWorkshopMenus(EngineControlInput& input) {
+bool GUI::readWorkshopMenus(ControlInput& input) {
     if (placeSearch.active) {
         const auto& d=dialogs[worldDialog];
         input.flyTo=placeSearch.controls({d.x,d.y});
@@ -2916,7 +2918,7 @@ bool GUI::readWorkshopMenus(EngineControlInput& input) {
     }
     return captured;
 }
-void GUI::drawWorkshopMenus(const EngineDashboardData& data) {
+void GUI::drawWorkshopMenus(const DashboardData& data) {
     if (!placeSearch.active) drawDialogs(data,false,true);
     else {
         const auto& d=dialogs[worldDialog];
@@ -2924,7 +2926,7 @@ void GUI::drawWorkshopMenus(const EngineDashboardData& data) {
     }
 }
 
-bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
+bool GUI::readDialogInput(ControlInput& input, bool desk, bool workshop) {
     [[maybe_unused]] const auto inLayer = [&](std::size_t index) {
         return isWorkshopDialog(index) == workshop;
     };
@@ -3066,7 +3068,7 @@ bool GUI::readDialogInput(EngineControlInput& input, bool desk, bool workshop) {
     return false;
 }
 
-void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop) {
+void GUI::drawDialogs(const DashboardData& data, bool desk, bool workshop) {
     for (const Dialog dialog : dialogOrder) {
         const std::size_t index = std::size_t(dialog);
         if (isWorkshopDialog(index) != workshop) continue;
@@ -3087,3 +3089,5 @@ void GUI::drawDialogs(const EngineDashboardData& data, bool desk, bool workshop)
         view.render();
     }
 }
+
+} // namespace SimulatorSandbox

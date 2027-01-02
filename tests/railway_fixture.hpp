@@ -2,7 +2,7 @@
 #include "world/route_graph.hpp"
 #include "world/level_crossing.hpp"
 
-namespace railway_fixture {
+namespace SimulatorSandbox::railway_fixture {
 using namespace world::routes;
 struct District {
     static constexpr std::array<double,3> markers{90,320,535};
@@ -14,7 +14,7 @@ struct District {
             return Sample{{x,y,.01*x+.03*y},unit({-.01,-.03,1})};
         };
         for(int i=0;i<2;++i) {
-            double x=(i==eastFirst)?-350.:0.;
+            double x=(i==int(eastFirst))?-350.:0.;
             auto a=vertex(x,-100),b=vertex(x+350,-100),c=vertex(x+350,100),d=vertex(x,100);
             terrain.add({a,b,c});
             terrain.add({a,c,d});

@@ -6,6 +6,8 @@
 #include "common/geometry.hpp"
 #include "workshop/canal_waves.hpp"
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 // A translating, world-axis patch. Incoming cells carry ambient waves
 // rather than water travelling at the launch's speed. Shifting
@@ -302,3 +304,5 @@ private:
     }
 };
 }
+
+} // namespace SimulatorSandbox

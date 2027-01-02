@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <sstream>
 
+namespace SimulatorSandbox {
+
 namespace navigation {
 namespace {
 std::string encode(const std::string& query) {
@@ -184,3 +186,5 @@ void PlaceSearch::draw(Vector2 origin) {
     }
 }
 }
+
+} // namespace SimulatorSandbox

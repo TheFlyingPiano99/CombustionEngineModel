@@ -1,5 +1,6 @@
 #pragma once
 #include "railway/dynamics.hpp"
+#include "railway/atlas.hpp"
 #include "world/level_crossing.hpp"
 #include <deque>
 #include "railway/deck.hpp"
@@ -9,7 +10,7 @@
 #include "render/procedural_plume.hpp"
 #include "render/scene_vertex.hpp"
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 struct Gate {
     Id id;
     double x,y,half;
@@ -38,6 +39,7 @@ struct Simulation {
     };
     struct Safety {
         uint64_t revision;
+        Atlas atlas;
         std::set<Id> holds,remoteClosed;
         std::string message;
         uint64_t tick=0,accepted=0;
@@ -46,7 +48,7 @@ struct Simulation {
     };
     struct Visual {
         uint64_t revision;
-        std::vector<EngineSceneVertex> vertices;
+        std::vector<SceneVertex> vertices;
         struct Card {Vec p;float yaw;Type type;};
         std::vector<Card> cards;
         std::vector<std::pair<Vec,Vec>> levers;
@@ -54,6 +56,7 @@ struct Simulation {
         std::shared_ptr<const Slice> slice;
         bool ready() const {return !slice || slice->ready();}
         Vec lamp{},direction{};
+        Id lampOwner=0;
         bool light=false;
         Train::Detail detail=Train::Detail::point;
         double centre=0;
@@ -63,6 +66,14 @@ struct Simulation {
     StationStream provider;
     std::shared_ptr<const StationStream::Result> records;
     std::vector<Site> sites;
+    std::shared_ptr<const std::vector<Atlas::Stop>> mapStations;
+    template<class Visit> void eachStation(const Train& t,Visit visit) const {
+        for(size_t i=0;i<t.markers.size();++i) visit(t.markers[i],t.service.stops[i].name);
+        for(auto& site:sites) {
+            if(std::ranges::any_of(t.markers,[&](double m){return std::abs(m-site.s)<t.service.length+16;})) continue;
+            visit(site.s,site.name);
+        }
+    }
     std::vector<std::shared_ptr<const StationStream::Result>> regions;
     std::string pending;
     struct StationBatch {
@@ -71,6 +82,14 @@ struct Simulation {
         bool lights=false;
         std::shared_ptr<const Batch> mesh;
         std::vector<Station> buildings;
+        std::vector<std::pair<size_t,bool>> seated;
+        std::vector<std::pair<Vec,Vec>> levers;
+        // A weak reference never pins an extra upload slot. Replacing the
+        // station or turnout batch automatically invalidates the reuse key.
+        std::weak_ptr<const Visual> farFrame;
+        Vec farEye{};
+        double farUtc=0,farReach=0;
+        uint64_t farTick=0;
     } scenery;
     Batch moving; // Worker scratch, never retained by submitted frames.
     std::shared_ptr<const Network> last;
@@ -86,6 +105,9 @@ struct Simulation {
         world::CrossingGate controller;
     };
     std::map<Id,Crossing> gates;
+    // Negative projections are valid only in the same immutable route frame.
+    std::weak_ptr<const Network> projectionNetwork;
+    std::map<Id,Gate> offRoute;
     std::map<Id,Point> switches;
     void points(const Input&,Safety&,double);
     uint64_t revision=0,command=0,recovery=0;

@@ -22,7 +22,7 @@ The first vehicle trial used a 125 ms feed and required a full cycle at 400 RPM 
 
 ## Sound checks
 
-The [scene tests](../../tests/engine_scene_tests.cpp) fed the last 200 ms of actual exhaust from each road engine through the stereo mixer. They check finite, bounded, non-silent output with no replay while data is available, a bridge after the feed is empty and a fade on source removal. The values below are linear stereo RMS at a fixed listener position. Different RPM and loads prevent interpreting their ratios as accuracy comparisons.
+The [scene tests](../../tests/scene_tests.cpp) fed the last 200 ms of actual exhaust from each road engine through the stereo mixer. They check finite, bounded, non-silent output with no replay while data is available, a bridge after the feed is empty and a fade on source removal. The values below are linear stereo RMS at a fixed listener position. Different RPM and loads prevent interpreting their ratios as accuracy comparisons.
 
 | Installation | RPM | Stereo RMS |
 | --- | ---: | ---: |
@@ -64,6 +64,6 @@ Run the Release application from the project root. The following diagnostic open
 & "./build/stable/Release/PassingThrough.exe" --engine-road-live --visible-benchmark --debug-fps > build/stable/route.csv 2> build/stable/route.err
 ./tests/Measure-SceneStages.ps1 -Path build/stable/route.csv -DisplayLog build/stable/route.err
 ctest --test-dir build/stable -C Release --output-on-failure --parallel 3
-./build/stable/Release/engine_scene_tests.exe engines --predictive-petrol
+./build/stable/Release/scene_tests.exe engines --predictive-petrol
 ./tests/Test-LiveMeasurements.ps1 -Build build/stable
 ```

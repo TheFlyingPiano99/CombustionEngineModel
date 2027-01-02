@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <thread>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace std::chrono_literals;
 struct Sample {

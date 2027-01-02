@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <zlib.h>
 
+namespace SimulatorSandbox {
+
 namespace fbx {
 namespace {
 // Binary FBX 7.4 nodes carry absolute end offsets, including nested records.
@@ -152,3 +154,5 @@ void write(const std::filesystem::path& path,const Parts& parts,double metresPer
     out.close();
 }
 }
+
+} // namespace SimulatorSandbox

@@ -16,6 +16,7 @@ The simulator builds railways and crossings, but its shared traffic network curr
 - Generate long, continuous steam meshes from particle motion, link exhaust to engine load and valve timing, and expose the same generator to other smoke sources.
 - Give trains a dedicated simulation and GPU upload worker. Reuse vehicle billboards and reduce distant physics and plume costs while retaining safe operations.
 - Once the entire train is beyond visual range, keep each loaded service moving as one simulation point on `trafficNetwork()`. Preserve its timetable and full track occupancy, then restore the same vehicles at their current positions on return.
+- Mark active services and their stations on the field atlas with distinct locomotive and station icons. Selecting a train glides the camera to its locomotive and follows it for inspection while the dispatcher retains control.
 
 ## Capabilities
 
@@ -26,7 +27,7 @@ The simulator builds railways and crossings, but its shared traffic network curr
 - `rolling-stock` — configurable consists, period models, running gear and lighting.
 - `train-dynamics` — traction, braking, suspension, derailment and wagon-local cargo.
 - `procedural-plumes` — reusable continuous smoke and steam geometry and locomotive emitters.
-- `railway-runtime` — distance scaling, dedicated worker, GPU delivery and performance verification.
+- `railway-runtime` — distance scaling, dedicated worker, GPU delivery, performance verification, map pins and train inspection.
 
 ### Modified Capabilities
 

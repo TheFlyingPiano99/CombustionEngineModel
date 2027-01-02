@@ -5,6 +5,8 @@
 #include <numbers>
 #include <span>
 
+namespace SimulatorSandbox {
+
 // XML names are stable. The original profiles remain available for saved designs.
 enum class BladeType { standard, paddle, tapered, wooden, navyB, navyI, navyD, naca10, marine };
 enum class BladeMaterial { aluminium, composite, wood, dural, bronze };
@@ -110,3 +112,5 @@ namespace prop_drawing {
         {.80f,3.149f,3.982f,-.11032f},{.90f,1.888f,2.587f,-.17486f},{.95f,1.061f,1.580f,-.23432f},
         {1,.090f,0,-.62234f}};
 }
+
+} // namespace SimulatorSandbox

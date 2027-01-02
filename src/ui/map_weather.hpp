@@ -4,6 +4,8 @@
 #include "world/weather_service.hpp"
 #include <future>
 
+namespace SimulatorSandbox {
+
 namespace navigation {
 
 // Keep wind in east/north components all the way through interpolation.
@@ -65,6 +67,7 @@ public:
 
 class MapWeather {
 public:
+    static Rectangle panelBounds(float w) {return {w-334,62,314,148};}
     enum class Layer { clouds,wind,temperature,precipitation };
     Layer layer=Layer::clouds;
     bool enabled=false;
@@ -82,3 +85,5 @@ private:
     void update(const world::chart::View& view);
 };
 }
+
+} // namespace SimulatorSandbox

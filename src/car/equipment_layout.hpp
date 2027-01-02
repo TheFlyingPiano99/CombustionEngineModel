@@ -2,6 +2,8 @@
 #include "common/linearalgebra.hpp"
 #include <array>
 
+namespace SimulatorSandbox {
+
 // Metres. The T4 datum is midway between axles. Trailer datum is below
 // the centre of its floor at nominal ride height.
 namespace rig {
@@ -15,3 +17,5 @@ inline constexpr std::array craneParts{"Base","Turntable","SlewPinion","Boom","E
     "Cable","HookBlock","Hook","Latch"};
 inline constexpr std::array trailerParts{"Frame","Deck","Ring","Leg","Axle","Wheel","Spring","Damper","Rod"};
 }
+
+} // namespace SimulatorSandbox

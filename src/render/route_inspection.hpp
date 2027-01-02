@@ -3,6 +3,8 @@
 #include "ui/workshop_ui.hpp"
 #include <cstdio>
 
+namespace SimulatorSandbox {
+
 namespace route_inspection {
 using namespace world::routes;
 inline constexpr Color road{47,224,242,230},rail{190,145,255,235},hit{255,142,36,255};
@@ -155,3 +157,5 @@ inline void drawFill(const auto& drawing,const Camera& camera) {
     },camera);
 }
 }
+
+} // namespace SimulatorSandbox

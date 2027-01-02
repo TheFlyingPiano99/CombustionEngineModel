@@ -10,6 +10,8 @@
 #include "workshop/breeze.hpp"
 #include "workshop/test_stand.hpp"
 
+namespace SimulatorSandbox {
+
 /*
     The hangar around the test stand: an interwar seaplane works' dock, open at both ends so the slipstream
     leaves freely, big enough for a whole flying boat - corrugated iron walls on a timber frame under bowstring
@@ -104,12 +106,12 @@ namespace hangar {
     };
 
     // The same hall for every engine, its floor under the stand's deck.
-    inline Hall hall(EngineSceneModel model, float propellerDiameter_m) {
+    inline Hall hall(SceneModel model, float propellerDiameter_m) {
         return {test_stand::floorHeight_m(model, propellerDiameter_m), -26, 16, 15, 8, 13, 6};
     }
 
     // The floor under a point: the stand's deck where it lies, else the hall's floor.
-    inline float groundHeight_m(EngineSceneModel model, float propellerDiameter_m, float x, float y) {
+    inline float groundHeight_m(SceneModel model, float propellerDiameter_m, float x, float y) {
         return test_stand::groundHeight_m(model, propellerDiameter_m, x, y);
     }
 
@@ -681,3 +683,5 @@ namespace hangar {
         float radius = 0.01f;
     };
 }
+
+} // namespace SimulatorSandbox

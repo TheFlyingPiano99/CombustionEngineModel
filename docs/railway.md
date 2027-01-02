@@ -10,6 +10,14 @@ This mixed service represents Prussian practice around 1913–14. The FBX files 
 | rail-a1 | DWV A1, open | 8.80 | 3.12 | 2.253 | −2.00, 2.00 | 9.8 |
 | rail-a4 | DWV A4, stake with handbrake | 12.20 | 3.10 | 4.265 | −3.25, 3.25 | 11 |
 
+## Inspect a train
+
+Open the field atlas from the Tab inventory or press M in free flight or aboard a vehicle. A teal steam locomotive marks the active service. The red station halls mark scheduled stops and other matched stations. Hover over a station for its name. Drag to pan and use the wheel to zoom.
+
+Click the locomotive icon to lower the map and glide toward the train. The camera follows the same engine through curves, stops and reversals. The dispatcher continues to run the service. Inspection provides no driving, switch or recovery controls.
+
+Press Esc during the glide or while following to fly freely from the current view. Press C to return to the vehicle or workshop. If the service ends, the camera releases into free flight.
+
 ## Sources and interpretation
 
 * The [T 9.3 works elevation](https://commons.wikimedia.org/wiki/File:Pr_T9.3_Konstruktionszeichnung.jpg) specifies the 1,650 + 1,650 + 2,700 mm axle intervals, 1,350 mm drivers, 1,000 mm leading wheel, 2,500 mm boiler centre, 4,200 mm overall height and 450 × 630 mm cylinders. The [photograph of Halle 7081](https://de.wikipedia.org/wiki/Datei:WP_Preu%C3%9Fische_T_9-3_-_Halle_7081.jpg) informs the open cab, steps, coal bunker, pipework and tank plate. Use the [class data](https://de.wikipedia.org/wiki/Preu%C3%9Fische_T_9#T_9.3) for the loaded and adhesive masses, pressure, speed and indicated power. The axle group's offset, rod length, valve linkage and tank outline are scaled estimates. The livery is an interpretation.
@@ -66,23 +74,48 @@ The stack uses up to 96 twelve-sided rings, or 2,280 triangles. The reduced surf
 Run the following from the configured build directory with railway traffic enabled. The station tests replay synthetic Overpass responses locally. They require no credentials or network access.
 
 ```sh
-cmake --build . --target railway_tests railway_scene_tests railway_gpu_tests fbx_model_tests engine_scene_tests
-ctest --output-on-failure -R '^(railway|railway_scene|railway_gpu|fbx_models|engine_scene)$'
+cmake --build . --target railway_tests railway_scene_tests railway_gpu_tests fbx_model_tests scene_tests
+ctest --output-on-failure -R '^(railway|railway_scene|railway_gpu|fbx_models|scene)$'
 ```
 
 * `railway` checks the same return schedule at 120, 20 and 5 Hz. It also checks a 32-vehicle brake application, load transfer, derailment, recovery and a delayed return across midnight.
-* `railway_scene` checks both point settings, station groups, cache expiry, a broken connection, stale gate reports and repeated camera returns after an unseen reversal. Set `ENGINE_RAILWAY_CAPTURE` to an existing directory to save the worker's raw `EngineSceneVertex` triangle lists. They contain the train, station, point hardware and plumes. The renderer adds terrain, rail surfaces, traffic cards, shadows and light beams separately.
-* `fbx_models` checks dimensions, required parts and atlas source meshes. `engine_scene` checks directional views after a wagon repaint.
+* `railway_scene` checks both point settings, station groups, cache expiry, a broken connection, stale gate reports and repeated camera returns after an unseen reversal. Set `ENGINE_RAILWAY_CAPTURE` to an existing directory to save the worker's raw `SceneVertex` triangle lists. They contain the train, station, point hardware and plumes. The renderer adds terrain, rail surfaces, traffic cards, shadows and light beams separately.
+* `fbx_models` checks dimensions, required parts and atlas source meshes. `scene` checks directional views after a wagon repaint.
 
-The worker uses three 9 MiB mapped ranges for moving geometry and two 7 MiB ranges for stationary geometry. Multiple draws can share a station range until the network, visibility, names, marker positions or lighting change. The clock hands remain in the moving batch. A slot held by an in-flight frame cannot be rewritten. When all slots are leased the worker skips the new visual update and still publishes safety decisions. On a single graphics queue the worker writes coherent vertex memory directly. A dedicated transfer family adds a device-local copy of the ring. Concurrent buffer sharing lets the two families read and write different ranges. The worker submits dirty ranges on its own queue and polls a fence before publication. A binary semaphore makes the writes visible to vertex input on first use. Both the scene revision and the device generation must match. The worker reuses its CPU triangle storage between frames.
+The worker uses three 9 MiB mapped ranges for moving geometry and two 7 MiB ranges for stationary geometry. Multiple draws share a range for platforms and seated turnouts until the network, visibility, names, marker positions, lighting or switch settings change. Clock hands and moving linkages stay in the moving batch. A turnout that cannot fit in the stationary range stays in the moving batch as a complete unit. A slot held by an in-flight frame cannot be rewritten. When all slots are leased the worker skips the new visual update and still publishes safety decisions. On a single graphics queue the worker writes coherent vertex memory directly. A dedicated transfer family adds a device-local copy of the ring. Concurrent buffer sharing lets the two families read and write different ranges. The worker submits dirty ranges on its own queue and polls a fence before publication. A binary semaphore makes the writes visible to vertex input on first use. Both the scene revision and the device generation must match. The worker reuses its CPU triangle storage between frames.
 
 The district replay in `railway_scene` runs the packaged schedule and a separate replay with synthetic station records published after startup. A motorist crosses first. A delivery driver follows the route planner's itinerary, stops at the barrier and finishes after release. A separate stress case runs a second train through the same dispatcher, injects a lateral overload on a loaded A4 and holds all three upload leases. It checks diamond protection, refusal of unsafe recovery and resumption after clearance. The second train is a test fixture. The game still dispatches one scheduled consist.
 
+## Measuring railway frame time
+
+Run the Release game with `ENGINE_TEST_HANGAR_EXIT=full` and `--engine-baseline --debug-fps` to record a 48-second camera replay at local noon. Set `ENGINE_TEST_HANGAR_EXIT=night` for the same full-detail route at 22:00 local time with vehicle lights. Repeat with `ENGINE_TEST_NO_TRAINS=1` to skip the scheduled train worker and its uploads while retaining track generation and road traffic. This switch applies only to baseline runs. Unset it for subsequent railway measurements.
+
+For a loaded comparison, set `ENGINE_TEST_WORKSHOP_COMPARE=loaded` as well. The comparison waits for 750 traffic residents and prints a `[comparison-start]` timestamp. The outdoor measurement covers seconds 28 through 43 relative to that timestamp. Omit `--debug-fps` for normal rendering costs. Each `[comparison]` line reports average FPS and the 95th and 99th percentile frame times in milliseconds. Use a separate diagnostic run for the per-frame CSV, GPU timestamps and lighting readbacks. Use `ENGINE_TEST_HANGAR_EXIT=full` or `night` for the fixed outdoor view. Use `outside` or `outside-night` to move along a 138 m path outside the hangar during the second half. The two moving modes lock scenery detail at 1.0. Use `adaptive` or `adaptive-night` for the same route with live scenery adjustments. In loaded comparisons, adaptation starts on the outdoor leg so the warm-up can reach 750 vehicles. The exit log samples the detail factor and traffic count every 60 frames. Lower detail can reduce distant traffic. Without the loaded comparison, these moving modes start outdoors immediately. Set `ENGINE_PRESENT_MODE=mailbox` to match the normal display mode. Verify the actual mode in the swapchain log.
+
+Configure the build with `-DENGINE_FORWARD_PLUS_SUMMARY=ON` to skip empty groups of lights. Keep the same setting across day and night when comparing frame rates.
+
+Use the CSV wall clock to compare the same camera intervals. Check the traffic counts and railway detail before comparing frames. The `[railway]` log gives worker timings and cumulative transfer bytes. Worker times overlap scene construction and should be reported separately from frame time.
+
+The railway worker can reuse a distant train's current upload between its 20 Hz simulation steps. It still publishes a new safety state at each advance. Camera motion of at least one metre, changed lights, moving points, a different upload ring or a new revision invalidate reuse. The maximum reuse interval is 50 ms.
+
+### Outdoor check after route upload and turnout changes
+
+The Release build with summary traversal enabled ran one 15-second moving sample per lighting condition on an RTX 3050 Ti Laptop GPU. Both runs used a hidden 1920 × 1080 mailbox window, full detail, 750 traffic residents and scheduled trains. The 750 m district published before each measurement.
+
+| Local time | Frames | Mean FPS | p95 frame time | p99 frame time |
+| --- | ---: | ---: | ---: | ---: |
+| Noon | 1,127 | 75.15 | 19.00 ms | 68.61 ms |
+| 22:00 | 1,085 | 72.29 | 20.13 ms | 71.34 ms |
+
+Both means exceeded 70 FPS. The slowest frames still exceeded the 14.29 ms target. These samples cover one discrete GPU. The [paired replay protocol](../openspec/changes/archive/2027-01-02-isolate-forward-plus-renderer/design.md#qualification) requires separate comparisons on integrated and discrete hardware.
+
 ## Measuring upload costs
 
-Run `./railway_gpu_tests 120` from the build directory. Use `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` and `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT` for a separate synchronization check. The replay creates a new Vulkan device for each path. On a device with only one queue the test serializes the staged submissions on that queue. A device with a transfer-only family selects it automatically.
+Run `./railway_gpu_tests 120` from the build directory to profile the first graphics adapter. With a multi-configuration Windows build, run `.\Release\railway_gpu_tests.exe 120` from that directory so the probe can find its shaders. The replay creates separate devices for mapped and staged uploads. It selects a transfer-only family where available. On a device with only one queue the test serializes staged submissions on the graphics queue.
 
-The test holds three leases, advances safety across a new revision, draws the last completed frame twice and then releases the slots. An occlusion query checks that the close train draws and a stale device slice draws nothing. An empty pass supplies the baseline. Each detail level gets 12 warm-up frames followed by the requested number of samples at a simulated 60 Hz. The camera moves along the line at offsets of 20, 300 and 5,000 metres after departure.
+For synchronization checks, run `./railway_gpu_tests 24 2 --validate` with the Khronos validation layer available. This mode enables synchronization validation, reports errors through a debug messenger and fails the run on a validation error. It uses Vulkan 1.2 timeline semaphores to hold graphics work pending while the worker submits another upload. Only the validation harness needs this feature.
+
+The validation run recreates each type of device on every graphics adapter. It checks that retired mappings reject writes and that stale slices cannot poll destroyed fences, provide a semaphore or draw geometry. The replay draws a completed slice twice, holds all three upload leases and changes the scene revision. It checks that safety advances and the old revision stays hidden when the next visual update cannot get a slot. After the leases are released, an occlusion query checks that the close train draws again. An empty pass supplies the baseline. Each detail level gets 12 warm-up frames followed by the requested number of samples at a simulated 60 Hz. The camera moves along the line at offsets of 20, 300 and 5,000 metres after departure.
 
 The probe measures CPU time for worker submission and snapshot acquisition on the main thread and for range binding, draw recording and semaphore acquisition on the render thread. It times simulation and geometry separately on the railway worker. Vulkan timestamps cover a 320 × 180 colourless pass with the real triangle batches. This excludes the game's lighting, terrain, traffic atlas and post-processing. The harness waits between samples to make runs deterministic. Those pacing waits and the graphics fence are outside the measured CPU intervals. In the simulator, enable the frame monitor to log `[railway]` samples with scene, render and worker timings, detail, update counts, cumulative bytes, ring capacity and dropped frames.
 
@@ -105,4 +138,6 @@ Both measured CPU sections stayed under the 1 ms p95 target. The near pass integ
 
 Upload allocations stayed at 41 MiB mapped or 82 MiB staged. Process resident memory at the end of each pass measured 127.13, 111.30 and 111.34 MiB mapped and 148.64, 148.64 and 148.57 MiB staged. No sustained increase appeared across these three passes. Process totals include the driver and CPU working storage.
 
-A separate `./railway_gpu_tests 24 2` run with Khronos validation 1.4.309 and synchronization checks enabled reported no errors. Both devices used the same software queue family. A hardware run reporting `dedicated` is still needed to verify simultaneous graphics and transfer queue activity across families.
+### Hardware synchronization checks
+
+The Windows Release build ran `railway_gpu_tests.exe 24 2 --validate` with Khronos validation 1.4.321 on an AMD Radeon 660M and an NVIDIA GeForce RTX 3050 Ti Laptop GPU. Both adapters exposed a dedicated transfer family. Each also ran the mapped fallback with only a graphics queue requested. Across 16 replays on eight logical devices, validation reported zero errors. Every forced stall dropped one visual update while safety reached tick 1448. No steady sample dropped an update.

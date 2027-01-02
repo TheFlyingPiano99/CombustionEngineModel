@@ -68,7 +68,7 @@
 - [x] 9.1 Extend the directional traffic atlas and transitions for FBX stock. Test a long train straddling the cutoff and verify a replacement FBX changes the regenerated views.
 - [x] 9.2 Add reduced distant integration and hazard promotion. Compare identical near and far replays for update counts, departure sequence, braking, cargo ownership, derailment and wheel phase on return.
 - [x] 9.3 Implement shared static buffers, dirty batches and bounded worker-owned upload slots. Verify upload counters and no in-flight overwrite with delayed completion.
-- [ ] 9.4 Implement worker transfer queue synchronization and the single-queue mapped buffer path. Run Vulkan validation through device recreation, stale revisions and slot exhaustion on both paths.
+- [x] 9.4 Implement worker transfer queue synchronization and the single-queue mapped buffer path. Run Vulkan validation through device recreation, stale revisions and slot exhaustion on both paths.
 - [x] 9.5 Add per-thread timings, resource counters and a repeatable camera replay. Document hardware and compare p95 CPU cost, GPU cost, bytes, memory growth and railway waits against the design targets.
 - [x] 9.6 Add a single simulation point per loaded train wholly beyond drawing distance. Document the three detail levels and verify one advancing state per train with zero steady per-wagon updates, plume builds or train uploads outside visual range.
 - [x] 9.7 Retain shared rail intervals and logical crossing controllers independently of scenery. Unload the camera district and verify continued travel, braking at a missing link, automatic resumption and full-length protection through a turnout and crossing.
@@ -79,3 +79,9 @@
 - [x] 10.1 Run the packaged offline trip and a streamed station replay while road traffic and deliveries cross the district. Verify automatic operation, point indication, gate release and the existing road and delivery test suites.
 - [x] 10.2 Run installation checks and a Blender edit and reload of wagon, lever and canopy assets. Verify complete FBX coverage, independent procedural rails and unchanged gauge on both switch settings.
 - [x] 10.3 Replay a busy station with multiple trains, a blocked crossing, a loaded derailment and delayed uploads. Verify protected occupancy and uninterrupted rendering, then check shutdown, recovery and disabled-service rollback with an older save.
+
+## 11. Field atlas and train inspection
+
+- [x] 11.1 Publish a service pose and deduplicated station positions independently of visual uploads. Test distant movement, stale snapshots and slot exhaustion.
+- [x] 11.2 Draw distinct train and station pins on the field atlas. Verify projection, overlapping stops, train selection and drag cancellation.
+- [x] 11.3 Glide from the displayed pose and follow the selected locomotive in read-only mode. Verify motion, reversal, exit and target loss. Document the controls and run regression tests.

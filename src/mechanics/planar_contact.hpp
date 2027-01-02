@@ -5,6 +5,8 @@
 #include <limits>
 #include <span>
 
+namespace SimulatorSandbox {
+
 namespace planar_contact {
 // Static oriented box, in metres. The centre line rises by grade metres
 // per metre along the unit direction (dx,dy).
@@ -144,3 +146,5 @@ inline float lever(Footprint body,Vector2 n) {
     return x*n.y-y*n.x;
 }
 }
+
+} // namespace SimulatorSandbox

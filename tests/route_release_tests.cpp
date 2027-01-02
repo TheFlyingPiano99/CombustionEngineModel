@@ -1,14 +1,18 @@
 #include "ui/primitives.hpp"
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
 #include "render/route_publication.hpp"
+#include "render/route_upload.hpp"
+#include "render/pipeline/upload.hpp"
 #include "road_placement/release_case.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace world::routes;
-using Drawing=route_draw::Drawing<EngineSceneVertex>;
+using Drawing=route_draw::Drawing<SceneVertex>;
 
 size_t drive(const Drawing& draw,const Graph& graph,std::span<const Curve> curves) {
     auto truck=std::make_unique<Car>();
@@ -58,6 +62,57 @@ void replay(const std::filesystem::path& path,std::ofstream& log) {
     const auto& net=data.surface.network;
     const auto& draw=data.snapshot->drawing;
     const auto& product=data.snapshot->product;
+
+    // The preview expands track parts into triangles. Its casting policy
+    // must match compact route uploads even on a mixed crossing.
+    route_inspection::packDetails(*data.snapshot);
+    const auto& flags=data.snapshot->detailCasters;
+    if(flags.size()*3!=data.snapshot->details.size() ||
+       data.snapshot->raisedFaces.size()*3!=draw.indices.size())
+        throw std::runtime_error("Route shadow tags do not match the published geometry");
+    size_t i=product->structures.skin.size();
+    size_t sleepers=0;
+    for(const auto& part:product->track.parts) {
+        if(part.kind==route_draw::Kind::timber) ++sleepers;
+        for(int triangle=0;triangle<12;++triangle) {
+            const bool casts=flags.at(i++)!=0;
+            if(casts!=part.castsShadow() || (part.kind==route_draw::Kind::timber && casts))
+                throw std::runtime_error("Expanded track shadow differs from compact geometry");
+        }
+    }
+    const auto raised=std::ranges::count(data.snapshot->raisedFaces,1);
+    if((path.stem()=="dense-junction" && raised) ||
+       (path.stem()=="parallel-rail-bridges" && (!sleepers || !raised || raised*3==draw.indices.size())))
+        throw std::runtime_error("Ground junction or raised railway incorrectly classified");
+    std::cout<<path.stem().string()<<" route caster triangles "<<raised+std::ranges::count(flags,1)
+             <<"/"<<draw.indices.size()/3+flags.size()<<" excluded sleeper sections "<<sleepers<<'\n';
+
+    // Finish a cell before the district, then deliver two competing
+    // refreshes against the same previous generation in reverse order.
+    render::UploadIssuer issuer(3);
+    const auto district=issuer.request(7),cell=issuer.request(7);
+    if(!cell.canPublish(3,7,{},true,true) || district.destination.id==cell.destination.id)
+        throw std::runtime_error("independent upload lanes share a destination");
+    route_draw::Upload transfer{data.snapshot};
+    std::vector<std::byte> bytes(transfer.size());
+    transfer.advance(bytes);
+    route_draw::Publication published;
+    const auto accept=[&](const render::UploadTicket& ticket,render::Resource<render::MeshId> live,
+                          bool visible,bool succeeded) {
+        return ticket.canPublish(3,7,live,visible,succeeded && transfer.ready()) ? transfer.ready() : nullptr;
+    };
+    using Result=route_draw::Publication::Result;
+    if(published.present(data.snapshot,accept(district,{},false,true),nullptr)!=Result::pending ||
+       published.present(data.snapshot,accept(district,{},true,false),nullptr)!=Result::pending || published.current())
+        throw std::runtime_error("hidden or failed transfer changed road ownership");
+    if(published.present(data.snapshot,accept(district,{},true,true),nullptr)!=Result::installed ||
+       &published.current()->drawing!=&draw || &published.current()->product->coverage!=&product->coverage ||
+       published.current()->product->traffic!=product->traffic)
+        throw std::runtime_error("GPU completion separated drawing, paint and contacts");
+    const auto late=issuer.request(7,district.destination),fresh=issuer.request(7,district.destination);
+    if(!accept(fresh,district.destination,true,true) || accept(late,fresh.destination,true,true) ||
+       accept(late,district.destination,true,false) || published.current()!=data.snapshot)
+        throw std::runtime_error("late or failed refresh replaced a compatible publication");
 
     // Follow both tyre tracks through every source arm, carrying the
     // previous level through crossings, including underneath decks.

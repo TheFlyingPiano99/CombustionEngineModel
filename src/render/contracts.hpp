@@ -4,6 +4,8 @@
 #include "workshop/dialogue.hpp"
 #include "render/inventory.hpp"
 
+namespace SimulatorSandbox {
+
 namespace inventory {
 struct ClientVisit {
     std::optional<delivery::Resident> speaker;
@@ -191,3 +193,5 @@ struct Contracts {
     }
 };
 }
+
+} // namespace SimulatorSandbox

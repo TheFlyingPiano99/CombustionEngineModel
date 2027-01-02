@@ -11,7 +11,7 @@
 #include <string>
 #include <tuple>
 
-namespace character {
+namespace SimulatorSandbox::character {
     namespace {
         constexpr float tau = 2 * std::numbers::pi_v<float>;
         constexpr float springStep_s = 1.0f / 60;

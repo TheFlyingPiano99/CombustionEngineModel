@@ -144,7 +144,6 @@ void MapWeather::update(const world::chart::View& view) {
 
 namespace {
 using Layer=MapWeather::Layer;
-Rectangle weatherPanel(float w) { return {w-334,62,314,148}; }
 constexpr const char* labels[]={"CLOUD COVER","WIND","TEMPERATURE","PRECIPITATION"};
 
 // Each ramp is shared by the map and its key.
@@ -253,14 +252,14 @@ std::optional<Conditions> MapWeather::drawField(workshop_ui::Canvas& canvas,cons
         }
     }
     if(mouse.x<left || mouse.x>right || mouse.y<top || mouse.y>bottom ||
-       CheckCollisionPointRec(mouse,weatherPanel(float(view.width)))) return {};
+       CheckCollisionPointRec(mouse,panelBounds(float(view.width)))) return {};
     return sample(mouse.x,mouse.y);
 }
 
 void MapWeather::drawPanel(float w,std::optional<Conditions> reading) const {
     using namespace workshop_ui;
     if(!enabled) return;
-    const auto panel=weatherPanel(w);
+    const auto panel=panelBounds(w);
     rectangle(panel,ink);
     const int x=int(panel.x)+13;
     text(labels[int(layer)],{float(x),80},19,accent);

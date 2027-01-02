@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace delivery {
 using Id=std::uint64_t;
 using Money=std::int64_t;
@@ -116,3 +118,5 @@ struct State {
     const Resident& client(const Offer& o) const { return residents.at(o.crate?o.recipient:o.sender); }
 };
 }
+
+} // namespace SimulatorSandbox

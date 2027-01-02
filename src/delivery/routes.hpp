@@ -3,6 +3,8 @@
 #include "car/traffic.hpp"
 #include <future>
 
+namespace SimulatorSandbox {
+
 namespace world { struct MapTile; }
 namespace delivery {
 // Distances measured from the start of a directed lane, including on loop trips.
@@ -30,3 +32,5 @@ struct Planning {
     void run(const Catalogue&,bool offers);
 };
 }
+
+} // namespace SimulatorSandbox

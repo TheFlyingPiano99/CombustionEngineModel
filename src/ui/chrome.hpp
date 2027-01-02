@@ -2,6 +2,8 @@
 #include "ui/rml_document.hpp"
 #include <array>
 
+namespace SimulatorSandbox {
+
 namespace ui {
 struct ChromeState {
     bool menu, paused, workshop, visible, freeCamera, profiling, history, undo, redo, bay;
@@ -59,3 +61,5 @@ public:
     void render() { view.render(); }
 };
 }
+
+} // namespace SimulatorSandbox

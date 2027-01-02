@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace bridge_layout {
 inline constexpr float turnClearance=1.5f; // metres each side for a truck turning onto the arm
 
@@ -208,3 +210,5 @@ inline std::vector<Panel> joinRoads(std::vector<Panel>& panels,const world::MapW
     return groundTurns;
 }
 } // namespace bridge_layout
+
+} // namespace SimulatorSandbox

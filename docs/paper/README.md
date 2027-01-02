@@ -57,13 +57,13 @@ Paths below are relative to the project root and describe the implementation rev
 | Geodesy, map and task planning | `world/global_coordinates.hpp`, `world/planet_world.hpp`, `world/map_tile.hpp`, `world/terrain_lod.hpp`, `world/aerial.hpp`, `app/main.cpp` |
 | Residency and fallback | `world/terrain_cache.hpp`, `world/terrain_cache.cpp`, `world/bathymetry.hpp` |
 | Surface construction and transport | `render/terrain_spline.hpp`, `render/native_terrain.inl`, `render/road_grade.hpp`, `render/bridges.inl`, `render/level_crossings.inl`, `render/bridge_junctions.hpp`, `render/stone_bridge.inl`, `render/railway.hpp`, `render/railways.inl`, `world/airport.hpp` |
-| Object generation and visibility | `render/architecture.hpp`, `render/foliage.hpp`, `render/trees.inl`, `render/leaf_art.inl`, `render/leaf_fall.inl`, `render/grass.inl`, `render/engine_scene.cpp` |
-| Directional atlas and classifier | `render/engine_scene.hpp`, `render/plant_atlas.inl`, `shaders/scenery.vert` (card expansion), `shaders/engine_scene.frag` (capture coordinates, weights, half-spaces, slab and wall footprint) |
-| Depth, shadows and temporal filtering | `render/scene_depth.hpp`, `render/sun_shadows.hpp`, `render/shutter_sampling.hpp`, `render/vulkan_engine_view.cpp`, `shaders/lighting.glsl`, `shaders/motion_blur.frag` |
+| Object generation and visibility | `render/architecture.hpp`, `render/foliage.hpp`, `render/trees.inl`, `render/leaf_art.inl`, `render/leaf_fall.inl`, `render/grass.inl`, `render/scene.cpp` |
+| Directional atlas and classifier | `render/scene.hpp`, `render/plant_atlas.inl`, `shaders/scenery.vert` (card expansion), `shaders/scene.frag` (capture coordinates, weights, half-spaces, slab and wall footprint) |
+| Depth, shadows and temporal filtering | `render/scene_depth.hpp`, `render/sun_shadows.hpp`, `render/shutter_sampling.hpp`, `render/vulkan_view.cpp`, `shaders/lighting.glsl`, `shaders/motion_blur.frag` |
 | Time, weather and sky | `world/world_clock.hpp`, `world/celestial.hpp`, `world/star_catalog.hpp`, `world/weather_service.hpp`, `render/sky_lighting.hpp` |
 | Boat, water and contact | `workshop/canal_waves.hpp`, `workshop/canal_water.hpp`, `workshop/launch_hull.hpp`, `workshop/fishing_boat.cpp` (wet triangles), `mechanics/planar_contact.hpp` |
 | Truck, axles and substrate | `car/car.inl`, `car/frame_pacing.hpp`, `car/manual_gear.hpp`, `suspension/tire.hpp`, `offroad/mud.hpp` |
 | Prime mover, circuits and air | `engine/combustion_engine.hpp`, `gas/gas_connection.hpp`, `mechanics/cylinder.hpp`, `mechanics/propeller.hpp`, `airflow/CFD_simulation.hpp`, `electrical/electrical_system.hpp`, `hydraulics/hydraulic_network.hpp` |
 | Acoustic signal path and timing | `audio/engine_audio_synthesis.hpp`, `audio/exhaust_resampler.hpp`, `audio/spatial_audio.hpp`, `audio/tire_sound.hpp`, `common/frame_monitor.hpp` |
 
-For follow-up validation, the relevant repository tests are in `tests/engine_scene_tests.cpp`, `tests/boat_tests.cpp`, `tests/terrain_cache_tests.cpp` and `tests/workshop_ui_tests.cpp`. They are distinct from the numerical experiments shipped here.
+For follow-up validation, the relevant repository tests are in `tests/scene_tests.cpp`, `tests/boat_tests.cpp`, `tests/terrain_cache_tests.cpp` and `tests/workshop_ui_tests.cpp`. They are distinct from the numerical experiments shipped here.

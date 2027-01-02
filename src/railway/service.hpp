@@ -3,7 +3,7 @@
 #include "railway/stock.hpp"
 #include <filesystem>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 struct Vehicle {
     Type type;
     bool reversed;

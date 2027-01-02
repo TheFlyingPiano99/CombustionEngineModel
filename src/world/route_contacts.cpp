@@ -7,6 +7,8 @@
 #include <map>
 #include <unordered_map>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 namespace {
 Section section(size_t route,size_t index,const Station& first,const Station& last,double height) {
@@ -771,6 +773,36 @@ bool reconcile(std::span<Curve> curves,std::span<const Group> groups,double reac
     return true;
 }
 
+namespace {
+void fitBranchEnd(Curve& curve,bool start,const Station& target,double run) {
+    const double foot=start ? run : curve.length()-run;
+    const Station a=start ? target : curve.at(foot);
+    const Station b=start ? curve.at(foot) : target;
+    const auto delta=b.position-a.position;
+    const double scale=length(delta);
+    const auto u=a.tangent*scale,v=b.tangent*scale;
+    for(auto& p:curve.stations) {
+        const double t=start ? p.distance/run : (p.distance-foot)/run;
+        if(t<0 || t>1+1e-9) continue;
+        const double w=std::clamp(t,0.,1.);
+        p.position=a.position+delta*(w*w*(3-2*w))+u*(w*(1-w)*(1-w))-v*(w*w*(1-w));
+        p.tangent=unit(delta*(6*w*(1-w))+u*((1-w)*(1-3*w))+v*(w*(3*w-2)),p.tangent);
+        const Vec n=a.up*(1-w)+b.up*w;
+        p.up=unit(n-p.tangent*dot(n,p.tangent));
+    }
+    auto& tip=start ? curve.stations.front() : curve.stations.back();
+    tip.position=target.position;
+    tip.tangent=target.tangent;
+    tip.up=target.up;
+    for(size_t j=1;j<curve.stations.size();++j) {
+        auto& p=curve.stations[j];
+        const auto& prev=curve.stations[j-1];
+        p.distance=prev.distance+length(p.position-prev.position);
+    }
+    repairFrames(curve,"turnout");
+}
+}
+
 std::vector<Turnout> fitTurnouts(std::span<Curve> curves,const Sweep& tested,std::span<const Group> groups,
                                  double reach) {
     std::vector<Turnout> result;
@@ -819,31 +851,7 @@ std::vector<Turnout> fitTurnouts(std::span<Curve> curves,const Sweep& tested,std
         const double entry=6*original.halfWidth*bend+2*match.gap;
         const double run=std::min(std::max(reach,entry),curve.length()*(best.contains({k,!start}) ? .5 : 1.));
         if(run<1e-6) continue;
-        const double foot=start ? run : curve.length()-run;
-        const Station a=start ? match.target : curve.at(foot);
-        const Station b=start ? curve.at(foot) : match.target;
-        const auto delta=b.position-a.position;
-        const double scale=length(delta);
-        const auto u=a.tangent*scale,v=b.tangent*scale;
-        for(auto& p:curve.stations) {
-            const double t=start ? p.distance/run : (p.distance-foot)/run;
-            if(t<0 || t>1+1e-9) continue;
-            const double w=std::clamp(t,0.,1.);
-            p.position=a.position+delta*(w*w*(3-2*w))+u*(w*(1-w)*(1-w))-v*(w*w*(1-w));
-            p.tangent=unit(delta*(6*w*(1-w))+u*((1-w)*(1-3*w))+v*(w*(3*w-2)),p.tangent);
-            const Vec n=a.up*(1-w)+b.up*w;
-            p.up=unit(n-p.tangent*dot(n,p.tangent));
-        }
-        auto& tip=start ? curve.stations.front() : curve.stations.back();
-        tip.position=match.target.position;
-        tip.tangent=match.target.tangent;
-        tip.up=match.target.up;
-        for(size_t j=1;j<curve.stations.size();++j) {
-            auto& p=curve.stations[j];
-            const auto& prev=curve.stations[j-1];
-            p.distance=prev.distance+length(p.position-prev.position);
-        }
-        repairFrames(curve,"turnout");
+        fitBranchEnd(curve,start,match.target,run);
         result.push_back(match.turnout);
     }
     return result;
@@ -1015,8 +1023,27 @@ Resolution transitions(const ContactPlan& plan,const Ground& ground,double reach
             t.throughDistance=host.distanceAtSource(before.sourceParameter).value_or(t.throughDistance);
         auto p=host.at(t.throughDistance);
         auto& tip=t.atStart?branch.stations.front():branch.stations.back();
+        if(dot(tip.tangent,p.tangent)<0) p.tangent=p.tangent*(-1);
+        // The through alignment may itself be a fitted branch. Translating
+        // just one knot then leaves a kink whose rail seats fall outside
+        // the swept formation. Refit the approach to the final host pose.
+        const auto shift=p.position-tip.position;
+        const double lateral=std::hypot(shift.x,shift.y);
+        // Preserve the fitted approach for sub-millimetre rounding drift.
+        if(lateral>.001) {
+            const double bend=length(cross(tip.tangent,p.tangent));
+            const double entry=6*tip.halfWidth*bend+2*lateral;
+            const double run=std::min(std::max(reach,entry),branch.length()*.5);
+            if(std::getenv("ENGINE_TEST_ROUTE_TRACE"))
+                std::fprintf(stderr,"[turnout-refit] branch=%zu shift=%.4f at %.3f,%.3f run=%.4f\n",
+                             t.branch,lateral,p.position.x,p.position.y,run);
+            if(run>1e-6) {
+                fitBranchEnd(branch,t.atStart,p,run);
+                continue;
+            }
+        }
         tip.position=p.position;
-        tip.tangent=p.tangent*(dot(tip.tangent,p.tangent)<0?-1.:1.);
+        tip.tangent=p.tangent;
         tip.up=p.up;
         for(size_t i=1;i<branch.stations.size();++i) {
             const auto& prev=branch.stations[i-1];
@@ -1048,3 +1075,5 @@ Resolution transitions(const ContactPlan& plan,const Ground& ground,double reach
     return out;
 }
 }
+
+} // namespace SimulatorSandbox

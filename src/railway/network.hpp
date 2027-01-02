@@ -2,7 +2,7 @@
 #include "world/route_graph.hpp"
 #include "world/route_points.hpp"
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 using world::routes::Station;
 using world::routes::Curve;
 using world::routes::Vec;

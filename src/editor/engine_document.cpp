@@ -1,4 +1,7 @@
 #include "editor/engine_document.hpp"
+
+namespace SimulatorSandbox {
+
 #include "editor/resolve_physics.inl"
 
 namespace engine_document {
@@ -479,3 +482,5 @@ CombustionEngine<T> BasicDocument<T>::assemble(const engine_editor::Design<T>& d
 template struct BasicDocument<float>;
 template struct BasicDocument<double>;
 }
+
+} // namespace SimulatorSandbox

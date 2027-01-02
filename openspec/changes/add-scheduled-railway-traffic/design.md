@@ -72,7 +72,7 @@ Feed the dedicated railway worker immutable revisions, camera and clock snapshot
 
 ### 9. Keep one moving point per out-of-range train
 
-Keep the loaded service on the worker independently of the camera's tile set. Use the bounds of the occupied route, including the tail, to select this third level of detail. Enter it only when the entire train is beyond drawing distance. Looking away alone never triggers it. Use a small reactivation margin to prepare for return. The point is internal simulation state and has no on-screen marker.
+Keep the loaded service on the worker independently of the camera's tile set. Use the bounds of the occupied route, including the tail, to select this third level of detail. Enter it only when the entire train is beyond drawing distance. Looking away alone never triggers it. Use a small reactivation margin to prepare for return. The point has no marker in the 3D world. The atlas can still show the service from its current route position.
 
 Track the leading end by directed rail interval and distance along it. Retain speed, aggregate mass, braking and traction limits, length including slack, timetable cursor, dwell deadline, reservations and the traversed path. Keep vehicle identities, offsets, phase and loads in a dormant snapshot. Advance one longitudinal state per train, splitting elapsed simulation time at interval ends, braking decisions, station events and changes of authority. Derive the rear from length along the recorded path. On reversal swap the ends and reverse traversal at rest. A derailed train stays immobilized with its obstruction protected until recovery.
 
@@ -83,6 +83,14 @@ When any part approaches visual range, walk back from the current leading end al
 ### 10. Upload visible railway assets
 
 Share static model buffers and atlas entries. Batch dirty transforms, lights and plume vertices into worker-owned mapped ring slots. Prefer a dedicated Vulkan transfer queue with its own command pool, flush ranges, explicit visibility and queue-family ownership handling. Publish only completed transfers and record graphics retirement for each slot. On single-queue hardware the worker writes and flushes host-visible GPU buffers directly. Keep graphics command recording and submission with the renderer. The worker never borrows a live graphics pool or submits concurrently to its queue. Use generation tags and defer destruction to completion. When slots fill, coalesce visual updates and retain compatible previous draws without blocking either thread.
+
+### 11. Inspect a service from the field atlas
+
+Publish the locomotive pose and service identity alongside the worker's immutable operational snapshot. Share station positions between updates until the route or station matches change. Use the same timetable markers and additional matched sites as the platform renderer, before distance culling. Keep the atlas independent of mesh residency and transfer fences. Reject stale revisions and preserve geographic positions across local frame changes.
+
+Project icons using the chart view and pick through the existing animated paper surface. Draw trains above station markers with separate offsets at a stop. A drag pans the sheet. A click on a train lowers the sheet and redirects the current camera toward a moving three-quarter view of the locomotive. Keep the same locomotive through reversals. Use the service identity even when render batches change.
+
+Use the detached observer for streaming and sound. Keep the train autonomous and keep driving, boarding, point and recovery actions out of inspection. Escape releases the camera into free flight at its current pose. Losing the service also releases it without selecting a replacement.
 
 ## Risks / Trade-offs
 

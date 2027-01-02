@@ -1,13 +1,13 @@
-set(app "${PROJECT_NAME}")
+set(app "${game_target}")
 set(bin bin)
 if(APPLE)
     set(bin "${ENGINE_GAME_TITLE}.app/Contents/MacOS")
 endif()
 install(TARGETS ${app} RUNTIME DESTINATION "${bin}" COMPONENT Runtime)
-install(FILES docs/installation.md DESTINATION "${engine_install_data}" COMPONENT Runtime)
+install(FILES docs/installation.md DESTINATION "${simulator_install_data}" COMPONENT Runtime)
 
 function(engine_license name file)
-    install(FILES "${file}" DESTINATION "${engine_install_data}/licenses"
+    install(FILES "${file}" DESTINATION "${simulator_install_data}/licenses"
         RENAME "${name}.txt" COMPONENT Runtime)
 endfunction()
 engine_license(pugixml "${pugixml_SOURCE_DIR}/LICENSE.md")
@@ -33,7 +33,7 @@ set(CPACK_PACKAGE_DESCRIPTION "${ENGINE_GAME_TITLE} ${edition} with stock engine
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_DIRECTORY "${PROJECT_BINARY_DIR}/packages")
 set(CPACK_PACKAGE_CHECKSUM SHA256)
-set(CPACK_INSTALL_CMAKE_PROJECTS "${PROJECT_BINARY_DIR};${app};Runtime;/")
+set(CPACK_INSTALL_CMAKE_PROJECTS "${PROJECT_BINARY_DIR};${PROJECT_NAME};Runtime;/")
 set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_CURRENT_LIST_DIR}/PackageFormat.cmake")
 set(CPACK_PACKAGE_RELOCATABLE OFF)
 set(CPACK_MONOLITHIC_INSTALL TRUE)

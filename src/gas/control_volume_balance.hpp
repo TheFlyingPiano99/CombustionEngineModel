@@ -7,6 +7,8 @@
 #include <string>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace gas_audit {
 // Species are grouped by conserved chemical inventory, not phase. Evaporation
 // moves energy but does not create fuel. Momentum is along the duct axis.
@@ -91,3 +93,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

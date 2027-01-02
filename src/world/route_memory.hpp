@@ -6,6 +6,8 @@
 #include <memory_resource>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace world::routes {
 // The process sample already includes live geometry, retained stages and
 // any previously allocated upload. Charge new allocations only. Sample
@@ -53,3 +55,5 @@ private:
     bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {return this==&other;}
 };
 }
+
+} // namespace SimulatorSandbox

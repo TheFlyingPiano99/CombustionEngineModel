@@ -4,6 +4,8 @@
 #include <geodesic.h>
 #include <optional>
 
+namespace SimulatorSandbox {
+
 namespace world::travel {
 inline constexpr double pi=std::numbers::pi;
 inline constexpr double radians=pi/180.;
@@ -157,3 +159,5 @@ inline double localYaw(double yaw,Geodetic site,Geodetic origin) {
     return std::atan2(y,x);
 }
 } // namespace world::travel
+
+} // namespace SimulatorSandbox

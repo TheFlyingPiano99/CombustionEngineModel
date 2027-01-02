@@ -5,7 +5,9 @@
 #include <functional>
 #include <vector>
 
-struct EngineControlInput;
+namespace SimulatorSandbox {
+
+struct ControlInput;
 namespace view_settings { struct Settings; }
 
 namespace ui {
@@ -24,7 +26,7 @@ namespace ui {
         float minimum = 0;
         float maximum = 1;
         // A slider's new value, a cycle's step (+1 / -1); toggles and buttons ignore it.
-        std::function<void(view_settings::Settings&, EngineControlInput&, float)> set;
+        std::function<void(view_settings::Settings&, ControlInput&, float)> set;
         float wheelStep = 0; // zero uses the default 2% of the slider range
     };
 
@@ -164,3 +166,5 @@ namespace ui {
     }
 
 }
+
+} // namespace SimulatorSandbox

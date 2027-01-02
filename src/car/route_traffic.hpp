@@ -2,6 +2,8 @@
 #include "railway/network.hpp"
 #include "car/traffic.hpp"
 
+namespace SimulatorSandbox {
+
 namespace traffic {
 // Adapt a resolved district to the existing driver. The routing graph
 // alone supplies legal transitions. Geometry is sampled only for driving.
@@ -71,3 +73,5 @@ inline Roads fromCurves(const world::routes::Graph& graph,std::span<const world:
     return roads;
 }
 }
+
+} // namespace SimulatorSandbox

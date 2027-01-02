@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include "world/global_coordinates.hpp"
 
+namespace SimulatorSandbox {
+
 namespace world {
 
 // Until the weather service supplies a civil offset, use local solar
@@ -32,7 +34,15 @@ class RealTimeClock {
 public:
     using TimePoint = std::chrono::system_clock::time_point;
     TimePoint now(TimePoint wall = std::chrono::system_clock::now()) const {
-        return wall + shift.value_or(TimePoint::duration::zero());
+        return frozen.value_or(wall + shift.value_or(TimePoint::duration::zero()));
+    }
+    // A replay's sky, time-dependent materials and lighting share one instant.
+    void freeze(TimePoint instant) {
+        frozen=instant;
+        ++revision;
+    }
+    bool isFrozen() const {
+        return frozen.has_value();
     }
     double unixSeconds() const {
         return std::chrono::duration<double>(now().time_since_epoch()).count();
@@ -59,6 +69,7 @@ public:
     void setLocalTime(std::optional<LocalDateTime> value, int offsetSeconds,
                       TimePoint wall = std::chrono::system_clock::now()) {
         using namespace std::chrono;
+        frozen.reset();
         if (value) {
             if (!value->date.ok())
                 throw std::invalid_argument("Invalid local calendar date");
@@ -73,6 +84,7 @@ public:
     }
     std::uint64_t generation() const { return revision; }
 private:
+    std::optional<TimePoint> frozen;
     std::optional<TimePoint::duration> shift;
     std::uint64_t revision = 0;
 };
@@ -129,3 +141,5 @@ inline SolarPosition sunAt(Geodetic location, RealTimeClock::TimePoint time) {
 }
 
 } // namespace world
+
+} // namespace SimulatorSandbox

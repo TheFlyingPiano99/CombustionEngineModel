@@ -4,6 +4,8 @@
 #include <array>
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 struct Axle {
     static constexpr float trackWidth_m=1.69f, mass_kg=118;
     static constexpr float transverse=mass_kg*trackWidth_m*trackWidth_m/12;
@@ -66,3 +68,5 @@ struct Axle {
         return {{c,s*beam.y,s*beam.z},{-s,c*beam.y,c*beam.z},{0,-beam.z,beam.y}};
     }
 };
+
+} // namespace SimulatorSandbox

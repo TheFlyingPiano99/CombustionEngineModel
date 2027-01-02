@@ -1,7 +1,9 @@
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
 #include "render/fbx_model.hpp"
 #include <numbers>
 #include <stdexcept>
+
+using namespace SimulatorSandbox;
 
 namespace pose {
 #include "render/mesh_primitives.inl"

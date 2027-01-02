@@ -29,6 +29,8 @@
 #include <vector>
 #include <cmath>
 
+using namespace SimulatorSandbox;
+
 namespace {
 template<class T = double>
 auto drawing(const char* file) {
@@ -1438,7 +1440,7 @@ void pistonMassLoadsTheCrankshaftAndBlock() {
     }
 }
 
-void engineSceneTracksIndependentExhaustBanks() {
+void sceneTracksIndependentExhaustBanks() {
     CombustionEngine<double> engine(std::size_t(0));
     auto gas = gasMixture<100>(400);
     auto inert = gas;
@@ -1457,7 +1459,7 @@ void engineSceneTracksIndependentExhaustBanks() {
     engine.getPipeComponent(hotBank).setSpark(true);
     constexpr double dt = 0.0001;
     engine.evolveState(dt);
-    const auto state = engine.getEngineSceneState({hotBank, coldBank}, {0, 1});
+    const auto state = engine.getSceneState({hotBank, coldBank}, {0, 1});
     const auto& hot = state.exhaust[0];
     const auto& cold = state.exhaust[1];
     near(state.propellerAngle_rad, 10 * dt, 1e-12, "The scene must read the real output shaft angle");
@@ -2005,7 +2007,7 @@ void injectedLiquidFuelJoinsTheCharge() {
 
 CFD_simulation::Settings smallTestStandAirflow(std::size_t cells) {
     static const auto v8 = loadEngine("v8.xml").getEngineLayout();
-    auto settings = test_stand::airflowSettings(EngineSceneModel::v8, 2.1f, test_stand::makeEngineer(2.1f), *v8);
+    auto settings = test_stand::airflowSettings(SceneModel::v8, 2.1f, test_stand::makeEngineer(2.1f), *v8);
     settings.targetCellCount = cells;
     return settings;
 }
@@ -2032,7 +2034,7 @@ PropellerAirflowCoupling::DiscLoads uniformDiscLoads(double time_s, float thrust
 }
 
 void hangarBreezeEntersNormalToDoors() {
-    const auto hall = hangar::hallAirflowSettings(hangar::hall(EngineSceneModel::v8, 2.1f));
+    const auto hall = hangar::hallAirflowSettings(hangar::hall(SceneModel::v8, 2.1f));
     auto stand = smallTestStandAirflow(1000);
     require(hall.axialWind_m_s && hall.axialWind_m_s == stand.axialWind_m_s,
             "Both airflow grids must see the same outdoor breeze");
@@ -2081,7 +2083,7 @@ void cfdActuatorDiscDrivesMomentumTheorySlipstream() {
     require(field && !field->empty(), "CFD must publish its field");
     const auto wind = [&](const auto& point) { return field->sampleVelocity(point); };
     const auto reaction = [&](float side) {
-        const auto girl = test_stand::makeEngineer(EngineSceneModel::v8, 2.1f, std::array{-1.1f, side}, 0.f);
+        const auto girl = test_stand::makeEngineer(SceneModel::v8, 2.1f, std::array{-1.1f, side}, 0.f);
         workshop::Dialogue dialogue;
         for (int step = 0; step < 12; ++step) dialogue.wind(.1f, girl.windSpeed_m_s(wind), true);
         return dialogue.active();
@@ -2140,7 +2142,7 @@ void cfdOpenBoundariesDrawInStillAir() {
 // switched out of the flow, its cells are air again.
 void cfdWingSwitchesInAndOutOfTheSlipstream() {
     CFD_simulation airflow(smallTestStandAirflow(30000));
-    const auto wing = test_stand::flowObstacle(EngineSceneModel::v8, 2.1f);
+    const auto wing = test_stand::flowObstacle(SceneModel::v8, 2.1f);
     const auto chordPoint = [&](float x, float above_m) { return wing.wingPoint(x, above_m / wing.chord_m, 0.5f); };
     const auto solidAt = [&](const std::array<float, 3>& p) {
         const auto field = airflow.getField();
@@ -2195,10 +2197,10 @@ void cfdObstacleGroupMovesTheFlowObstacle() {
         }
         return field->solid[std::size_t(cell[0] + field->nx * (cell[1] + field->ny * cell[2]))] != 0;
     };
-    const auto before = test_stand::flowObstacle(EngineSceneModel::v8, 2.1f);
+    const auto before = test_stand::flowObstacle(SceneModel::v8, 2.1f);
     test_stand::FlowObstaclePose pose;
     pose.offset_m = {0, 0, 0.5f};
-    const auto after = test_stand::flowObstacle(EngineSceneModel::v8, 2.1f, pose);
+    const auto after = test_stand::flowObstacle(SceneModel::v8, 2.1f, pose);
     const auto oldSpot = before.wingPoint(0.3f, 0, 0.5f);
     const auto newSpot = after.wingPoint(0.3f, 0, 0.5f);
     airflow.step(uniformDiscLoads(0.02, 0), 0.02f);
@@ -2882,7 +2884,7 @@ void electricalSystemPowersTheStarterAndCharges() {
             "Without a battery or ground power the starter must not wind");
     require(std::none_of(unpowered.devices.begin(), unpowered.devices.end(), [](const auto& d) { return d.energised; }),
             "Nothing may be energised with every source off");
-    require(dead.getEngineSceneState({0, 0}, {0, 0}).electrics->groundPowerCurrent_A == 0,
+    require(dead.getSceneState({0, 0}, {0, 0}).electrics->groundPowerCurrent_A == 0,
             "The disconnected cart cable must show no current");
 
     // The ground power cart alone holds the bus near its 28 V and winds faster than the battery.
@@ -2895,7 +2897,7 @@ void electricalSystemPowersTheStarterAndCharges() {
     require(dead.getInertiaStarterStatus()->flywheelSpeed_rpm > batteryWound_rpm,
             "Ground power's stiffer 28 V must wind the flywheel faster than the battery");
     const auto cartCurrent = dead.getElectricalStatus()->groundPowerCurrent_A;
-    require(cartCurrent > 0.05 && dead.getEngineSceneState({0, 0}, {0, 0}).electrics->groundPowerCurrent_A == cartCurrent,
+    require(cartCurrent > 0.05 && dead.getSceneState({0, 0}, {0, 0}).electrics->groundPowerCurrent_A == cartCurrent,
             "The cart cable visualization must receive the solved current while powering the starter");
 
     // The generator cuts in above its speed, charges the battery and loads the crankshaft.
@@ -3335,7 +3337,7 @@ void pressurisedFluidsEscapeAndCanBeServiced() {
     for (const auto& fluid : hotter)
         near(fluid.remaining_kg + fluid.liquidLost_kg + fluid.airborneLost_kg, fluid.capacity_kg, 1e-10,
              "Expelled droplets and aerosol must balance the tank");
-    const auto scene = engine.getEngineSceneState({0, 0}, {0, 0});
+    const auto scene = engine.getSceneState({0, 0}, {0, 0});
     require(scene.coolant->inventory.level() == hotter[1].level() &&
             scene.lubrication->inventory.level() == hotter[0].level(), "The scene must see the actual lost mass");
     engine.replenishFluids(true, false);
@@ -3390,7 +3392,7 @@ void radiatorFlowRequiresADrivenCoolantPump() {
     engine.soakAtTemperature_K(380);
     engine.setRadiatorOpening(1);
     const auto radiatorFlow = [&] {
-        return engine.getEngineSceneState({0, 0}, {0, 0}).coolant->flow_m3_s;
+        return engine.getSceneState({0, 0}, {0, 0}).coolant->flow_m3_s;
     };
     const auto step = [&](double crankSpeed) {
         engine.getCrankshaft()->setSpeed_rad_s(crankSpeed);
@@ -3399,7 +3401,7 @@ void radiatorFlowRequiresADrivenCoolantPump() {
     step(0);
     near(radiatorFlow(), 0, 0, "Open radiator valves cannot circulate coolant when both pumps are stopped");
     const auto hasMovingCoolant = [&] {
-        const auto scene = engine.getEngineSceneState({0, 0}, {0, 0});
+        const auto scene = engine.getSceneState({0, 0}, {0, 0});
         for (std::size_t i = 0; i < scene.liquidSpans.size(); ++i) {
             if (fluid_circuit::inCircuit(scene.layout->pipes[i].role, fluid_circuit::Circuit::coolant)
                 && std::ranges::any_of(scene.liquidSpans[i], [](const auto& span) { return span.flow_m3_s != 0; })) {
@@ -3428,7 +3430,7 @@ void radiatorFlowRequiresADrivenCoolantPump() {
         v12.evolveState(1e-5);
     };
     const auto checkCores = [&](bool flowing) {
-        const auto scene = v12.getEngineSceneState({0, 0}, {0, 0});
+        const auto scene = v12.getSceneState({0, 0}, {0, 0});
         std::size_t coreCount = 0;
         double total = 0;
         for (std::size_t i = 0; i < scene.layout->vessels.size(); ++i) {
@@ -3479,7 +3481,7 @@ void fuelSupplyFollowsItsPumpsFromAColdStart() {
         require(!engine.getMagnetoEnabled(i), "The cold start switches off the magnetos");
     }
 
-    const auto fuel = [&] { return engine.getEngineSceneState({0, 0}, {0, 0}).fuelSupply.value(); };
+    const auto fuel = [&] { return engine.getSceneState({0, 0}, {0, 0}).fuelSupply.value(); };
     const auto run = [&](double crankSpeed, double duration) {
         for (double t = 0; t < duration; t += 1e-5) {
             engine.getCrankshaft()->setSpeed_rad_s(crankSpeed);
@@ -3643,7 +3645,7 @@ void engineLayoutMatchesTheCrankPhysics() {
             engine.getCrankshaft()->setSpeed_rad_s(150);
             engine.evolveState(1e-5);
         }
-        const auto state = engine.getEngineSceneState({0, 0}, {0, 0});
+        const auto state = engine.getSceneState({0, 0}, {0, 0});
         const auto& layout = *state.layout;
         require(layout.cylinders.size() == state.pistonDrop.size(), std::string(label + ": one layout cylinder per piston").c_str());
         const double theta = state.crankshaftAngle_rad;
@@ -3758,7 +3760,7 @@ void fluidCircuitsArePlumbedSoundly() {
         engine.soakAtTemperature_K(293);
         engine.getCrankshaft()->setSpeed_rad_s(10 * std::numbers::pi / 30);
         engine.evolveState(1e-5);
-        const auto coldScene = engine.getEngineSceneState({0, 0}, {0, 0});
+        const auto coldScene = engine.getSceneState({0, 0}, {0, 0});
         require(coldScene.oilGallery && !coldScene.oilGallery->empty(),
                 "A plumbed oil circuit must expose internal gallery passages to the cutaway");
         for (const auto& port : oilTopology.enginePorts) {
@@ -4401,7 +4403,7 @@ void valveTrainAndTimingGearsFollowTheCrank() {
             if (step % 250 != 0) {
                 continue;
             }
-            const auto state = engine.getEngineSceneState({0, 0}, {0, 0});
+            const auto state = engine.getSceneState({0, 0}, {0, 0});
             const auto& valves = state.layout->valves;
             require(!valves.empty() && state.valveLift_m.size() == valves.size(), fail("every valve must be laid out").c_str());
             for (std::size_t v = 0; v < valves.size(); ++v) {
@@ -4532,7 +4534,7 @@ void hangarWallPlatesHoldUntilTheWindPullsTheirNails() {
     }
     require(low.angle_rad > high.angle_rad + 0.02f, "a load far from the hinge turns the plate further");
 
-    const auto hall = hangar::hall(EngineSceneModel::v12, 3.4f);
+    const auto hall = hangar::hall(SceneModel::v12, 3.4f);
     const auto plates = hangar::wallPlates(hall);
     require(plates.size() > 100, "the walls are clad in many plates");
     float loosest = 10, firmest = 0;
@@ -4564,7 +4566,7 @@ void hangarWallPlatesHoldUntilTheWindPullsTheirNails() {
 // The hall's coarse CFD under a propeller's uniform disc loads; returns the largest mean pressure difference
 // across a wall plate, the air leaving through the aft door and how many plates it swings open.
 std::tuple<float, float, int> hallAirflowUnderThrust(float thrust_N, bool print) {
-    const auto model = EngineSceneModel::v12;
+    const auto model = SceneModel::v12;
     constexpr float diameter = 3.4f;
     const auto hall = hangar::hall(model, diameter);
     CFD_simulation airflow(hangar::hallAirflowSettings(hall), std::make_shared<PropellerAirflowCoupling>());
@@ -4628,7 +4630,7 @@ void hangarHallAirflowLoadsTheWallsOnlyInAStrongSlipstream() {
 }
 
 void hangarCablesLieOnTheFloorAndFollowTheEngine() {
-    const auto model = EngineSceneModel::v12;
+    const auto model = SceneModel::v12;
     const float diameter = 3.4f;
     const auto ground = [&](float x, float y) { return hangar::groundHeight_m(model, diameter, x, y); };
     const hangar::Vec3 engineEnd{-0.8f, 0.4f, -0.2f};
@@ -4658,12 +4660,12 @@ void engineSchematicTracksTopologyAndFlow() {
     using namespace engine_schematic;
     const auto params = drawing<float>("v12.xml");
     auto engine = params.assemble(params.design);
-    auto scene = engine.getEngineSceneState(params.exhaustPipes, params.tailpipes, true);
+    auto scene = engine.getSceneState(params.exhaustPipes, params.tailpipes, true);
     const auto graph = makeGraph(scene);
     require(std::ranges::none_of(graph.nodes, [](const Node& node) {
         return node.symbol == engine_components::Symbol::none;
     }), "Every schematic component and virtual junction must have a pictogram");
-    const auto v8 = loadEngine<float>("v8.xml").getEngineSceneState({0, 0}, {0, 0}, true);
+    const auto v8 = loadEngine<float>("v8.xml").getSceneState({0, 0}, {0, 0}, true);
     const auto otherGraph = makeGraph(v8);
     for (const auto symbol : {engine_components::Symbol::pump, engine_components::Symbol::generator,
                               engine_components::Symbol::valve, engine_components::Symbol::butterfly}) {
@@ -4679,7 +4681,7 @@ void engineSchematicTracksTopologyAndFlow() {
             "Gas edges must represent real simulation connections");
     const auto linkCount = scene.gasLinks.size();
     engine.connecttPipeComponents(params.exhaustPipes[0], params.exhaustPipes[1], 0.001f);
-    const auto refreshed = engine.getEngineSceneState({0, 0}, {0, 0}, true);
+    const auto refreshed = engine.getSceneState({0, 0}, {0, 0}, true);
     require(refreshed.gasLinks.size() == linkCount + 1 &&
             refreshed.gasLinks.back().fromPipe == params.exhaustPipes[0] &&
             refreshed.gasLinks.back().toPipe == params.exhaustPipes[1] && !refreshed.gasLinks.back().valve &&
@@ -4773,7 +4775,7 @@ void enlargedCoolantFittingsMatchTheirBranch() {
     }
     engine.setLayout(std::move(layout));
     engine.evolveState(1e-5);
-    const auto scene = engine.getEngineSceneState({0, 0}, {0, 0});
+    const auto scene = engine.getSceneState({0, 0}, {0, 0});
     bool found = false;
     for (const auto& fitting : *scene.pipeFittings) {
         if (!isCoolantPipe(fitting.route.role) || !fitting.liquidFlow) continue;
@@ -5036,7 +5038,7 @@ int main() {    const std::array tests = {
         twoStrokeEngineRunsOnItsOwnCombustion, camValveFollowsFourStrokeCycle, fuelInjectorAlwaysHoldsFreshMixture,
         sparkplugWindowWrapsAroundFullTurn, magnetoSuppliesOneSparkPerPulse,
         pistonMassLoadsTheCrankshaftAndBlock, engineBlockMountSettlesAndStockV8Moves,
-        engineSceneTracksIndependentExhaustBanks,
+        sceneTracksIndependentExhaustBanks,
         transmissionLocksDriveshaftToCrankshaft, audioSynthesisResamplesExhaustPulses, audioRejectsImagesAcrossSolverRates,
         audioLimiterLowersGainAheadOfPeaks, audioCompressorRidesTheLoudnessSlowly, audioAtmosphereLeavesDecayingTail,
         atmosphericPropagationModelsOutdoorPaths, propellerSoundFollowsBladesAndSlipstream,

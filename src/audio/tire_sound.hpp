@@ -3,6 +3,8 @@
 #include "offroad/mud.hpp"
 #include <filesystem>
 
+namespace SimulatorSandbox {
+
 namespace tire_audio {
 // A value snapshot, never references to live physics or streamed tiles.
 struct Contact {
@@ -157,3 +159,5 @@ public:
     }
 };
 } // namespace tire_audio
+
+} // namespace SimulatorSandbox

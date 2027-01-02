@@ -3,6 +3,8 @@
 #include "common/geometry.hpp"
 #include <map>
 
+namespace SimulatorSandbox {
+
 namespace bridge_layout {
 // Project only completed, raised approaches onto the route bins. A single
 // long map segment may include two ramps and a stretch of exposed pavement.
@@ -118,3 +120,5 @@ public:
     }
 };
 } // namespace bridge_layout
+
+} // namespace SimulatorSandbox

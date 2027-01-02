@@ -8,6 +8,8 @@
 #include <iostream>
 #include <fstream>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace world::routes;
 void require(bool ok,const char* why) {
@@ -261,12 +263,12 @@ void fixture(bool reverse) {
     auto active=std::make_shared<trains::Network>(net);
     auto path=trains::Path::select(active,{},460);
     require(path.metres>590 && path.legs.size()==2,"main line continuity");
-    auto schedule=trains::Service::load(engine_paths::resources()/"assets/railway/services.xml");
+    auto schedule=trains::Service::load(paths::resources()/"assets/railway/services.xml");
     require(schedule.cars.size()==5 && schedule.cars[3].reversed,"scheduled consist");
     {
         auto file=std::filesystem::temp_directory_path()/("service-"+std::to_string(
             std::chrono::steady_clock::now().time_since_epoch().count())+".xml");
-        auto valid=engine_paths::resources()/"assets/railway/live.xml";
+        auto valid=paths::resources()/"assets/railway/live.xml";
         std::ifstream stream(valid);
         std::string xml{std::istreambuf_iterator<char>(stream),{}};
         auto invalid=[&](std::string token,std::string bad) {

@@ -2,6 +2,8 @@
 #include <pugixml.hpp>
 #include <sstream>
 
+namespace SimulatorSandbox {
+
 namespace delivery {
 namespace {
 auto& pick(const auto& pool,std::mt19937& rng) {
@@ -86,3 +88,5 @@ Offer Catalogue::parcel(const Resident& a,const Resident& b,std::mt19937& rng,bo
     return o;
 }
 }
+
+} // namespace SimulatorSandbox

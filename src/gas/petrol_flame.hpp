@@ -4,6 +4,8 @@
 #include <numbers>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 template<class T>
 struct FlameSpeed {
@@ -189,3 +191,5 @@ private:
     }
 };
 }
+
+} // namespace SimulatorSandbox

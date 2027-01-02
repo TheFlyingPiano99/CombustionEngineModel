@@ -4,6 +4,8 @@
 #include <cmath>
 #include "common/geometry.hpp"
 
+namespace SimulatorSandbox {
+
 namespace workshop {
 // A metre lattice in the same XY frame as CanalWater. Never query the chart
 // separately for each immersed panel, shaft segment or contact iteration.
@@ -49,3 +51,5 @@ struct LaunchBed {
     }
 };
 }
+
+} // namespace SimulatorSandbox

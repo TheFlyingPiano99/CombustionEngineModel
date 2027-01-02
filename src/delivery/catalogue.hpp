@@ -3,6 +3,8 @@
 #include <random>
 #include <filesystem>
 
+namespace SimulatorSandbox {
+
 namespace delivery {
 struct Catalogue {
     using List=std::vector<std::string>;
@@ -13,3 +15,5 @@ struct Catalogue {
     Offer parcel(const Resident&,const Resident&,std::mt19937&,bool personal) const;
 };
 }
+
+} // namespace SimulatorSandbox

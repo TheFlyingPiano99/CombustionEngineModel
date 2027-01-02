@@ -1,8 +1,10 @@
 #pragma once
-#include "engine/engine_scene_state.hpp"
+#include "engine/scene_state.hpp"
 #include <cmath>
 #include <numbers>
 #include <optional>
+
+namespace SimulatorSandbox {
 
 namespace cycle {
 // Retain only the last native pose. The editor and instruments continue
@@ -21,7 +23,7 @@ class ScenePlayback {
         return T(value < 0 ? value+period : value);
     }
 public:
-    void present(EngineSceneState<T>& scene, double requested_s) {
+    void present(SceneState<T>& scene, double requested_s) {
         const Pose now{scene.layout,scene.time_s,scene.crankshaftAngle_rad,scene.crankCycleAngle_rad,
                        scene.crankshaftSpeed_rad_s,scene.propellerAngle_rad,scene.propellerSpeed_rad_s};
         const auto old = previous;
@@ -54,3 +56,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

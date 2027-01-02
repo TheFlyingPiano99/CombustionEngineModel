@@ -11,6 +11,8 @@
 #include <sqlite3.h>
 #endif
 
+namespace SimulatorSandbox {
+
 namespace world {
 namespace {
 namespace fs=std::filesystem;
@@ -379,7 +381,7 @@ struct TerrainCache::Worker {
 };
 
 fs::path TerrainCache::directory() {
-    return engine_paths::cache();
+    return paths::cache();
 }
 
 TerrainCache::TerrainCache(fs::path root,std::uint64_t limit) {
@@ -465,3 +467,5 @@ void TerrainCache::publish(const std::vector<TileKey>& active,Geodetic eye,doubl
     }
 }
 } // namespace world
+
+} // namespace SimulatorSandbox

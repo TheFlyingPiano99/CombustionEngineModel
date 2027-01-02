@@ -2,7 +2,7 @@
 #include "railway/path.hpp"
 #include <map>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 using Id=std::uint64_t;
 struct Point {
     enum class Result { accepted, locked, moving, failed };

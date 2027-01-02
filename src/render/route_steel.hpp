@@ -1,7 +1,7 @@
 #pragma once
 #include "world/route_points.hpp"
 
-namespace route_draw {
+namespace SimulatorSandbox::route_draw {
 using namespace world::routes;
 constexpr double gauge=trackGauge,headWidth=railHeadWidth,pitch=.65,sleeperHeight=.075;
 enum class Kind { timber,clip,web,steel,foundation,girder,pier,guard };
@@ -9,6 +9,11 @@ struct Detail {
     Kind kind;
     size_t route;
     std::array<Vec,4> top,bottom;
+    bool raised=false;
+    bool castsShadow() const {
+        return kind==Kind::guard || kind==Kind::pier || kind==Kind::girder ||
+               (raised && (kind==Kind::steel || kind==Kind::web));
+    }
 };
 struct Details {
     std::vector<Detail> parts;
@@ -24,11 +29,13 @@ struct Details {
 struct RailRing {
     std::array<Vec,2> inner,outer;
     Vec middle;
+    bool raised=false;
 };
 inline RailRing ringAt(const Station& p) {
     auto side=cross(p.up,p.tangent);
     RailRing result;
     result.middle=p.position;
+    result.raised=p.role!=Role::ground;
     for(int k=0;k<2;++k) {
         const double sign=k?1:-1;
         result.inner[k]=p.position+side*(sign*.5*gauge);
@@ -52,9 +59,11 @@ inline void steel(Details& out,size_t route,const RailRing& a,const RailRing& b,
         auto i=a.inner[k],j=b.inner[k],p=a.outer[k],q=b.outer[k];
         if(!k) {std::swap(i,p); std::swap(j,q);}
         out.prism(Kind::steel,route,i,j,q,p,.034);
+        out.parts.back().raised=a.raised || b.raised;
         const Vec drop{0,0,.034};
         out.beam(Kind::web,route,(i+p)*.5-drop,(j+q)*.5-drop,.018,
                  headAboveBed-.034-sleeperHeight);
+        out.parts.back().raised=a.raised || b.raised;
     }
 }
 // At high curvature the outside and inside chords have different errors.

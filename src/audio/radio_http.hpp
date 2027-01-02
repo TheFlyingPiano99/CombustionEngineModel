@@ -4,7 +4,7 @@
 #include <stop_token>
 #include <string>
 
-namespace workshop_radio {
+namespace SimulatorSandbox::workshop_radio {
     using Bytes = std::span<const unsigned char>;
     struct Download {
         std::function<bool()> cancelled;

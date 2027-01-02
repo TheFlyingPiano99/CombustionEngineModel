@@ -17,6 +17,8 @@
 #define STB_VORBIS_NO_STDIO
 #include <stb_vorbis.c>
 
+namespace SimulatorSandbox {
+
 namespace workshop_radio {
 AudioFile loadAudio(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -81,3 +83,5 @@ std::vector<std::int16_t> decode(const std::filesystem::path& path) {
     return output;
 }
 }
+
+} // namespace SimulatorSandbox

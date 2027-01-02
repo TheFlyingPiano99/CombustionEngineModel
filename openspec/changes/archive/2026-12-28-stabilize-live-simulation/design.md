@@ -12,7 +12,7 @@ Preserve fullscreen and continuous audio. In live play, protect frame pacing and
 
 ### Separate graphics resources from the live window
 
-The [Vulkan view](../../../../src/render/vulkan_engine_view.cpp) retains the monitor-bound GLFW window outside device resource ownership. Rebuild device resources in that window. Remove stale callbacks before teardown and rebind before presentation. Keep hidden diagnostics separate and exclude them from visible frame-rate and listening evidence.
+The [Vulkan view](../../../../src/render/vulkan_view.cpp) retains the monitor-bound GLFW window outside device resource ownership. Rebuild device resources in that window. Remove stale callbacks before teardown and rebind before presentation. Keep hidden diagnostics separate and exclude them from visible frame-rate and listening evidence.
 
 Use one bounded automatic rebuild per incident, rearming after a successful present. Stop automatic retries after two losses within 30 seconds and offer explicit retry or exit on further failure. Preserve a diagnostic path independent of Vulkan. Unlimited rebuilding can strand the player in a loop.
 

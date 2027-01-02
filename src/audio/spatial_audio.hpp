@@ -7,6 +7,8 @@
 #include <numbers>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace vehicle_audio { class Feed; }
 namespace spatial {
     using Point = std::array<float, 3>;
@@ -181,3 +183,5 @@ namespace spatial {
         }
     };
 }
+
+} // namespace SimulatorSandbox

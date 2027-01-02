@@ -1,6 +1,6 @@
 // Search from the two flanks of the slipway, not from a fixed river
 // coordinate. Keep a usable berth stable as finer surveys arrive.
-std::optional<EngineScene::LaunchSite> EngineScene::findBerth(const Launch& b) const {
+std::optional<Scene::LaunchSite> Scene::findBerth(const Launch& b) const {
     const auto& home=launches.front();
     const float start=hall.fore_m+12.f,offset=hall.rampHalfWidth_m+4.5f;
     const auto candidate=[](Vector2 p,float heading,float side) {
@@ -69,12 +69,12 @@ std::optional<EngineScene::LaunchSite> EngineScene::findBerth(const Launch& b) c
 
 static constexpr float mooringEyeHeight_m=.87f;
 
-Winch::Vec3 EngineScene::hangarPost() const {
+Winch::Vec3 Scene::hangarPost() const {
     const auto p=launches.front().berth->post;
     return {p.x,p.y,launchWaterline(meters(p.x,p.y,0))/unitsPerMeter+mooringEyeHeight_m};
 }
 
-void EngineScene::prepareHangarLaunch() {
+void Scene::prepareHangarLaunch() {
     auto& home=launches.front();
     if(remoteFlight() || sailingFrame || home.distant || home.berthRevision==terrainGeneration) return;
     if(home.berth && !detailedWorkshop) return;
@@ -121,7 +121,7 @@ void EngineScene::prepareHangarLaunch() {
 
 // The shore probe runs on streamed residential-sized footprints, not on
 // every map pixel. A post needs both a dry bank and a mapped river cell.
-void EngineScene::buildMoorings(Mesh& mesh) {
+void Scene::buildMoorings(Mesh& mesh) {
     constexpr float u=unitsPerMeter;
     const Vector2 here{observer.x/u,observer.y/u};
     if(!postCentre || postRevision!=terrainGeneration || Vector2DistanceSqr(here,*postCentre)>24*24) {
@@ -225,7 +225,7 @@ void EngineScene::buildMoorings(Mesh& mesh) {
     }
 }
 
-std::optional<std::pair<Winch::Vec3,Winch::Vec3>> EngineScene::nearestPost() const {
+std::optional<std::pair<Winch::Vec3,Winch::Vec3>> Scene::nearestPost() const {
     using Rig=workshop::BoatRig;
     std::optional<std::pair<Winch::Vec3,Winch::Vec3>> result;
     if(posts.empty()) return {};
@@ -241,11 +241,11 @@ std::optional<std::pair<Winch::Vec3,Winch::Vec3>> EngineScene::nearestPost() con
     return result;
 }
 
-bool EngineScene::canMoor() const {
+bool Scene::canMoor() const {
     return boat.aboard && (boat.rig.mooring.deployed() || nearestPost().has_value());
 }
 
-bool EngineScene::toggleMooring() {
+bool Scene::toggleMooring() {
     if(!boat.aboard) return false;
     auto& rope=boat.rig.mooring;
     if(rope.deployed()) { rope.stow(); return true; }
@@ -256,7 +256,7 @@ bool EngineScene::toggleMooring() {
     return true;
 }
 
-bool EngineScene::toggleAnchor() {
+bool Scene::toggleAnchor() {
     if(!boat.aboard) return false;
     auto& rope=boat.rig.anchor;
     if(rope.deployed()) {
@@ -280,7 +280,7 @@ bool EngineScene::toggleAnchor() {
 // A returning hull is already relative to the newly published waterline.
 // Carry its fixed fittings and line solver into that same frame before
 // drawing OR applying tension. The local nodes retain their sag and velocity.
-void EngineScene::alignLaunchRopes(size_t id) {
+void Scene::alignLaunchRopes(size_t id) {
     auto& slot=launches[id];
     if(slot.ropeRevision==terrainGeneration) return;
     auto& rig=launchAt(id).rig;
@@ -295,7 +295,7 @@ void EngineScene::alignLaunchRopes(size_t id) {
     slot.ropeRevision=terrainGeneration;
 }
 
-void EngineScene::stepRig(Launch& b,float dt,const Launch::Controls& controls) {
+void Scene::stepRig(Launch& b,float dt,const Launch::Controls& controls) {
     using Rig=workshop::BoatRig;
     auto& rig=b.rig;
     b.lines={};
@@ -342,15 +342,16 @@ void EngineScene::stepRig(Launch& b,float dt,const Launch::Controls& controls) {
     }
 }
 
-void EngineScene::buildLaunches(Mesh& mesh) {
+void Scene::buildLaunches(Mesh& mesh) {
     if(remoteFlight()) return;
     for(size_t id=0;id<launches.size();++id) {
         auto& b=launchAt(id);
         if(!b.layout || launches[id].distant || launches[id].waitingForBerth) continue;
         const auto pos=boatPosition(b);
-        if(Vector3Distance(observer,pos)>cameraRadius()) continue;
+        const float distance=Vector3Distance(observer,pos);
+        if(distance>cameraRadius()) continue;
         const auto first=mesh.size();
-        if(boatInMeshRange(observer,b)) {
+        if(distance<objectRanges.meshLimit_m*unitsPerMeter && boatInMeshRange(observer,b)) {
             alignLaunchRopes(id);
             if(id!=activeLaunch) {
                 b.updateWeather(weatherSeconds(),boat.water.breeze);
@@ -362,6 +363,8 @@ void EngineScene::buildLaunches(Mesh& mesh) {
             Mesh snapshot;
             buildFishingBoat(snapshot,b);
         }
+        if(first!=mesh.size() || cardInRange(boatCard,observer,pos,vehicleCardRange(objectRanges)))
+            collectLantern(b,id);
         boatDraws.push_back({id,first,mesh.size(),0,0,pos,b.heading,{}});
         if(first==mesh.size()) continue;
         const auto& rig=b.rig;

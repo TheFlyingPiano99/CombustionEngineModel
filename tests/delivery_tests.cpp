@@ -3,6 +3,9 @@
 #include <fstream>
 #include <random>
 #include <stdexcept>
+
+using namespace SimulatorSandbox;
+
 using namespace delivery;
 static void check(bool result) {
     if(!result) throw std::runtime_error("Delivery test failed");
@@ -48,6 +51,24 @@ int main(int argc,char** argv) {
     Planning steepPlan{invalid};
     steepPlan.run(book,true);
     check(steepPlan.next.jobs.empty());
+    // The local access road can be a tiny part of a large, disconnected map.
+    // Enter midway along a one-way lane with no route back to its start.
+    auto sparse=std::make_shared<traffic::Roads>();
+    sparse->add({-1,-1,{{{-400,0}},{{400,0}}}});
+    for(int i=0;i<4096;++i) {
+        float x=50.f*(i%64)-1600, y=100.f+25*(i/64);
+        sparse->add({-1,-1,{{{x,y}},{{x+40,y}}}});
+    }
+    sparse->connect();
+    auto isolated=district;
+    isolated.roads=sparse;
+    Planning local{isolated};
+    local.run(book,true);
+    check(local.next.jobs.size()==slots);
+    for(auto& [id,r]:local.next.residents) {
+        auto stop=isolated.local(r.home.site);
+        check(stop.x>0 && std::abs(stop.y)<.01f);
+    }
     std::vector<planar_contact::Barrier> fences;
     for(int x=0;x<=900;x+=20) for(float y:{0.f,700.f})
         fences.push_back({float(x),y,1,1,0,15,3,2,0});

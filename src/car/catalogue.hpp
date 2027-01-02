@@ -2,6 +2,8 @@
 #include <array>
 #include <cstddef>
 
+namespace SimulatorSandbox {
+
 namespace garage {
 enum class Model { truck, seven, balilla, saloon };
 struct Specification {
@@ -46,3 +48,5 @@ struct Livery {
     bool commercial() const { return model==Model::truck; }
 };
 } // namespace garage
+
+} // namespace SimulatorSandbox

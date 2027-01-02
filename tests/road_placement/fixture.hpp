@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+namespace SimulatorSandbox {
+
 namespace route_cases {
 struct Point {
     double x,y;
@@ -89,3 +91,5 @@ inline Fixture readFixture(std::istream& input) {
     return f;
 }
 }
+
+} // namespace SimulatorSandbox

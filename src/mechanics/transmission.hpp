@@ -3,6 +3,8 @@
 #include <numbers>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 template<class T>
 class Crankshaft;
 
@@ -120,3 +122,5 @@ private:
     bool connected = false;
     T previousCrankAngle_rad = T(0);
 };
+
+} // namespace SimulatorSandbox

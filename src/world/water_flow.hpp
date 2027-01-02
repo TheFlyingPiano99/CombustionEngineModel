@@ -4,6 +4,8 @@
 #include <future>
 #include <optional>
 
+namespace SimulatorSandbox {
+
 namespace world {
 class TerrainCache;
 // Marine forecasts give a vector. Inland forecasts give volume per second,
@@ -44,3 +46,5 @@ using FlowElevation=std::function<float(float,float)>;
 Vector2 waterCurrent(const MapWindow& maps,const DepthWindow& depths,Geodetic site,
                      const FlowElevation& height,Vector2 wind,CurrentService* service=nullptr);
 } // namespace world
+
+} // namespace SimulatorSandbox

@@ -2,6 +2,8 @@
 #include "naca_audit.hpp"
 #include <iostream>
 
+using namespace SimulatorSandbox;
+
 // Replay recorded control deviations in a separate driver. The nominal
 // fixture, its frozen solver and its thresholds remain unchanged.
 namespace {

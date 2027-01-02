@@ -9,6 +9,8 @@
 #include <fstream>
 #include <iostream>
 
+using namespace SimulatorSandbox;
+
 using namespace engine_document;
 using Engine = CombustionEngine<float>;
 
@@ -107,13 +109,13 @@ void checkGovernor(Document d) {
         engine.reconfigurePropeller(d.propeller);
         engine.setPropellerGovernorEngineRPM(d.governorRPM);
     }
-    const auto snapshot = engine.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+    const auto snapshot = engine.getSceneState(d.exhaustPipes, d.tailpipes, true);
     require(snapshot.layout->governor && snapshot.governor && snapshot.governor->pumpFlow_m3_s == 0,
             "A stopped hub cannot drive the governor pump");
     const auto& mount = *snapshot.layout->governor;
     const auto back = d.hubX_m - .5f * d.propeller.diameter_m * d.propeller.hubGeometry().rear;
     require(mount.centre_m[0] + mount.radius_m < back, "Governor intersects the rotating backplate");
-    if (d.model == EngineSceneModel::v8) {
+    if (d.model == SceneModel::v8) {
         for (const auto& route : snapshot.layout->pipes) {
             if (!isCoolantPipe(route.role)) continue;
             for (std::size_t i = 0; i < route.path_m.size(); ++i)
@@ -153,8 +155,8 @@ void checkGovernor(Document d) {
     require(initial.governorEnabled == (d.pitchMode == PropellerPitchMode::constantSpeed),
             "Wrong initial governor mode");
     if (!initial.governorEnabled) controls::apply(engine, {.toggleGovernor = true}, d);
-    const bool v12 = d.model == EngineSceneModel::v12;
-    const bool aircraft = v12 || d.model == EngineSceneModel::v8;
+    const bool v12 = d.model == SceneModel::v12;
+    const bool aircraft = v12 || d.model == SceneModel::v8;
     const float target = aircraft ? 5000.f : initial.governorRPM - 50;
     controls::apply(engine, {.governorRPMChange = aircraft ? 6000.f : -50.f}, d);
     if (aircraft) {
@@ -225,7 +227,7 @@ void checkBareHub(Document d) {
     const auto copy = load(path);
     std::filesystem::remove(path);
     const auto engine = copy.assemble(copy.design);
-    const auto scene = engine.getEngineSceneState(copy.exhaustPipes, copy.tailpipes, true);
+    const auto scene = engine.getSceneState(copy.exhaustPipes, copy.tailpipes, true);
     require(scene.spinner == SpinnerShape::none && scene.variablePitch == d.propeller.variablePitch
             && scene.layout->governor.has_value() == scene.variablePitch,
             "An exposed hub must survive XML without changing pitch hardware");
@@ -278,7 +280,7 @@ void checkRemoval(Document d) {
             engine.setLayout(layout);
             panel.record(action);
             history.commit(std::move(before));
-            const auto scene = engine.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+            const auto scene = engine.getSceneState(d.exhaustPipes, d.tailpipes, true);
             require(count(*scene.layout, kind) + gone == count(*original, kind), "Deletion must reach the scene");
             for (const auto& v : scene.layout->valves)
                 require(v.cylinder < scene.layout->cylinders.size(), "Dangling valve after deletion");
@@ -312,7 +314,7 @@ void checkRemoval(Document d) {
         auto test = load(valveFile);
         std::filesystem::remove(valveFile);
         auto rebuilt = test.assemble(test.design);
-        const auto scene = rebuilt.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+        const auto scene = rebuilt.getSceneState(d.exhaustPipes, d.tailpipes, true);
         require(scene.layout->valves.size() + 1 == original->valves.size() &&
                 scene.layout->valves.front().source == original->valves[1].source, "Removed valve returned on reload");
         require(std::ranges::any_of(scene.gasLinks, [](auto& link) { return link.valve.has_value(); }),
@@ -473,7 +475,7 @@ void checkHistoricalStart(const std::filesystem::path& path, unsigned count) {
     const auto before = e.performanceTotals();
     advance(1);
     const auto after = e.performanceTotals();
-    const auto scene = e.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+    const auto scene = e.getSceneState(d.exhaustPipes, d.tailpipes, true);
     require(scene.layout && after.work > before.work && after.fuel > before.fuel && e.getCranckshaftRPM() > 400,
             "Engine must burn fuel and turn a load with the starter released");
     std::cout << d.name << " unassisted: " << e.getCranckshaftRPM() << " RPM" << std::endl;
@@ -504,7 +506,7 @@ void checkRunnerScene(const std::filesystem::path& dir) {
     };
     const auto verify = [&](const Document& doc) {
         auto engine = doc.assemble(doc.design);
-        const auto state = engine.getEngineSceneState(doc.exhaustPipes,doc.tailpipes,true);
+        const auto state = engine.getSceneState(doc.exhaustPipes,doc.tailpipes,true);
         const auto& pipe = state.layout->pipes.at(route);
         const auto geometry = engine.getCycleGeometry();
         const auto& duct = geometry->ducts.at(2);
@@ -1026,13 +1028,13 @@ int main(int argc, char** argv) try {
                            - fresh.getPipeComponentState(i).getPressure_kPa()) < .1f, "Different gas pressure");
 
         if (d.propeller.variablePitch) {
-            const auto turning = fresh.getEngineSceneState(d.exhaustPipes, d.tailpipes, true);
+            const auto turning = fresh.getSceneState(d.exhaustPipes, d.tailpipes, true);
             require(turning.governor && turning.governor->pumpFlow_m3_s > 0,
                     "Cranking a lubricated shaft must supply the governor without electrical power");
             if (d.pitchMode == PropellerPitchMode::constantSpeed)
                 require(turning.governor->ramFlow_m3_s < 0, "Underspeed must drive the ram toward fine pitch");
         }
-        if (d.model == EngineSceneModel::v8) {
+        if (d.model == SceneModel::v8) {
             auto cold = d.assemble(d.design);
             checkPumpDrive(cold);
         }

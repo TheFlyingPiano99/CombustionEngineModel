@@ -6,7 +6,7 @@
 #include <atomic>
 #include <filesystem>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 struct Place {
     std::string id,name;
     world::Geodetic location;

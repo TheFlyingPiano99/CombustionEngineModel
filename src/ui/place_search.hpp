@@ -7,6 +7,8 @@
 #include <vector>
 #include "ui/rml_document.hpp"
 
+namespace SimulatorSandbox {
+
 namespace navigation {
 struct Place {
     std::string name, region;
@@ -39,3 +41,5 @@ private:
 // Use the map's font for international names instead of the instrument alphabet.
 void placeText(const std::string& value, Rectangle area, Color color, bool alignEnd = false);
 }
+
+} // namespace SimulatorSandbox

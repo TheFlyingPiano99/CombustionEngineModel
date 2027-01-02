@@ -41,7 +41,7 @@ void main() {
         vec4 hit=traceWater(sceneColor,sceneDepth,z/lighting.skyColor.w,vec3(dir.x,-dir.y,dir.w),
                             camera.eye.w/lighting.skyColor.w);
         vec3 paint=waterLight(worldPosition,incident,n,foam,hit,depthTint(depth),footprint);
-        paint+=.16*vehicleLight(worldPosition,n);
+        paint+=waterVehicleLight(worldPosition,n);
         float bottom=viewDepth(opaqueDepth,camera.eye.w/lighting.skyColor.w)*lighting.skyColor.w;
         float path=length(worldPosition-camera.eye.xyz)*max(0.,bottom/z-1.);
         // Suspended silt: a little transmission just at the surface, then
@@ -66,6 +66,5 @@ void main() {
                    visibility*mix(-surfaceColor.a,.62,grazing));
         return;
     }
-    vec3 light = skyLight(worldPosition, n) + localLight(worldPosition, n, false);
-    pixel = vec4(surfaceColor.rgb * mix(light, vec3(1.0), 0.55), surfaceColor.a*visibility);
+    pixel = vec4(translucentPaint(worldPosition, n, surfaceColor.rgb), surfaceColor.a*visibility);
 }

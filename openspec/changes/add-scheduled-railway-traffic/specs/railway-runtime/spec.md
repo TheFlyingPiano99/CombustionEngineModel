@@ -51,3 +51,28 @@ The simulator SHALL report railway worker time, update counts, uploaded bytes, a
 #### Scenario: Repeat the same busy station pass
 - **WHEN** a documented stress route is replayed with close and distant trains and delayed GPU completion
 - **THEN** reports show bounded resource use, reduced distant processing and uploads, and zero main or render thread waits for railway simulation or upload completion during steady play
+
+### Requirement: Railway pins on the field atlas
+The atlas SHALL show one locomotive icon per active train and a distinct station icon per resolved station. Pins SHALL track their geographic positions independently of 3D detail and railway upload availability.
+
+#### Scenario: An out-of-range train approaches a station
+- **WHEN** a train advances as a simulation point or a visual update drops
+- **THEN** its pin follows the service, and scheduled and matched stations remain pinned without duplicate platforms
+- **AND** opening the atlas alone requires no train geometry or extra per-wagon simulation
+
+#### Scenario: Inspect a busy platform
+- **WHEN** the player pans or zooms the atlas with a train stopped at a station
+- **THEN** the two icons remain distinguishable and the train remains selectable
+- **AND** dragging the map or clicking a station alone never starts a train inspection
+
+### Requirement: Read-only train inspection
+Clicking a train pin SHALL lower the map and smoothly move the camera from the displayed pose to a view anchored to that train. Inspection SHALL leave timetable, dispatch and train controls under automatic operation.
+
+#### Scenario: Follow a moving service
+- **WHEN** the selected locomotive moves during the glide, turns, stops or reverses
+- **THEN** the camera tracks its current pose continuously through arrival and follows the same locomotive afterward
+- **AND** no driving, recovery, switch or boarding controls are offered or activated by inspection
+
+#### Scenario: Release the anchor
+- **WHEN** the player presses Escape during the glide or follow, or the selected service disappears
+- **THEN** the camera stays at its current viewpoint in free flight and no other train is selected

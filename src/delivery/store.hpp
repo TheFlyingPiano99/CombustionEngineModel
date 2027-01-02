@@ -4,6 +4,8 @@
 #include <future>
 #include <optional>
 
+namespace SimulatorSandbox {
+
 namespace delivery {
 namespace fs=std::filesystem;
 State read(const fs::path& path);
@@ -26,3 +28,5 @@ public:
     ~Store() { flush(); }
 };
 }
+
+} // namespace SimulatorSandbox

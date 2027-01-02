@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 
+namespace SimulatorSandbox {
+
 struct ShockAbsorber {
     float springConstant_N_per_m=59000, dampingCoefficient_Ns_per_m=4200;
     static constexpr float restLength_m=.48f, mass_kg=6;
@@ -17,3 +19,5 @@ struct ShockAbsorber {
              + 420000*std::max(0.f,travel-.24f)+260000*std::min(0.f,travel+.075f);
     }
 };
+
+} // namespace SimulatorSandbox

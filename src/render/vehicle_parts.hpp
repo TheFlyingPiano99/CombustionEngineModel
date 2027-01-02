@@ -3,6 +3,8 @@
 #include <cstdint>
 #include "common/geometry.hpp"
 
+namespace SimulatorSandbox {
+
 namespace vehicle_parts {
 inline constexpr const char* names[]={"truck","seven","balilla","saloon"};
 static_assert(std::size(names)==garage::catalogue.size());
@@ -36,3 +38,5 @@ inline void flexDownpipe(auto& v,Vector3 displacement) {
 // Per-corner binding flags in the FBX ShaderAndBinding layer.
 enum Binding : uint32_t { bodyPaint=1, wingPaint=2, contact=4, rubberTread=8, mudLug=16, spin=32, widen=64 };
 }
+
+} // namespace SimulatorSandbox

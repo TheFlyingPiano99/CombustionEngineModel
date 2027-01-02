@@ -33,6 +33,8 @@
 #include <string>
 #include <vector>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using Clock = std::chrono::steady_clock;
 double elapsedUs(Clock::time_point start) {
@@ -1652,7 +1654,7 @@ void checkPresentation(const std::filesystem::path& dir) {
         engine.setClutchEngaged(true);
         engine.recordPerformance(d.intake);
         ScenePlayback<float> playback;
-        auto initial = engine.getEngineSceneState(d.exhaustPipes,d.tailpipes);
+        auto initial = engine.getSceneState(d.exhaustPipes,d.tailpipes);
         playback.present(initial,0);
         std::vector<std::array<double,5>> history;
         std::size_t sampleCount = 0;
@@ -1677,7 +1679,7 @@ void checkPresentation(const std::filesystem::path& dir) {
                 if (pressure.size() != flow.size()) throw std::runtime_error("Mismatched exhaust channels");
             }
             if (!vary || i%3 == 0) {
-                auto scene = engine.getEngineSceneState(d.exhaustPipes,d.tailpipes);
+                auto scene = engine.getSceneState(d.exhaustPipes,d.tailpipes);
                 const double native = scene.crankshaftAngle_rad;
                 playback.present(scene,scene.time_s-.001);
                 if (i == 0 && !(initial.crankshaftAngle_rad > 6 && native < 1 &&
@@ -3409,7 +3411,7 @@ static void checkMountedDrawings(const std::filesystem::path& directory) {
             {d.tailpipes[0],d.tailpipes[1]},1./48000);
         const auto us=cycle::MountedDrive<float>::interval(d).count();
         for(int i=0;i<300000/us;++i) engine.evolveState(float(us*1e-6));
-        auto pose=engine.getEngineSceneState(d.exhaustPipes,d.tailpipes);
+        auto pose=engine.getSceneState(d.exhaustPipes,d.tailpipes);
         auto pressure=engine.getPipeComponentState(d.layout.cylinders.front().chamberPipe).getPressure_kPa();
         std::vector<float> p,flow;
         const auto count=engine.takeRecordedPressureSamples(p,&flow);

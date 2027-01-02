@@ -4,6 +4,8 @@
 #include "common/atmosphere.hpp"
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 struct CoolingSetup {
     double interval_s = .002;
@@ -348,3 +350,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

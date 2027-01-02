@@ -1,12 +1,14 @@
 #include "fbx_writer.hpp"
 #include "railway/stock.hpp"
-#include "render/engine_scene.hpp"
+#include "render/scene.hpp"
 #include "mechanics/propeller.hpp"
 #include "workshop/workshop_layout.hpp"
 #include <iostream>
 #include <numbers>
 
 #include "render/vehicle_parts.hpp"
+
+namespace SimulatorSandbox {
 
 namespace stock {
 using namespace vehicle_parts;
@@ -129,9 +131,11 @@ void generate(const std::filesystem::path& directory) {
 }
 }
 
+} // namespace SimulatorSandbox
+
 int main(int argc,char** argv) try {
     if(argc!=2) throw std::runtime_error("Usage: export_models OUTPUT_DIRECTORY");
-    stock::generate(argv[1]);
+    SimulatorSandbox::stock::generate(argv[1]);
 } catch(const std::exception& e) {
     std::cerr<<e.what()<<'\n';
     return 1;

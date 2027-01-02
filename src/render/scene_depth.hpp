@@ -1,9 +1,9 @@
 #pragma once
-#include "common/geometry.hpp"
+#include "pipeline/lighting.hpp"
 #include <algorithm>
 #include <cmath>
 
-namespace scene_depth {
+namespace SimulatorSandbox::scene_depth {
     // Both frusta share a D32 attachment. Reversed Z keeps fine precision at
     // distance; the far pass uses the small floats below the near pass. On
     // fixed-point devices distribute the codes evenly and split much sooner.
@@ -83,10 +83,4 @@ namespace scene_depth {
         return projection(vp,nearPlane,farPlane);
     }
 
-    // Lights still use conventional depth. Their receiver matrices stay in
-    // [-w,w]; convert only the push constants sent to the caster shaders.
-    inline float16 shadow(float16 vp) {
-        for(int i=2;i<16;i+=4) vp.v[i]=.5f*(vp.v[i]+vp.v[i+1]);
-        return vp;
-    }
 }

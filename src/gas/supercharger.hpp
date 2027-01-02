@@ -4,6 +4,8 @@
 #include <numbers>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 /*
     A centrifugal supercharger with one or two stages. A fixed drive is always coupled, without a slipping
     clutch. The default two-speed design has two impellers on one shaft, the first
@@ -136,3 +138,5 @@ private:
     T slipPower_W = T(0);
     T gasPower = T(0);
 };
+
+} // namespace SimulatorSandbox

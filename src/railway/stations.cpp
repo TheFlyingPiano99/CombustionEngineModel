@@ -11,7 +11,7 @@
 #include <sqlite3.h>
 #endif
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 Places parsePlaces(std::string_view json) {
     auto root=nlohmann::json::parse(json);
     if(root.contains("remark") || !root.at("elements").is_array() || root["elements"].size()>10000)
@@ -205,7 +205,7 @@ void StationStream::request(world::Geodetic origin) {
     busy=true;
     thread=std::jthread([this,tile,endpoint](std::stop_token stop) {
         try {
-            auto dir=engine_paths::cache();
+            auto dir=paths::cache();
             std::error_code ec;
             std::filesystem::create_directories(dir,ec);
             std::time_t expires=0;

@@ -21,6 +21,8 @@
 #include "audio/spatial_audio.hpp"
 #include "audio/supercharger_sound.hpp"
 
+namespace SimulatorSandbox {
+
 // Compact acoustic monopole at 1 m: p = d(mass flow)/dt / (4 pi r).
 // Average adjacent steps before differentiating: an alternating solver residual
 // cancels exactly, even when the real-time governor changes the sample rate.
@@ -727,3 +729,5 @@ private:
     double volumeRampPerSample = 1;
     bool volumePrimed = false;
 };
+
+} // namespace SimulatorSandbox

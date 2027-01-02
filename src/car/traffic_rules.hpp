@@ -1,6 +1,8 @@
 #pragma once
 #include "world/planet_world.hpp"
 
+namespace SimulatorSandbox {
+
 namespace traffic {
 struct Rules {
     int city=50,rural=90,motorway=130;
@@ -24,3 +26,5 @@ inline Rules rules(world::Geodetic site) {
     return {};
 }
 }
+
+} // namespace SimulatorSandbox

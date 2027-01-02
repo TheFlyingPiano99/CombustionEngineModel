@@ -76,12 +76,11 @@ vec4 vegetation(int species,float z) {
 #endif
 #ifndef PLANT_UNIFORMS_ONLY
 
-struct LocalLight {
-    vec4 sphere;
-    vec3 color;
-    uint source;
-};
-layout(std430,set=LIGHTING_SET,binding=9) readonly buffer LocalLights { LocalLight sources[]; };
+// Two streams at binding 9. Bounds are contiguous for compute. Color and
+// source address are only fetched by surviving fragment candidates.
+layout(std430,set=LIGHTING_SET,binding=9) readonly buffer LocalLights { uvec4 lightData[]; };
+vec4 lightBounds(uint i) { return uintBitsToFloat(lightData[i]); }
+uvec4 lightProfile(uint i) { return lightData[lighting.lightGrid.w+i]; }
 // Logarithmic view-space depth, independent of the two reversed-Z
 // projections. Both transparent surfaces and the water resolve use this.
 uint lightSlice(float z) {
@@ -259,7 +258,7 @@ float cloudNoise(vec3 p) {
 
 // Both cloud rendering and shadows trace the same wind-advected density.
 // x is transmission, y the integrated fraction of sunlit cloud colour.
-vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow) {
+vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow,float shadowRange) {
     float coverage=lighting.clouds[layer];
     if (coverage<=0.) return vec2(1,0);
     // Base and thickness in metres, optical thickness, horizontal scale.
@@ -274,10 +273,14 @@ vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow)
     // Merge adjacent midpoint pairs continuously (8 -> 4 -> 2). Weight
     // the surviving samples by the length they represent, not their count.
     float radial=.5*(start+end);
-    float medium=smoothstep(5000.,11000.,radial);
+    // A distant receiver can still sit directly under a low deck. Merge
+    // shadow samples over 625-1375 m and 1875-3250 m from the eye. Keep
+    // the middle noise octave so shadows follow the visible cloud shapes.
+    float medium=smoothstep(5000.,11000.,max(radial,shadowRange));
     float coarse=smoothstep(15000.,26000.,radial);
-    int stepCount=coarse>=1. ? 2 : medium>=1. ? 4 : 8;
-    float merge=stepCount==8 ? medium : stepCount==4 ? coarse : 0.;
+    float pairs=smoothstep(15000.,26000.,max(radial,shadowRange));
+    int stepCount=pairs>=1. ? 2 : medium>=1. ? 4 : 8;
+    float merge=stepCount==8 ? medium : stepCount==4 ? pairs : 0.;
     float stride=(end-start)/float(stepCount);
     float extinction=deck.z*min(stride/deck.y,5.2/float(stepCount))*smoothstep(0.,.08,coverage);
     // Coverage describes the projected footprint. Eight overlapping noise
@@ -309,10 +312,13 @@ vec2 cloudPath(int layer,vec3 origin,vec3 ray,float limit,bool shade,float glow)
 }
 
 float traceCloudTransmission(vec3 p) {
-    if (all(lessThanEqual(lighting.clouds.xyz,vec3(0)))) return 1.;
+    // Grazing rays cross more cloud horizontally. Let distance alone
+    // reduce them to four samples. Allow two as the light rises.
+    float limit=max(11000.,50000.*(lighting.source.z-.08));
+    float shadowRange=min(8.*length(p-lighting.lightEye.xyz)/lighting.unit,limit);
     float clear=1.;
     for(int layer=0;layer<3 && clear>.005;layer++)
-        clear*=cloudPath(layer,p/lighting.skyColor.w,lighting.source.xyz,36000.,false,0.).x;
+        clear*=cloudPath(layer,p/lighting.skyColor.w,lighting.source.xyz,36000.,false,0.,shadowRange).x;
     return clear;
 }
 
@@ -397,6 +403,15 @@ float sampleSun(int level,vec3 p,vec3 n,float softness) {
     return sum/9.;
 }
 
+bool farScenePass() {
+#ifdef SCENE_DEPTH_BANDS
+    // Reversed Z puts the far frustum below the shared depth boundary.
+    return gl_FragCoord.z<=lighting.ranges.w;
+#else
+    return false;
+#endif
+}
+
 float shadowVisibility(vec3 p,vec3 n,float softness) {
     if(lighting.sunEye.w==0.) return 1.;
     vec3 delta=p-lighting.sunEye.xyz;
@@ -424,11 +439,13 @@ vec3 directLight(vec3 p,vec3 n,float selfVisibility) {
     vec2 path=column(h,up,exp(-h/heights));
     vec3 beam=lighting.skyColor.rgb*transmission(max(path-heights,vec2(0)));
     float clear=cloudTransmission(p);
+    float intensity=smoothstep(0.,.02,up)*clear;
+    if(farScenePass()) return beam*intensity;
     float softness=max(1.-clear,.65*lighting.source.w);
     // Impostors also receive shadows beyond the last local cascade. Take
     // the darker visibility rather than applying a crown's shadow twice.
     float visibility=min(shadowVisibility(p,n,softness),mix(selfVisibility,1.,.55*softness));
-    return beam*(smoothstep(0.,.02,up)*clear*visibility);
+    return beam*(intensity*visibility);
 }
 vec3 directLight(vec3 p,vec3 n) {
     return directLight(p,n,1.);
@@ -488,7 +505,7 @@ vec3 lanternLight(int rig,vec3 p,vec3 n) {
     float attenuation=(1.-smoothstep(.45,1.,r2))/(1.+32.*r2);
     vec3 light=rigs[rig].faces[0].color.rgb*(facing/d)*attenuation;
     float strength=rigs[rig].shadowStrength;
-    if(strength<=0.) return light;
+    if(strength<=0. || farScenePass()) return light;
     // One point source, not six additive cones. Select the face after
     // applying the normal bias so even corner samples stay in bounds.
     vec3 v=ray+n*(.003*lighting.skyColor.w+1.6*d/rigs[rig].faces[0].tile.z);
@@ -496,7 +513,7 @@ vec3 lanternLight(int rig,vec3 p,vec3 n) {
     int axis=a.x>=max(a.y,a.z) ? 0 : (a.y>=a.z ? 1 : 2);
     Beam b=rigs[rig].faces[2*axis+(v[axis]<0. ? 1 : 0)];
     vec4 clip=b.viewProjection*vec4(v,1.);
-    float visible=clip.z<0. || clip.z>clip.w ? 0. : beamVisibility(b,clip.xyz/clip.w);
+    float visible=clip.w<=0. || clip.z<0. || clip.z>clip.w ? 0. : beamVisibility(b,clip.xyz/clip.w);
     return light*mix(1.,visible,strength);
 }
 
@@ -510,7 +527,7 @@ vec3 spotLight(int rig,int face,vec3 p,vec3 n) {
     float d=sqrt(d2);
     Beam b=rigs[rig].faces[face];
     vec4 clip=b.viewProjection*vec4(-toBulb+n*(.004*lighting.skyColor.w+1.6*d/b.tile.z),1.);
-    if(clip.z<0. || clip.z>clip.w) return vec3(0.);
+    if(clip.w<=0. || clip.z<0. || clip.z>clip.w) return vec3(0.);
     vec3 q=clip.xyz/clip.w;
     // Low beams have a broad horizontal fan and a softer upper cutoff.
     vec2 fan=q.xy;
@@ -518,7 +535,7 @@ vec3 spotLight(int rig,int face,vec3 p,vec3 n) {
     float cone=1.-smoothstep(.10,.94,dot(fan,fan));
     if(cone<=0.) return vec3(0.);
     float strength=rigs[rig].shadowStrength;
-    float visible=strength>0. ? mix(1.,beamVisibility(b,q),strength) : 1.;
+    float visible=strength>0. && !farScenePass() ? mix(1.,beamVisibility(b,q),strength) : 1.;
     float attenuation=(1.-smoothstep(.40,1.,r2))/(1.+10.*r2);
     return b.color.rgb*(facing/d)*cone*attenuation*visible;
 }
@@ -530,9 +547,11 @@ vec3 workshopLight(vec3 p,vec3 n,bool shadowed) {
     float cone=smoothstep(.34,.57,dot(-l,lighting.lampAxis.xyz));
     if(cone<=0. || dot(n,l)<=0.) return vec3(0.);
     float r=d/lighting.lampPosition.w;
+    float gain=toonStep(dot(n,l)/(1.+r*r));
+    if(gain<=0.) return vec3(0.);
     float strength=lighting.lampAxis.w;
-    float visible=shadowed && strength>0. ? mix(1.,lampVisibility(p,n),strength) : 1.;
-    return lighting.lampColor.rgb*toonStep(dot(n,l)/(1.+r*r))*cone*visible;
+    float visible=shadowed && strength>0. && !farScenePass() ? mix(1.,lampVisibility(p,n),strength) : 1.;
+    return lighting.lampColor.rgb*gain*cone*visible;
 }
 
 vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
@@ -545,27 +564,43 @@ vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
     vec3 sum=vec3(0.);
     // Walk only the populated part of the last block. Use a uniform loop
     // bound across fragments, including helper invocations at triangle edges.
+#ifdef FORWARD_PLUS_SUMMARY
+    // Opt-in comparison path. A common summary bit only says each slab
+    // has some light in this word. The exact intersection is still needed.
+    for(uint block=0u;block<grid.z;++block) {
+        uint xBase=maskOffset(tile.x,block);
+        uint yBase=maskOffset(grid.x+tile.y,block);
+        uint zBase=maskOffset(grid.x+grid.y+z,block);
+        uint words=masks[xBase]&masks[yBase]&masks[zBase];
+        if(words==0u) continue;
+        uint end=min(32u,(grid.w-block*1024u+31u)/32u);
+        for(uint word=0u;word<end;++word) {
+            if((words&(1u<<word))==0u) continue;
+            uint first=block*1024u+word*32u;
+#else
     for(uint first=0u;first<grid.w;first+=32u) {
         uint block=first/1024u;
         uint word=(first/32u)%32u;
         uint xBase=maskOffset(tile.x,block);
         uint yBase=maskOffset(grid.x+tile.y,block);
         uint zBase=maskOffset(grid.x+grid.y+z,block);
+#endif
         uint at=word+1u;
         uint bits=masks[xBase+at]&masks[yBase+at]&masks[zBase+at];
         if(bits==0u) continue;
         for(uint i=first;i<min(first+32u,grid.w);++i) {
             if((bits&(1u<<(i-first)))==0u) continue;
-            uint id=sources[i].source;
+            uvec4 profile=lightProfile(i);
+            uint id=profile.w;
             if(id==0xffffffffu) {
                 if(!vehiclesOnly) sum+=workshopLight(p,n,shadowed);
             } else if(id==0xfffffffeu) {
                 if(vehiclesOnly) continue;
-                vec4 s=sources[i].sphere;
+                vec4 s=lightBounds(i);
                 vec3 v=s.xyz-p;
                 float d=length(v),r=5.*d/s.w;
                 float facing=max(0.,dot(n,v)/max(d,1e-4));
-                sum+=sources[i].color*toonStep(facing/(1.+2.*r*r));
+                sum+=uintBitsToFloat(profile.xyz)*toonStep(facing/(1.+2.*r*r));
             } else {
                 int rig=int(id>>3u);
                 if(rig>=int(lighting.fleet.w)) continue;
@@ -574,11 +609,26 @@ vec3 clusteredLight(vec3 p,vec3 n,bool shadowed,bool vehiclesOnly) {
             }
         }
     }
+#ifdef FORWARD_PLUS_SUMMARY
+    }
+#endif
     return sum;
 }
 
 vec3 vehicleLight(vec3 p,vec3 n) { return clusteredLight(p,n,false,true); }
 vec3 localLight(vec3 p,vec3 n,bool shadowed) { return clusteredLight(p,n,shadowed,false); }
+// Shared receiver rules, also exercised by the offscreen comparison.
+vec3 translucentPaint(vec3 p,vec3 n,vec3 pigment) {
+    vec3 light=skyLight(p,n)+localLight(p,n,false);
+    return pigment*mix(light,vec3(1.),.55);
+}
+vec3 characterLocalLight(vec3 p,vec3 n,vec3 pigment) {
+    return pigment*localLight(p,n,true);
+}
+vec3 waterVehicleLight(vec3 p,vec3 n) {
+    return .16*vehicleLight(p,n);
+}
+
 // Reserve a positive range above terrain for uninked plants. Scaling
 // distance as well as the offset keeps ~2 m precision nearby in FP16.
 const float plantRangeBase=128.;

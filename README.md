@@ -38,7 +38,7 @@ Each driver chooses a reachable destination at least 2 km away in a straight lin
 
 Nearby traffic uses the passenger coachwork with rolling and steering wheels, spring-damped body pitch and roll, headlights and brake lights. A torque and drag model drives the four-speed gearbox and spatial exhaust sound without solving combustion or vehicle wiring. The AI billboard distance starts at 150 m and never falls below it, independently of the 500 m minimum for player vehicles. Each AI billboard uses one of 73 directional views, travelling at cruising speed while still respecting queues, junctions and lower limits.
 
-The traffic worker runs at 30 Hz and the renderer interpolates between poses. Cars share indexed 3D meshes, with one body transform and four wheel transforms per car. Within 24 m they use the detailed coachwork and individual wheel-to-road contacts. Beyond that, lighter 3D meshes retain the driver, glazing, lamps and moving wheels until the billboard transition. All active headlights, tail lamps and brake lights on traffic cars within 192 m illuminate their surroundings, even on billboards. They do not allocate shadow maps.
+The traffic worker runs at 30 Hz and the renderer interpolates between poses. Cars share indexed 3D meshes, with one body transform and four wheel transforms per car. Within 24 m they use the detailed coachwork and individual wheel-to-road contacts. Beyond that, lighter 3D meshes retain the driver, glazing, lamps and moving wheels until the billboard transition. Active headlights, tail lamps and brake lights illuminate the road for the entire draw distance of each traffic car, including its billboard. They do not allocate shadow maps.
 
 With `--debug-fps`, the `[traffic]` line reports the resident population, close and lighter 3D cars submitted for colour rendering, their triangle count, billboards, and the total size of the traffic instance upload including shadows.
 
@@ -106,16 +106,16 @@ Each tire has its own spatial audio source at the tread. Rolling speed and wheel
 
 **L** switches the 42 W headlights and 5 W red tail lamps together. **S** lights the separate 18 W stop lamps even with the headlights off; the parking brake alone does not. Selecting reverse (**Shift+Q** from neutral) lights the white 21 W reversing lamps. Each bulb has its own copper feed and return. Its brightness and projected beam follow the power heating its filament, so cranking can dim the lights. Leaving them on with the engine stopped drains the battery while in drive mode.
 
-Leaving a truck or boat does not switch off its lighting. Local shadows fade out over the last 20% of their range, then the lights continue without shadow passes. The distances below are measured from the camera; they do not change beam length or bulb brightness.
+Leaving a truck or boat keeps its powered lights on. Each source stays active as long as its vehicle or workshop is drawn. Switching to a billboard preserves the visible lamps and the light they cast on nearby surfaces. Camera distance leaves bulb brightness and beam length unchanged.
 
-| Light | Shadow cutoff | Light cutoff |
-| --- | ---: | ---: |
-| Workshop lamp | 80 m | 320 m |
-| Boat lantern | 120 m | 480 m |
-| Stock truck lamps | Mesh distance (normally 500 m) | Four times mesh distance (normally 2 km) |
-| AI car lamps | No shadow passes | 192 m |
+Local shadows fade over the last 20% of their own range. Beyond that point, the lights continue without shadow passes.
 
-Exhaust flames light the workshop up to 320 m from the camera without casting shadows. Distant vehicle billboards still show whether the lights were left on.
+| Light | Shadow cutoff |
+| --- | ---: |
+| Workshop lamp | 80 m |
+| Boat lantern | 120 m |
+| Stock truck lamps | Mesh distance (normally 500 m) |
+| AI car lamps and workshop exhaust flames | No shadow passes |
 
 **Rear winch.** While driving or sailing, press **B** or click **WINCH** to select a target (press **B** again to cancel), turn the camera with the right mouse button and click an empty ring within 20 m of the rear rollers. A truck can tow a boat and a boat can tow a truck. Click a blue ring to choose an exact fitting, or click the hull or chassis to hook the reachable fitting nearest the click. A taut line bends the hooked trunk toward the vehicle. Increasing the pull can shake the crown and shed leaves, just like a vehicle impact. Holding a steady load lets the crown settle. Other trucks have a front and rear tow point, three on each side and three under the frame when tipped over. Boats have bow and stern eyes and two cleats on each side. Both winches can also grab wooden river posts. Each vehicle can be in one vehicle-to-vehicle tow at a time. Hold **I** (reel in) or **O** (pay out), or hold the matching on-screen control; release to hold the line. Press **X** or click the **X** at the attachment or **DETACH** to stow it. Use the parking brake to hold the pulling truck, or release it to recover yourself against a tree. Attaching to another truck releases its parking brake but does not change its gear.
 
@@ -360,7 +360,7 @@ The V8 starts cold, with ignition and electrics off and the throttle slightly op
 
 The dashboard shows crankshaft RPM, manifold pressure, propeller power, fuel flow, air/fuel ratio, temperatures, and fuel reserve. Switching **INSTRUMENTS** off zeroes only the powered gauges; the tachometer and pressure and temperature gauges remain available. The tachometer has one crankshaft needle and a fixed crank-to-propeller ratio inscription. There is no cockpit gear selector or propeller clutch switch.
 
-Use **Engine**, **Console**, **Desk**, and **Radio** to move between camera positions. The engine camera orbits the geometric centre of the fitted block shell, excluding the stand and bolt-on accessories. From the engine view, you can also click the console, drafting bench, or radio in the scene. **F** cycles through camera positions, including the engineer and flow obstacle when present. Drag the engineer, flow obstacle or smoke rake anywhere in the same 16 m by 12 m area, including ahead of the propeller and behind the engine. Their centres can move 8 m fore or aft and 6 m to either side. Beyond the detailed airflow grid, they use the coarser hangar simulation. The rake keeps the same dimensions and position above the floor across engine changes. Drag empty space to orbit, scroll to zoom, and press **X** for a cutaway. **L** toggles smoke lines, **O** toggles the flow obstacle, and **J** toggles the avatar's cloth skirt when available.
+Use **Engine**, **Console**, **Desk**, and **Radio** to move between camera positions. The engine camera orbits the geometric centre of the fitted block shell, excluding the stand and bolt-on accessories. From the scene, you can also click the console, drafting bench, or radio in the scene. **F** cycles through camera positions, including the engineer and flow obstacle when present. Drag the engineer, flow obstacle or smoke rake anywhere in the same 16 m by 12 m area, including ahead of the propeller and behind the engine. Their centres can move 8 m fore or aft and 6 m to either side. Beyond the detailed airflow grid, they use the coarser hangar simulation. The rake keeps the same dimensions and position above the floor across engine changes. Drag empty space to orbit, scroll to zoom, and press **X** for a cutaway. **L** toggles smoke lines, **O** toggles the flow obstacle, and **J** toggles the avatar's cloth skirt when available.
 
 ### Fluid loss and refilling
 
@@ -765,13 +765,29 @@ See [User files and upgrades](docs/installation.md#user-files-and-upgrades) for 
 
 Use a C++23 compiler and CMake 3.20 or newer. The 3D view requires the Vulkan SDK (`glslc`) and a Vulkan driver with a queue that supports graphics, compute and presentation. CMake fetches pinned versions of GLFW 3.4, stb, RmlUi 6.1, pugixml, Boost.PFR and magic_enum. Windows uses native file dialogs. Steam Linux builds use SDL3 and the desktop portal. Other builds use portable-file-dialogs. On standalone Linux, install Zenity or KDialog for the file picker. Use the [release packaging instructions](docs/releases.md) to move the program with its resources. On Linux, install the X11 and ALSA development headers. The workshop uses dr_libs for WAV and MP3, and stb for Ogg Vorbis, images and font rasterization. Windows uses WinHTTP for live radio and the Windows SDK's WinSQLite3 for terrain caching. Other platforms require libcurl and SQLite3 development headers.
 
-```text
-cmake -S . -B build
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+**SimulatorSandbox** is the CMake project and the root namespace for the simulator. The game target is `PassingThrough` and the window title is **Passing Through**. Code that uses the shared scene includes [render/scene.hpp](src/render/scene.hpp) and names `SimulatorSandbox::Scene`. The Vulkan frontend is [SimulatorSandbox::VulkanView](src/render/vulkan_view.hpp). Types such as `SimulatorSandbox::EngineBlock` describe simulated machinery.
+
+On Windows, run these commands from the repository root in PowerShell. Use a fresh build directory when switching between earlier source revisions and the namespaced API.
+
+```powershell
+$buildDir = 'build/stable'
+cmake -S . -B "$buildDir"
+cmake --build "$buildDir" --config Release
+ctest --test-dir "$buildDir" -C Release --output-on-failure
+.\Start-Predictive.cmd
 ```
 
-The game target is `PassingThrough`. On Windows, run `Start-Predictive.cmd` or point your shortcut to `"build\Release\PassingThrough.exe"`. The launcher prefers the stable build in `build\stable\Release`. The separate `Start-Route-Preview.cmd` expects `build\route-verify\Release\PassingThrough-8.7.3.exe`. On Linux with a single-configuration build, run `"./build/PassingThrough"`.
+For a shortcut, use the absolute path to `build\stable\Release\PassingThrough.exe`. The launcher falls back to `build\Release\PassingThrough.exe`. If you choose a different build directory, launch its executable directly. Run `& ".\build\stable\Release\PassingThrough.exe" --check-install` to verify the matching resources under `build\stable\share\PassingThrough`.
+
+For the separate Windows route preview, build with testing enabled. This creates both `PassingThrough.exe` for tests and `PassingThrough-8.7.3.exe` for the preview launcher.
+
+```powershell
+cmake -S . -B build/route-verify -DBUILD_TESTING=ON -DENGINE_ROUTE_PREVIEW=ON
+cmake --build build/route-verify --config Release --target PassingThrough
+.\Start-Route-Preview.cmd
+```
+
+On Linux with a single-configuration generator, use `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, `cmake --build build`, `ctest --test-dir build --output-on-failure`, then `./build/PassingThrough`.
 
 The Vulkan workshop includes the RmlUi instrument panel. Tests cover thermodynamics, gas exchange, engine dynamics, circuit behavior, and scene data.
 

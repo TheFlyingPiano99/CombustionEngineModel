@@ -1,7 +1,7 @@
 #pragma once
 #include "world/route_contacts.hpp"
 
-namespace world::routes {
+namespace SimulatorSandbox::world::routes {
 // Distances along each outgoing rail, independent of the orientation of its source.
 struct SwitchLeg {
     size_t route;

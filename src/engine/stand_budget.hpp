@@ -2,6 +2,8 @@
 #include "engine/engine_timeline.hpp"
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 namespace cycle {
 // The stock workshop V12 uses a 40 us grid. Keep the fine grid for
 // cranking, fast RPM changes and overspeed. In the governed band use
@@ -38,3 +40,5 @@ public:
     }
 };
 }
+
+} // namespace SimulatorSandbox

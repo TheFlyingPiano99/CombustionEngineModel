@@ -3,7 +3,7 @@
 #include <vector>
 #include <cstdint>
 
-namespace clouds {
+namespace SimulatorSandbox::clouds {
 struct Source {
     Vector3 origin{},velocity{},wind{};
     Vector3 colour{.97f,.98f,1};

@@ -3,6 +3,8 @@
 #include "ui/workshop_ui.hpp"
 #include "ui/map_weather.hpp"
 
+namespace SimulatorSandbox {
+
 namespace navigation {
 using Fetch=world::TileStreamService::Fetcher;
 
@@ -51,3 +53,5 @@ private:
     bool dragging=false;
 };
 }
+
+} // namespace SimulatorSandbox

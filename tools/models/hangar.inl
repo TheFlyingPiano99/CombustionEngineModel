@@ -10,7 +10,7 @@ void hangarParts(Parts& parts) {
     auto save=[&](std::string name) { parts[name].swap(mesh); };
     auto h=hangar::hall({},2.1f);
     h.floor_m=0;
-    const auto stand=test_stand::layout(EngineSceneModel::v8);
+    const auto stand=test_stand::layout(SceneModel::v8);
     const float F = h.floor_m;
     const float hw = h.halfWidth_m;
     const Vector4 timber{0.36f, 0.25f, 0.16f, 0};
@@ -519,8 +519,8 @@ void fuelParts(Parts& parts) {
 }
 
 void standParts(Parts& parts) {
-    for(auto design:{EngineSceneModel::v8,EngineSceneModel::v12,EngineSceneModel::singleTwoStroke,
-                     EngineSceneModel::inlineSix,EngineSceneModel::inlineFour}) {
+    for(auto design:{SceneModel::v8,SceneModel::v12,SceneModel::singleTwoStroke,
+                     SceneModel::inlineSix,SceneModel::inlineFour}) {
         auto& mesh=parts["StandDeck"+std::to_string(int(design))];
         const auto stand=test_stand::layout(design);
         constexpr float deckTop=0;

@@ -1,4 +1,4 @@
-bool EngineScene::insideGarage(size_t id) const {
+bool Scene::insideGarage(size_t id) const {
     if(!hangarReady || remoteFlight() || sailingFrame || id>=fleet.size()) return false;
     auto p=truckLocal(id);
     if(!p) return false;
@@ -14,11 +14,11 @@ bool EngineScene::insideGarage(size_t id) const {
     return true;
 }
 
-bool EngineScene::canParkInside() const {
+bool Scene::canParkInside() const {
     return insideGarage(activeTruck) && std::hypot(truck.speed,truck.sway)<.1f && std::abs(truck.yaw)<.04f;
 }
 
-std::vector<EngineScene::ParkedTruck> EngineScene::parkedTrucks() const {
+std::vector<Scene::ParkedTruck> Scene::parkedTrucks() const {
     std::vector<ParkedTruck> out;
     for(size_t id=0;id<fleet.size();++id) {
         const auto& t=truckAt(id);
@@ -33,7 +33,7 @@ std::vector<EngineScene::ParkedTruck> EngineScene::parkedTrucks() const {
     return out;
 }
 
-bool EngineScene::refit(const ParkedTruck& bay,garage::Mount mount) {
+bool Scene::refit(const ParkedTruck& bay,garage::Mount mount) {
     refitError="RESELECT A PARKED TRUCK INSIDE THIS HANGAR";
     if(size_t(mount)>=garage::mountNames.size() || truck.driving || boat.aboard ||
        bay.workshop!=getWorkshopLocationIndex() || !insideGarage(bay.slot)) return false;
@@ -83,7 +83,7 @@ bool EngineScene::refit(const ParkedTruck& bay,garage::Mount mount) {
     return true;
 }
 
-bool EngineScene::placeFlatbed() {
+bool Scene::placeFlatbed() {
     if(remoteFlight() || sailingFrame || truck.driving || boat.aboard || !hangarReady) return false;
     for(float lane:{0.f,3.f,-3.f}) {
         Vector2 p{hall.aft_m-hangar::Hall::entryRun_m-4.f,lane};
@@ -114,7 +114,7 @@ bool EngineScene::placeFlatbed() {
     return false;
 }
 
-delivery::Id EngineScene::hitchCandidate() const {
+delivery::Id Scene::hitchCandidate() const {
     if(!truck.driving || !truck.hasPintle() || !truck.parking || truck.winch.connected() ||
        truck.incoming || !truck.crane.secured || std::hypot(truck.speed,truck.sway)>.1f ||
        std::abs(truck.yaw)>.04f || !truckInFrame()) return 0;
@@ -135,7 +135,7 @@ delivery::Id EngineScene::hitchCandidate() const {
     return 0;
 }
 
-bool EngineScene::toggleHitch() {
+bool Scene::toggleHitch() {
     auto id=hitchCandidate();
     hitchError="";
     if(!id) {
@@ -160,7 +160,7 @@ bool EngineScene::toggleHitch() {
     return true;
 }
 
-void EngineScene::trailerContact(Flatbed& b) {
+void Scene::trailerContact(Flatbed& b) {
     auto& p=b.centre;
     auto hit=planar_contact::deepest(barriers,{0,1.5f,1},{p.x,p.y},
         {std::cos(b.heading),std::sin(b.heading)},p.z-.46f,p.z+.4f);
@@ -170,7 +170,7 @@ void EngineScene::trailerContact(Flatbed& b) {
     p.y+=hit.normal.y*hit.depth;
 }
 
-void EngineScene::stepTrailers(float dt) {
+void Scene::stepTrailers(float dt) {
     if(remoteFlight() || sailingFrame) return;
     for(auto& [id,b]:trailers) if(!b.tractor) {
         auto p=b.centre;
@@ -184,7 +184,7 @@ void EngineScene::stepTrailers(float dt) {
     }
 }
 
-bool EngineScene::toggleCrane() {
+bool Scene::toggleCrane() {
     auto& c=truck.crane;
     if(!truck.driving || !truck.hasCrane() || !truck.parking || truck.incoming ||
        truck.winch.connected() || std::hypot(truck.speed,truck.sway)>.10f || std::abs(truck.yaw)>.04f) return false;
@@ -199,7 +199,7 @@ bool EngineScene::toggleCrane() {
     return true;
 }
 
-std::optional<Winch::Anchor> EngineScene::craneTarget() const {
+std::optional<Winch::Anchor> Scene::craneTarget() const {
     auto& c=truck.crane;
     if(!c.operating || c.broken || c.attached()) return {};
     std::optional<Hook> choice;
@@ -213,7 +213,7 @@ std::optional<Winch::Anchor> EngineScene::craneTarget() const {
     return choice;
 }
 
-bool EngineScene::toggleHook(std::optional<Hook> shown) {
+bool Scene::toggleHook(std::optional<Hook> shown) {
     auto& c=truck.crane;
     if(!c.operating || !truck.driving || c.broken) return false;
     if(c.attached()) {

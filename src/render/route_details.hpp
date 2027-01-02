@@ -3,6 +3,8 @@
 #include "render/fbx_model.hpp"
 #include "render/route_steel.hpp"
 
+namespace SimulatorSandbox {
+
 namespace route_draw {
 // The route renderer uses compact prisms. Read each box from its FBX
 // rest shape once, then seat the timber in four sections on the pavement.
@@ -160,3 +162,5 @@ std::optional<Details> trackDetails(const Drawing<Vertex>& drawing,const Resolut
     return out;
 }
 }
+
+} // namespace SimulatorSandbox

@@ -4,6 +4,8 @@
 #include "gas/fuel_composition.hpp"
 #include "common/constants.hpp"
 
+namespace SimulatorSandbox {
+
 template<class T>
 class GasConnection;
 
@@ -197,10 +199,16 @@ private:
     T fixedVolume_m3 = T(0);
 };
 
+} // namespace SimulatorSandbox
+
 #include "gas/gas_connection.hpp"
+
+namespace SimulatorSandbox {
 
 template<class T>
 GasConnection<T> PipeComponent<T>::connectGas(PipeComponent& other, T openingArea_m2,
                                               T dischargeCoefficient) {
     return GasConnection<T>(*this, other, openingArea_m2, dischargeCoefficient);
 }
+
+} // namespace SimulatorSandbox

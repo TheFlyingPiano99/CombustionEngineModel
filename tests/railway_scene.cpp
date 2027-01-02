@@ -6,6 +6,8 @@
 #include <iostream>
 #include <fstream>
 
+using namespace SimulatorSandbox;
+
 namespace {
 void require(bool ok,const char* why) {
     if(!ok) throw std::runtime_error(why);
@@ -15,7 +17,7 @@ void capture(const char* label,const trains::Simulation::Visual& frame) {
     auto root=std::getenv("ENGINE_RAILWAY_CAPTURE");
     if(!root) return;
     std::ofstream out(std::filesystem::path(root)/(std::string(label)+".bin"),std::ios::binary);
-    out.write(reinterpret_cast<const char*>(frame.vertices.data()),frame.vertices.size()*sizeof(EngineSceneVertex));
+    out.write(reinterpret_cast<const char*>(frame.vertices.data()),frame.vertices.size()*sizeof(SceneVertex));
     require(bool(out),"railway snapshot write");
 }
 void plumes() {
@@ -120,6 +122,13 @@ void liveService() {
         input.utc+=.1;
         auto result=sim.advance(input,12,1./120);
         require(sim.error.empty(),sim.error.c_str());
+        if(sim.train) {
+            const auto& stops=result->atlas.stations;
+            require(stops && stops->size()==3 && stops->at(1).name==sim.train->service.stops[1].name,
+                    "live platforms duplicated on atlas");
+            const auto marker=sim.train->path.at(sim.train->markers.front()).position;
+            require(std::abs(stops->front().position.x-marker.x)<.001,"atlas moved an occupied berth");
+        } else require(!result->atlas.train && !result->atlas.stations,"unresolved service pinned");
         return result->message;
     };
     auto west=parsePlaces(R"({"elements":[
@@ -225,11 +234,23 @@ void throws() {
     sim.advance(input,1,1./120);
     auto normal=sim.draw(input);
     require(!sim.train && normal->levers.size()==1,"isolated turnout");
+    std::vector<std::byte> mapped(Upload::capacity);
+    input.upload=std::make_shared<Upload>(mapped);
+    auto parked=sim.draw(input);
+    require(parked && parked->slice && parked->slice->scenery && !parked->slice->count &&
+            parked->slice->scenery->count==normal->vertices.size(),"seated turnout missing from resident mesh");
+    auto written=input.upload->bytes.load();
+    auto reused=sim.draw(input);
+    require(reused && reused->slice->scenery==parked->slice->scenery &&
+            input.upload->bytes==written && reused->levers.size()==1,"stationary turnout reuploaded");
+    reused.reset();
     input.pickedLever=normal->levers.front().first;
     ++input.throwNumber;
     sim.advance(input,1,1./120);
     sim.advance(input,48,1./120);
     auto midway=sim.draw(input);
+    require(midway && midway->slice && midway->slice->count && !midway->slice->scenery,
+            "moving switch remained in stationary range");
     auto& state=sim.switches.at(0);
     require(std::abs(state.fraction-.5)<.001 &&
             length(midway->levers[0].second-normal->levers[0].second)>.3,"linkage");
@@ -240,6 +261,11 @@ void throws() {
     state.failed=false;
     sim.advance(input,60,1./120);
     require(state.fraction==1,"failed to seat");
+    auto reverse=sim.draw(input);
+    require(reverse && reverse->slice && reverse->slice->scenery && !reverse->slice->count &&
+            reverse->slice->scenery!=parked->slice->scenery &&
+            length(reverse->levers.front().second-parked->levers.front().second)>.6,
+            "reverse switch reused the normal mesh");
     state.request(true,7);
     ++input.throwNumber;
     require(sim.advance(input,1,1./120)->message=="Points locked by train" && state.confirmed(7,true),
@@ -506,9 +532,17 @@ void play() {
     input.revision=1;
     input.close=500;
     input.lights=true;
-    input.gates.push_back({74,200,0,7,0,false,false,1});
-    sim.advance(input,12,1./120);
+    input.gates.push_back({74,200,0,7,9,false,false,1});
+    auto start=sim.advance(input,12,1./120);
     require(bool(sim.train),"spawn");
+    require(sim.offRoute.contains(74) && !sim.gates.contains(74),"unrelated layer projected onto railway");
+    input.gates.front().layer=0;
+    Simulation::Safety check;
+    sim.protect(input,check,0);
+    require(!sim.offRoute.contains(74) && sim.gates.contains(74),"cached miss hid a changed crossing");
+    require(start->atlas.train && start->atlas.train->service==sim.train->service.id &&
+            start->atlas.stations && start->atlas.stations->size()==3 &&
+            start->atlas.stations->front().name==sim.train->service.stops.front().name,"atlas service and stations");
     auto& engine=*sim.train;
     auto testExhaust=[&] {sim.exhaust(input,Train::Detail::near,1./60);};
     engine.boiler.safety=true;
@@ -618,6 +652,8 @@ void play() {
     require(first && first->slice && second && third && !sim.draw(input),"overwriting active slot");
     input.loads={2,{{73,wagonId(1,4)}}};
     auto transferred=sim.advance(input,1,1./120);
+    require(transferred->atlas.train && transferred->atlas.stations==start->atlas.stations,
+            "map publication blocked by occupied upload slots");
     require(transferred->accepted==2 && transferred->decks.size()==2 && engine.bodies[3].payload==delivery::Body::mass &&
             !engine.bodies[4].payload,"transfer blocked by renderer");
     auto fixed=sim.scenery.mesh;
@@ -626,12 +662,12 @@ void play() {
     require(first->slice->scenery && first->slice->scenery==second->slice->scenery &&
             second->slice->scenery==third->slice->scenery &&
             first->slice->scenery->offset>=3*Upload::stride,"station lease not shared");
-    auto slotBytes=first->slice->count*sizeof(EngineSceneVertex);
+    auto slotBytes=first->slice->count*sizeof(SceneVertex);
     auto previous=input.upload->bytes.load(),saved=input.upload->reused.load();
     auto offset=first->slice->offset;
     first.reset();
     require(sim.draw(input)->slice->offset==offset && input.upload->dropped==1,"slot retirement");
-    size_t fixedBytes=fixed->size()*sizeof(EngineSceneVertex);
+    size_t fixedBytes=fixed->size()*sizeof(SceneVertex);
     require(input.upload->bytes-previous==slotBytes && input.upload->reused-saved==fixedBytes,
             "unchanged platform reuploaded");
     input.lights=false;
@@ -644,6 +680,25 @@ void play() {
     require(!input.upload->put({},replacement),"wrote over a leased station");
     relit.reset();
     require(bool(input.upload->put({},replacement)),"station range did not retire");
+    third.reset();
+    {
+        auto distant=input;
+        distant.eye=engine.path.at(engine.centre).position+Vec{0,0,300};
+        distant.close=100;
+        auto initial=sim.draw(distant);
+        require(initial && initial->slice && initial->detail==Train::Detail::far,"billboard upload missing");
+        auto sent=input.upload->bytes.load();
+        distant.utc+=1./120;
+        auto same=sim.draw(distant);
+        require(same && same->slice==initial->slice && input.upload->bytes==sent &&
+                same->cards.size()==initial->cards.size(),"unchanged distant pose retransferred");
+        ++distant.revision;
+        auto changed=sim.draw(distant);
+        require(changed && changed->slice && changed->slice!=same->slice,"obsolete train slice reused");
+        distant.utc+=.1;
+        auto aged=sim.draw(distant);
+        require(aged && aged->slice && aged->slice!=changed->slice,"distant plume and clock did not refresh");
+    }
     auto bytes=input.upload->bytes.load();
     input.eye={5000,0,0};
     input.network.reset();
@@ -659,7 +714,11 @@ void play() {
     auto steps=t.bodySteps;
     for(int i=1;i<=200;++i) {
         input.utc=i;
-        sim.advance(input,120,1./120);
+        auto state=sim.advance(input,120,1./120);
+        const auto& pin=state->atlas.train;
+        require(pin && pin->service==t.service.id && state->atlas.stations->size()==3 &&
+                std::abs(pin->position.x-t.pose(t.driver).position.x)<.001,"hidden locomotive pin");
+        if(i==200) require(Vector3Distance(pin->position,start->atlas.train->position)>10,"stationary train pin");
     }
     auto hidden=sim.draw(input);
     require(hidden && hidden->vertices.empty() && !hidden->slice && t.bodySteps==steps &&

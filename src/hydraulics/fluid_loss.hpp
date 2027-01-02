@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cmath>
 
+namespace SimulatorSandbox {
+
 // Running inventory, never written back into the engine design. Integrate in double:
 // a single gas-solver step can discharge much less than one float ULP of a full tank.
 struct FluidInventory {
@@ -40,3 +42,5 @@ struct FluidInventory {
         liquid_kg_s = airborne_kg_s = 0;
     }
 };
+
+} // namespace SimulatorSandbox

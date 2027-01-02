@@ -501,7 +501,7 @@ vec3 cloudLayer(vec3 background,vec3 ray,float limit,int layer) {
     vec3 origin=vec3(blend.eyeX,blend.eyeY,blend.eyeZ);
     vec3 sun=normalize(lighting.skyDirection.xyz);
     float glow=pow(max(0.,dot(ray,sun)),12.);
-    vec2 path=cloudPath(layer,origin,ray,limit,true,glow);
+    vec2 path=cloudPath(layer,origin,ray,limit,true,glow,0.);
     if (path.x>=1.) return background;
     float day=smoothstep(-.16,.16,sun.z);
     float sunset=1.-smoothstep(.0,.32,abs(sun.z));
@@ -768,7 +768,7 @@ void main() {
         float footprint=pixelAngle*(z/along)/max(.08,abs(ray.z));
         background=waterLight(pWorld,ray,n,floor(packed/64.)/31.,hit,mod(packed,64.)/63.,footprint);
         if(lighting.fleet.w>0.) {
-            background+=.16*vehicleLight(pWorld,n);
+            background+=waterVehicleLight(pWorld,n);
         }
     } else {
         vec2 slope;
@@ -780,7 +780,7 @@ void main() {
         }
     }
     if (depth>0. && lighting.skyDirection.w>0.) {
-        // Decode engine_scene.frag's distance tag. Character pixels have
+        // Decode scene.frag's distance tag. Character pixels have
         // unit alpha and are confined to the immediate workshop.
         float tag=abs(surface.a);
         bool terrain=tag>1.;

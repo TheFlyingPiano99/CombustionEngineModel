@@ -2,6 +2,8 @@
 #include "world/planet_world.hpp"
 #include <charconv>
 
+namespace SimulatorSandbox {
+
 namespace world::aviation {
 
 // Each character occupies six bits in the terrain shader. Never invent
@@ -148,3 +150,5 @@ public:
     }
 };
 } // namespace world::aviation
+
+} // namespace SimulatorSandbox

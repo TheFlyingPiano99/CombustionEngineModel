@@ -20,7 +20,7 @@ namespace {
 constexpr Vector4 endWood{0,0,0,-4.125f};
 struct TreeAsset {
     Mesh mesh;
-    std::vector<EngineScene::Leaf> leaves;
+    std::vector<Scene::Leaf> leaves;
 };
 const TreeAsset& treeAsset(int id) {
     static const auto assets=[] {
@@ -45,6 +45,6 @@ const TreeAsset& treeAsset(int id) {
 }
 } // namespace
 
-std::span<const EngineScene::Leaf> EngineScene::leafLayout(int asset) {
+std::span<const Scene::Leaf> Scene::leafLayout(int asset) {
     return treeAsset(asset).leaves;
 }

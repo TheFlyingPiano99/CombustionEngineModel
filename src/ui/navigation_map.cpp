@@ -9,6 +9,8 @@
 #include <iterator>
 #include <utility>
 
+namespace SimulatorSandbox {
+
 namespace navigation {
 namespace {
 using namespace world::chart;
@@ -24,7 +26,7 @@ Color blend(Color a,Color b,float t) {
 using workshop_ui::Typeface;
 struct Fonts {
     static std::vector<unsigned char> load(){
-        std::ifstream in(engine_paths::resources() / "assets/map/NotoSans-SemiBold.ttf",std::ios::binary);
+        std::ifstream in(paths::resources() / "assets/map/NotoSans-SemiBold.ttf",std::ios::binary);
         return {std::istreambuf_iterator<char>(in),{}};
     }
     std::vector<unsigned char> file=load();
@@ -43,7 +45,7 @@ struct Region {
     Feature label;
 };
 std::vector<Region> loadRegions() {
-    std::ifstream input(engine_paths::resources() / "assets/map/regions.txt");
+    std::ifstream input(paths::resources() / "assets/map/regions.txt");
     std::vector<Region> result;
     world::Geodetic location;
     std::string name;
@@ -548,3 +550,5 @@ void Map::draw(workshop_ui::Canvas& canvas,float w,float h,world::Geodetic posit
     weather.drawPanel(w,reading);
 }
 } // namespace navigation
+
+} // namespace SimulatorSandbox

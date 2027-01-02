@@ -3,6 +3,8 @@
 #include "car/winch.hpp"
 #include "mechanics/vehicle_mass.hpp"
 
+namespace SimulatorSandbox {
+
 // The recovery winch owns the translated wire integrator. Here the end
 // remains connected to a block even with the throat latch open.
 struct Crane {
@@ -180,3 +182,5 @@ struct Crane {
         }
     }
 };
+
+} // namespace SimulatorSandbox

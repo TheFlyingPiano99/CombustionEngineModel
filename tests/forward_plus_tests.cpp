@@ -1,4 +1,5 @@
 // Run the actual Forward+ culler without creating a window or a swapchain.
+#include "render/pipeline/packing.hpp"
 #include "render/forward_plus.hpp"
 #include <vulkan/vulkan.hpp>
 #include <array>
@@ -6,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+
+using namespace SimulatorSandbox;
 
 namespace {
 using namespace forward_plus;
@@ -55,7 +58,7 @@ void checkMasks(const View& view,const std::vector<Light>& lights,const uint32_t
     }
 }
 
-void run(vk::PhysicalDevice adapter,uint32_t family,const char* path) {
+void run(vk::PhysicalDevice adapter,uint32_t family,const char* path,uint32_t count) {
     const float priority=1;
     const vk::DeviceQueueCreateInfo queueInfo({},family,1,&priority);
     auto device=adapter.createDeviceUnique(vk::DeviceCreateInfo({},1,&queueInfo));
@@ -81,18 +84,23 @@ void run(vk::PhysicalDevice adapter,uint32_t family,const char* path) {
     };
     // Thousands of coincident bulbs exceed a typical fixed list. Include
     // a partial block, a near-plane crossing, behind-camera and distant lights.
-    constexpr uint32_t width=1919,height=1079,count=4503;
+    constexpr uint32_t width=1919,height=1079;
     const View view{Grid(width,height,count),{100,-60,18,16},{0,-1,0,1.1f},{0,0,-1,.62f},
                     {1,0,0,128},{1.f/width,1.f/height},3.f,0};
     std::vector<Light> lights(count);
     for(uint32_t i=0;i<count;++i) {
         constexpr Vector4 cases[]={{164,-60,18,5},{98,-60,18,6},{-10,32,12,8},{290,-202,74,14},
                                    {290,125,-85,8},{47000,-60,18,3},{146,500,40,1},{109,-60,18,76}};
-        lights[i].sphere=cases[i<3072 ? 0 : i%std::size(cases)];
+        lights[i].sphere=cases[i>=8 && i<3080 ? 0 : (i+1)%std::size(cases)];
     }
     const auto uniform=makeBuffer(sizeof(view),vk::BufferUsageFlagBits::eUniformBuffer,&view);
-    const auto sources=makeBuffer(lights.size()*sizeof(Light),vk::BufferUsageFlagBits::eStorageBuffer,lights.data());
-    const auto masks=makeBuffer(view.grid.bytes(),vk::BufferUsageFlagBits::eStorageBuffer);
+    // Keep descriptors valid even when no work is submitted. The sentinel
+    // must survive the empty frame and match the last partial block's end.
+    std::vector<Word4> packed;
+    pack(packed,lights);
+    const auto sources=makeBuffer(std::max<size_t>(1,lights.size())*sizeof(Light),
+                                  vk::BufferUsageFlagBits::eStorageBuffer,count ? packed.data() : nullptr);
+    const auto masks=makeBuffer(view.grid.bytes()+4,vk::BufferUsageFlagBits::eStorageBuffer);
     constexpr auto storage=vk::DescriptorType::eStorageBuffer,ubo=vk::DescriptorType::eUniformBuffer;
     constexpr auto compute=vk::ShaderStageFlagBits::eCompute;
     const std::array bindings{vk::DescriptorSetLayoutBinding(0,ubo,1,compute),
@@ -119,13 +127,14 @@ void run(vk::PhysicalDevice adapter,uint32_t family,const char* path) {
     cmd.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*pipeline);
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,*pipelineLayout,0,set,{});
-    cmd.dispatch(view.grid.slabs(),view.grid.blocks,1);
+    if(count) cmd.dispatch(view.grid.slabs(),view.grid.blocks,1);
     const vk::MemoryBarrier ready(vk::AccessFlagBits::eShaderWrite,vk::AccessFlagBits::eHostRead);
     cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,vk::PipelineStageFlagBits::eHost,{},ready,{},{});
     cmd.end();
     queue.submit(vk::SubmitInfo(0,nullptr,nullptr,1,&cmd));
     queue.waitIdle();
-    const auto* result=static_cast<const uint32_t*>(device->mapMemory(*masks.memory,0,view.grid.bytes()));
+    const auto* result=static_cast<const uint32_t*>(device->mapMemory(*masks.memory,0,view.grid.bytes()+4));
+    if(result[view.grid.bytes()/4]!=0xffffffffu) throw std::runtime_error("Mask overrun");
     checkMasks(view,lights,result);
     device->unmapMemory(*masks.memory);
     std::cout<<adapter.getProperties().deviceName.data()<<": "<<count<<" lights, "<<view.grid.slabs()
@@ -140,7 +149,8 @@ int main(int argc,char** argv) try {
     for(auto adapter:instance->enumeratePhysicalDevices()) {
         auto families=adapter.getQueueFamilyProperties();
         for(uint32_t i=0;i<families.size();++i) if(families[i].queueFlags&vk::QueueFlagBits::eCompute) {
-            run(adapter,i,argv[1]);
+            for(uint32_t count:{0,1,31,32,33,1023,1024,1025,4503,16384})
+                run(adapter,i,argv[1],count);
             tested=true;
             break;
         }

@@ -4,6 +4,8 @@
 #include "delivery/physics.hpp"
 #include <optional>
 
+namespace SimulatorSandbox {
+
 struct Flatbed {
     using Vec3=rig::Vec3;
     static constexpr float mass=510;
@@ -126,3 +128,5 @@ struct Flatbed {
         return reaction;
     }
 };
+
+} // namespace SimulatorSandbox

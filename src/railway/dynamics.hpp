@@ -2,7 +2,7 @@
 #include "railway/service.hpp"
 #include <deque>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 struct Spring {
     double x=0,v=0;
     void follow(double target,double dt,double frequency=10,double damping=.72) {

@@ -8,6 +8,8 @@ For [Steam publication](steam.md), use the separate `steam-*` artifacts from the
 
 ## Native builds
 
+CMake generates the `SimulatorSandbox` project. Build its `PassingThrough` target. Package scripts use that target for executable names and the shared resource directory. Windows product metadata and the macOS bundle display **Passing Through**.
+
 Use a fresh build directory per platform and architecture. Use CMake 3.28 or newer for packaging, a C++23 toolchain with `std::format`, `std::jthread` and `std::ios::noreplace`, and GitHub access for the pinned dependencies. Use current graphics drivers for interactive testing. The [workflow](../.github/workflows/packages.yml) gives the build package names for each runner.
 
 | Host | Build prerequisites | Outputs under `build/release/packages` |

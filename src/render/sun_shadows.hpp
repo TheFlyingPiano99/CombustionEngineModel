@@ -3,18 +3,16 @@
 #include <cmath>
 #include <cstdint>
 #include "common/geometry.hpp"
-#include "workshop/test_stand.hpp"
 
-namespace sun_shadow {
+namespace SimulatorSandbox::sun_shadow {
     // The local lights retain the original square. All cascades together
     // add one strip (8 MiB at D32), independent of the streamed world.
     constexpr uint32_t atlasWidth = 2048;
     constexpr uint32_t atlasHeight = atlasWidth + 1024;
-    constexpr float casterPadding = 240 * test_stand::unitsPerMeter;
 
     struct Level {
         uint32_t x, side;
-        float radius;
+        float radius,casterPadding;
 
         float halfDepth() const { return radius + casterPadding; }
 
@@ -41,9 +39,14 @@ namespace sun_shadow {
         }
     };
 
-    constexpr std::array levels{
-        Level{0,    1024,  24 * test_stand::unitsPerMeter},
-        Level{1024,  640, 120 * test_stand::unitsPerMeter},
-        Level{1664,  384, 600 * test_stand::unitsPerMeter}
-    };
+    constexpr auto levels(float unit,bool highFrameRate=false) {
+        return std::array{
+            Level{0,    1024,  24*unit,240*unit},
+            Level{1024,  640, 120*unit,240*unit},
+            // Keep the 24 m and 120 m maps intact. At the higher frame
+            // target, fade the coarsest map over 192–240 m instead of
+            // 480–600 m. Preserve off-screen caster padding at low sun.
+            Level{1664,  384, (highFrameRate?240:600)*unit,240*unit}
+        };
+    }
 }

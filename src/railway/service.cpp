@@ -2,7 +2,7 @@
 #include <pugixml.hpp>
 #include <charconv>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 namespace {
 template<class T> T number(pugi::xml_attribute value,T fallback) {
     if(!value) return fallback;

@@ -2,11 +2,11 @@
 #include "editor/engine_editor.hpp"
 #include "render/xray_colors.hpp"
 
-namespace engine_schematic {
+namespace SimulatorSandbox::engine_schematic {
     using Group = view_settings::XRayGroup;
     using engine_editor::PartKind;
     using engine_editor::PartRef;
-    using Scene = EngineSceneState<float>;
+    using Scene = SceneState<float>;
 
     enum class Signal { none, gas, liquidFirst, liquidLast, wire, fuelMechanical, fuelBoost, fuelDelivery, governorFeed, pitchRam };
     struct Node {

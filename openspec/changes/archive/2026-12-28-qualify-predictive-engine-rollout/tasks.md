@@ -27,7 +27,7 @@ The [final installed smoke test](../../../../docs/engines/predictive-installatio
 
 The 2026-12-28 Release candidate `EA90CD5F1960AAA0FA2601DED075051019943F289CDB15D686E931A584CBCBA6` passed all 11 CTest cases, the separate driving checks and the hidden Vulkan installation test. The report retains the original acceleration timing miss and the limitation of the synthetic cold V8 coast test.
 
-The [installation report](../../../../docs/engines/predictive-installations.md) records the current coverage. The [assembly tests](../../../../tests/engine_replay_tests.cpp) and [boat tests](../../../../tests/boat_tests.cpp) check component behavior independently of rendering. [Scene checks](../../../../tests/engine_scene_tests.cpp) cover workshop transfers, garage selection and a second launch. The [host script](../../../../tests/Test-LiveRoad.ps1) checks a hidden Vulkan installation. None of these tests establishes the protected performance results.
+The [installation report](../../../../docs/engines/predictive-installations.md) records the current coverage. The [assembly tests](../../../../tests/engine_replay_tests.cpp) and [boat tests](../../../../tests/boat_tests.cpp) check component behavior independently of rendering. [Scene checks](../../../../tests/scene_tests.cpp) cover workshop transfers, garage selection and a second launch. The [host script](../../../../tests/Test-LiveRoad.ps1) checks a hidden Vulkan installation. None of these tests establishes the protected performance results.
 
 ## Evidence carried forward from 10.3
 

@@ -1,4 +1,4 @@
-Vector3 EngineScene::truckPosition() const {
+Vector3 Scene::truckPosition() const {
     return meters(truck.x,truck.y,truck.body.z);
 }
 
@@ -49,11 +49,11 @@ bool routeAt(const world::MapTile& tile,Vector2 p,float clearance,bool* onRoute,
 }
 
 
-Car::Ground EngineScene::truckSurface(float x,float y) const {
+Car::Ground Scene::truckSurface(float x,float y) const {
     return truckSurface(x,y,truck.body.z);
 }
 
-Car::Ground EngineScene::truckSurface(float x,float y,float chassisZ) const {
+Car::Ground Scene::truckSurface(float x,float y,float chassisZ) const {
     using Ground=Car::Ground;
     const bool local=hangarReady && !remoteFlight() && !sailingFrame;
     if(local && hall.inside(x,y)) return {.height=hall.floor_m,.paved=true};
@@ -117,14 +117,14 @@ Matrix truckAttitude(const Car& t) {
 
 }
 
-Car::WaterEnvironment EngineScene::truckWater() {
+Car::WaterEnvironment Scene::truckWater() {
     return {boat.water,boatDatumX(),
         [this](float x,float y){return mappedCoverage(x,y).value_or(0.f);},
         [this](float x,float y){return terrainHeightAt(meters(x,y,0))/unitsPerMeter;},
         [this](float x,float y){return currentAt(x,y);}};
 }
 
-void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
+void Scene::advanceTruck(float seconds,Car::Controls keys) {
     if(!truck.driving || !truckInFrame() || !vehicleGroundReady(activeTruck)) return;
     if(crates.empty()) return advanceTraffic(seconds,observer,true,keys);
     for(float left=std::min(seconds,.065f);left>0;) {
@@ -137,7 +137,7 @@ void EngineScene::advanceTruck(float seconds,Car::Controls keys) {
     }
 }
 
-void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
+void Scene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     auto& t=truckAt(id);
     const auto surface=[&](float x,float y){return truckSurface(x,y,t.body.z);};
     if(!t.driving && id) {
@@ -217,18 +217,11 @@ void EngineScene::stepTruck(size_t id,float seconds,Car::Controls keys) {
     if(id==activeTruck && t.time>before) advanceTruckExhaust(t.time-before);
 }
 
-void EngineScene::rememberParkedTruck(size_t id) {
+void Scene::rememberParkedTruck(size_t id) {
     auto& t=truckAt(id);
     t.parkedClearance=t.body.z-truckSurface(t.x,t.y,t.body.z).height;
     if(id) fleet[id].site=locationAt(meters(t.x,t.y,t.body.z));
     fleet[id].mesh.clear();
-}
-
-Matrix EngineScene::ShadowBeam::shadowMatrix(bool relative) const {
-    const Vector3 origin=relative ? Vector3{} : position;
-    const auto view=MatrixLookAt(origin,Vector3Add(origin,axis),up);
-    const auto projection=MatrixPerspective(2*halfAngle,1.,near_m*unitsPerMeter,reach);
-    return MatrixMultiply(view,projection);
 }
 
 #include "render/winch_drum.inl"
@@ -240,10 +233,11 @@ static Vector3 lensTint(Car::Lamp kind) {
     return {1,.023f,.009f};
 }
 
-static EngineScene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<const Car::Bulb> bulbs,
+static Scene::VehicleLights carLights(Vector3 center,Matrix attitude,std::span<const Car::Bulb> bulbs,
                                             float shadowStrength) {
-    EngineScene::VehicleLights rig{center};
-    for(const auto& bulb:bulbs) {
+    Scene::VehicleLights rig{center};
+    for(uint32_t mount=0;mount<bulbs.size();++mount) {
+        const auto& bulb=bulbs[mount];
         if(bulb.light<.003f) continue;
         const bool front=bulb.kind==Car::Lamp::head;
         const bool reverse=bulb.kind==Car::Lamp::reverse;
@@ -254,19 +248,19 @@ static EngineScene::VehicleLights carLights(Vector3 center,Matrix attitude,std::
         const auto origin=Vector3Add(lens,Vector3Scale(outward,.025f));
         const float intensity=front?6.f:reverse?2.45f:tail?.38f:1.75f;
         const float reach=(front?48.f:reverse?12.f:tail?4.f:7.f)*unitsPerMeter;
-        rig.radius=std::max(rig.radius,reach+Vector3Length(origin)*unitsPerMeter);
-        rig.faces[rig.count++]={
-            Vector3Add(rig.center,Vector3Scale(Vector3Transform(origin,attitude),unitsPerMeter)),
-            Vector3Transform(axis,attitude),Vector3Transform({0,0,1},attitude),
-            Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
-            (front?29.f:reverse?50.f:65.f)*DEG2RAD,front,{}};
+        rig.addBeam(attitude,Vector3Scale(origin,unitsPerMeter),axis,
+                    Vector3Scale(lensTint(bulb.kind),intensity*bulb.light),reach,
+                    (front?29.f:reverse?50.f:65.f)*DEG2RAD,front);
+        rig.faces[rig.count-1].mount=mount;
     }
     rig.shadowStrength=shadowStrength;
     return rig;
 }
 
-void EngineScene::collectTruckLights(const Car& t,float shadowStrength) {
-    lighting.addVehicle(carLights(meters(t.x,t.y,t.body.z),truckAttitude(t),t.bulbs,shadowStrength));
+void Scene::collectTruckLights(const Car& t,float shadowStrength,size_t id) {
+    auto rig=carLights(meters(t.x,t.y,t.body.z),truckAttitude(t),t.bulbs,shadowStrength);
+    rig.id=uint64_t(id)*2+2;
+    lighting.addVehicle(rig);
 }
 
 
@@ -328,12 +322,12 @@ void vehicleControls(Mesh& mesh,const Car& t,const fbx::Model& model) {
     }
 }
 }
-void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) {
+void Scene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) {
     const auto& b=t.body;
     using namespace vehicle_parts;
     const auto& model=fbx::asset(names[size_t(t.livery.model)]);
     const auto iron=model.require("Axle").front().material;
-    const auto applyPaint=[&](EngineSceneVertex& v) {
+    const auto applyPaint=[&](SceneVertex& v) {
         const auto& stock=t.spec();
         int slot=-1;
         if((v.part&bodyPaint) && t.livery.body!=stock.body) slot=t.livery.body;
@@ -532,7 +526,7 @@ void EngineScene::buildTruck(Mesh& mesh,const Car& t,Mesh& panes,bool portrait) 
     }
 }
 
-void EngineScene::advanceTruckExhaust(float dt) {
+void Scene::advanceTruckExhaust(float dt) {
     // Keep released smoke in world metres. Only the rim and fresh jet
     // follow the suspension and steering, never the whole trail.
     const auto pose=truckAttitude(truck);

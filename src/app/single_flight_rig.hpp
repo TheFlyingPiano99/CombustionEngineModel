@@ -13,10 +13,12 @@
 #include <set>
 #include <thread>
 
+namespace SimulatorSandbox {
+
 namespace flight_rig {
 // Load a fixed patch before starting either clock. Record the input bytes
 // used by this run so separate replays can reject a changed cache.
-inline void localWorld(VulkanEngineView& view, auto decodeMap) {
+inline void localWorld(VulkanView& view, auto decodeMap) {
     world::TerrainCache cache;
     world::MapWindow surface{}, detail{};
     const auto origin = world::tileFor(view.terrainOrigin(),world::TerrainCache::zoom);
@@ -31,7 +33,7 @@ inline void localWorld(VulkanEngineView& view, auto decodeMap) {
         const auto bytes=cache.read(k);
         if (bytes.empty()) continue;
         if (k.zoom==origin.zoom) {
-            auto tile=VulkanEngineView::decodeElevationTile(k,bytes);
+            auto tile=VulkanView::decodeElevationTile(k,bytes);
             if (!tile.valid()) throw std::runtime_error("Invalid cached elevation");
             view.setElevationTile(std::make_shared<const world::TerrainTile>(std::move(tile)));
             ++elevations;
@@ -54,12 +56,12 @@ inline int single(const std::filesystem::path& dir, bool longRun, auto decodeMap
     using Motor=cycle::TimedShaft<float>;
     const auto d=engine_document::load<float>(dir/"v12.xml");
     auto cold=d.assemble(d.design);
-    auto scene=cold.getEngineSceneState(d.exhaustPipes,d.tailpipes,false);
+    auto scene=cold.getSceneState(d.exhaustPipes,d.tailpipes,false);
     scene.model=d.model;
     GUI gui;
-    VulkanEngineView view({}, {},dir/"canal-launch.xml",true,false,false);
+    VulkanView view({}, {},dir/"canal-launch.xml",true,false,false);
     localWorld(view,decodeMap);
-    EngineDashboardData dash;
+    DashboardData dash;
     dash.ranges=d.ranges;
     dash.viewSettings=view.getSettings();
     dash.viewRanges=view.getRanges();
@@ -281,3 +283,4 @@ inline int single(const std::filesystem::path& dir, bool longRun, auto decodeMap
 }
 }
 
+} // namespace SimulatorSandbox

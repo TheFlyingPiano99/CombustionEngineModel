@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <set>
 
+using namespace SimulatorSandbox;
+
 namespace {
 using namespace world::routes;
 using namespace world::routes::pavement;

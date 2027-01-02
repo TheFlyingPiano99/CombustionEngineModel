@@ -10,6 +10,8 @@
 #include <mutex>
 #include <stdexcept>
 
+namespace SimulatorSandbox {
+
 namespace fbx {
 const Triangles& Model::require(std::string_view name) const {
     const auto it=parts.find(name);
@@ -109,7 +111,7 @@ std::filesystem::path assetPath(std::string_view name) {
         const auto* dir=std::getenv("ENGINE_MODEL_DIR");
 #endif
         if(dir && *dir) return dir;
-        return engine_paths::resources()/"assets"/"models";
+        return paths::resources()/"assets"/"models";
     }();
     return root/(std::string(name)+".fbx");
 }
@@ -122,3 +124,5 @@ const Model& asset(std::string_view name) {
     return cache.emplace(name,load(assetPath(name))).first->second;
 }
 }
+
+} // namespace SimulatorSandbox

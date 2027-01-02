@@ -14,14 +14,14 @@ void truckDownpipe(Mesh& mesh,unsigned bank,Vector3 joint) {
     // Sweep from the socket towards the engine. Start with the same
     // polygon phase as the straight exhaust to avoid a split seam.
     constexpr int sides=12;
-    std::array<EngineSceneVertex,sides> previous;
+    std::array<SceneVertex,sides> previous;
     Vector3 radial{0,0,-1},last{1,0,0};
     bool first=true;
     auto ring=[&](Vector3 centre,Vector3 tangent) {
         radial=Vector3RotateByQuaternion(radial,QuaternionFromVector3ToVector3(last,tangent));
         last=tangent;
         auto across=Vector3CrossProduct(tangent,radial);
-        std::array<EngineSceneVertex,sides> next;
+        std::array<SceneVertex,sides> next;
         for(int i=0;i<sides;++i) {
             float a=tau*i/sides;
             auto n=Vector3Add(Vector3Scale(radial,std::cos(a)),Vector3Scale(across,std::sin(a)));
@@ -177,7 +177,7 @@ void vehicleParts(Parts& parts,const Car& t) {
 
 void trafficParts(Parts& parts,Car* jig,bool light) {
     const auto& c=jig->spec();
-    EngineScene::TrafficModel out;
+    Scene::TrafficModel out;
     if(light) {
         Passenger road(c,true);
         out.body=std::move(road.body);

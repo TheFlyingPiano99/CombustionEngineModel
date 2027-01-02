@@ -4,7 +4,7 @@
 #include <functional>
 #include <set>
 
-namespace trains {
+namespace SimulatorSandbox::trains {
 // An ordered path retains both its source revision and the actual leg
 // used at each point. Rear axles never query a switch a second time.
 struct Path {

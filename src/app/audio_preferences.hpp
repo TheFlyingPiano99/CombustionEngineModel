@@ -8,6 +8,8 @@
 #include <limits>
 #include <locale>
 
+namespace SimulatorSandbox {
+
 struct AudioPreferences {
     float master = .8f, ambience = 1;
     bool muted = false, tipVortex = true, propwash = true;
@@ -68,3 +70,5 @@ struct AudioPreferences {
         return !error;
     }
 };
+
+} // namespace SimulatorSandbox
